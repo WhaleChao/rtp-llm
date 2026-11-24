@@ -171,18 +171,24 @@ class EngineConfigTest(TestCase):
         self.assertEqual(config.p2p_prefill_sender_queue_size, 10000)
         config.p2p_prefill_sender_thread_count = 8
         config.p2p_prefill_sender_queue_size = 20000
+        config.p2p_kv_force_release_timeout_ms = 120000
         state = config.__getstate__()
-        self.assertEqual(len(state), 25)
+        self.assertEqual(len(state), 26)
+        for old_state, expected_timeout in ((state[:25], 300000), (state[:22] + (120000,), 120000)):
+            with self.subTest(layout=len(old_state)):
+                old = CacheStoreConfig.__new__(CacheStoreConfig)
+                old.__setstate__(old_state)
+                self.assertEqual(old.__getstate__(), state[:25] + (expected_timeout,))
         restored = pickle.loads(pickle.dumps(config))
         self.assertEqual(restored.__getstate__(), state)
         self.assertEqual(restored.p2p_prefill_sender_thread_count, 8)
         self.assertEqual(restored.p2p_prefill_sender_queue_size, 20000)
         previous = CacheStoreConfig.__new__(CacheStoreConfig)
         previous.__setstate__(state[:22] + (180000, 250, 100, 100, 100000, 300000))
-        self.assertEqual(previous.__getstate__(), state)
+        self.assertEqual(previous.__getstate__(), state[:25] + (300000,))
         legacy = CacheStoreConfig.__new__(CacheStoreConfig)
         legacy.__setstate__(state[:22] + (40, 45, 180000, 250, 100, 100, 100000))
-        self.assertEqual(legacy.__getstate__(), state)
+        self.assertEqual(legacy.__getstate__(), state[:25] + (300000,))
 
     def test_cache_store_config_preserves_rdma_h2d_staging_total_bytes(self):
         config = CacheStoreConfig()
@@ -204,7 +210,7 @@ class EngineConfigTest(TestCase):
         config.p2p_writeback_max_kv_ratio = 0.25
 
         restored = pickle.loads(pickle.dumps(config))
-        self.assertEqual(len(config.__getstate__()), 25)
+        self.assertEqual(len(config.__getstate__()), 26)
         self.assertTrue(restored.p2p_writeback_enable)
         self.assertFalse(restored.p2p_writeback_require_device_prefix)
         self.assertAlmostEqual(restored.p2p_writeback_max_kv_ratio, 0.25)
