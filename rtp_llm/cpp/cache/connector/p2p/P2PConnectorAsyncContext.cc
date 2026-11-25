@@ -167,9 +167,7 @@ void P2PConnectorAsyncReadContext::markKickoffUnconfirmed(const ErrorInfo& error
         }
         // StartLoad/READ may already be in flight even if no result was returned.
         kickoff_state_ = KickoffState::CALLS_READY;
-        if (!lease_hold_pending_.load(std::memory_order_acquire)) {
-            beginLeaseHold();
-        }
+        retainTargetForCancellation();
     }
     cancel_requested_.store(true, std::memory_order_release);
     calls_ready_.store(true, std::memory_order_release);
@@ -177,7 +175,7 @@ void P2PConnectorAsyncReadContext::markKickoffUnconfirmed(const ErrorInfo& error
     notify();
 }
 
-void P2PConnectorAsyncReadContext::beginLeaseHold() {
+void P2PConnectorAsyncReadContext::retainTargetForCancellation() {
     if (no_transfer_ || lease_released_ || resourceHoldPending()) {
         return;
     }
@@ -193,6 +191,7 @@ void P2PConnectorAsyncReadContext::beginLeaseHold() {
 
 void P2PConnectorAsyncReadContext::releaseLeaseHoldLocked(bool all_ranks_stopped, int64_t now_us) {
     const auto hold_start_us = lease_hold_start_us_.exchange(0);
+    quarantine_deadline_ms_.store(0);
     if (collector_ && hold_start_us > 0) {
         collector_->decode_schedule_lease_hold_time_us = now_us - hold_start_us;
     }
@@ -203,24 +202,35 @@ void P2PConnectorAsyncReadContext::releaseLeaseHoldLocked(bool all_ranks_stopped
     lease_hold_pending_.store(false, std::memory_order_release);
 }
 
+void P2PConnectorAsyncReadContext::startQuarantineAfterCancelBroadcastLocked() {
+    if (!resourceHoldPending() || quarantine_deadline_ms_.load() != 0) {
+        return;
+    }
+    const auto now_us = P2PNotification::nowUs();
+    const auto start_ms = now_us / 1000 + (now_us % 1000 != 0);
+    quarantine_deadline_ms_.store(
+        start_ms + std::min(kv_force_release_timeout_ms_, std::numeric_limits<int64_t>::max() - start_ms));
+}
+
 bool P2PConnectorAsyncReadContext::expireLeaseHoldIfNeeded(int64_t now_us) {
     DoneNotifier                done_notifier{*this};
     std::lock_guard<std::mutex> lock(state_mutex_);
-    const auto                  hold_start_us = lease_hold_start_us_.load();
-    if (!resourceHoldPending() || hold_start_us <= 0 || now_us < hold_start_us
-        || (now_us - hold_start_us) / 1000 < kv_force_release_timeout_ms_) {
+    const auto                  deadline_ms = quarantine_deadline_ms_.load();
+    if (deadline_ms == 0 || now_us / 1000 < deadline_ms) {
         return false;
     }
+    const auto hold_start_us = lease_hold_start_us_.load();
     const auto released_blocks = resource_ ? resource_->debugString() : std::string{};
     const auto request_id = tp_sync_result_ ? tp_sync_result_->requestId().value_or(request_id_) : request_id_;
     const auto lease_query_state = lease_query_state_.load(std::memory_order_relaxed);
     releaseLeaseHoldLocked(/*all_ranks_stopped=*/false, now_us);
     RTP_LLM_LOG_WARNING("P2P KV event=forced_quarantine_release request_id=%ld "
-                        "unique_key=%s event_time_us=%ld hold_ms=%ld timeout_ms=%ld cancel_confirmed=%d "
-                        "lease_query_state=%d released_target_blocks=%s",
+                        "unique_key=%s event_time_us=%ld transfer_deadline_ms=%ld hold_ms=%ld quarantine_timeout_ms=%ld "
+                        "cancel_confirmed=%d lease_query_state=%d released_target_blocks=%s",
                         request_id,
                         uniqueKey().c_str(),
                         currentTimeUs(),
+                        transfer_deadline_ms_,
                         (now_us - hold_start_us) / 1000,
                         kv_force_release_timeout_ms_,
                         cancel_confirmed_.load(std::memory_order_acquire),
@@ -250,7 +260,7 @@ bool P2PConnectorAsyncReadContext::expireTransferDeadlineIfNeeded() {
                          + " transfer_deadline_ms=" + std::to_string(transfer_deadline_ms_) + " request_deadline_ms="
                          + std::to_string(request_deadline_ms_) + ": P2P transfer deadline exceeded";
         if (kickoff_state_ != KickoffState::QUEUED) {
-            beginLeaseHold();
+            retainTargetForCancellation();
         }
     }
     cancel_requested_.store(true, std::memory_order_release);
@@ -347,7 +357,7 @@ void P2PConnectorAsyncReadContext::applyMergedReadOutcome(const MergedReadOutcom
             std::lock_guard<std::mutex> lock(state_mutex_);
             if (done_)
                 return;
-            beginLeaseHold();
+            retainTargetForCancellation();
             done_          = true;
             success_       = false;
             error_code_    = error_code;
@@ -455,7 +465,7 @@ void P2PConnectorAsyncReadContext::cancel(const std::shared_ptr<P2PBroadcastClie
         }
         if (!done_) {
             if (kickoff_state_ != KickoffState::QUEUED) {
-                beginLeaseHold();
+                retainTargetForCancellation();
             }
             done_          = true;
             success_       = false;
@@ -523,6 +533,7 @@ void P2PConnectorAsyncReadContext::cancel(const std::shared_ptr<P2PBroadcastClie
             } else {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 cancel_result_ = std::move(cancel_result);
+                startQuarantineAfterCancelBroadcastLocked();
                 cancel_result_->setDoneCallback(completionCallback());
             }
         }
@@ -701,12 +712,9 @@ int64_t P2PConnectorAsyncReadContext::nextWakeupMs(bool allow_control) const {
         next = transfer_stop_at_ms_;
     }
     if (resourceHoldPending()) {
-        const auto hold_start_us = lease_hold_start_us_.load();
-        if (hold_start_us > 0) {
-            const auto hold_start_ms = hold_start_us / 1000 + (hold_start_us % 1000 != 0);
-            if (kv_force_release_timeout_ms_ <= next - hold_start_ms) {
-                next = hold_start_ms + kv_force_release_timeout_ms_;
-            }
+        const auto deadline_ms = quarantine_deadline_ms_.load();
+        if (deadline_ms > 0) {
+            next = std::min(next, deadline_ms);
         }
         if (lease_query_timeout_ms_ > 0 && allow_control && calls_ready_.load(std::memory_order_acquire)
             && cancel_confirmed_.load()) {

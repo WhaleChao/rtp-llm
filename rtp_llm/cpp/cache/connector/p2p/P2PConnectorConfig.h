@@ -72,6 +72,7 @@ struct P2PConnectorSchedulerConfig {
     std::string                        pipeline_layout;
     int64_t                            p2p_lease_query_timeout_ms          = 500;
     int64_t                            p2p_kv_force_release_timeout_ms = CacheStoreConfig::kDefaultP2PKvForceReleaseTimeoutMs;
+    int64_t                            rdma_disconnect_grace_ms            = 0;
     int64_t                            p2p_cancel_broadcast_timeout_ms     = 1000;
     int64_t                            p2p_cancelled_keys_ttl_ms           = 3600 * 1000;
     bool                               p2p_writeback_require_device_prefix = true;
@@ -148,22 +149,18 @@ struct P2PConnectorSchedulerConfig {
         config.p2p_lease_query_timeout_ms = cache_store_config.p2p_lease_query_timeout_ms;
         config.p2p_kv_force_release_timeout_ms = cache_store_config.p2p_kv_force_release_timeout_ms;
         const auto disconnect_grace_ms = cache_store_config.p2p_transfer_not_done_resource_hold_ms;
-        if (config.role_type == RoleType::DECODE && cache_store_config.cache_store_rdma_mode
-            && config.p2p_kv_force_release_timeout_ms > 0
-            && config.p2p_kv_force_release_timeout_ms < disconnect_grace_ms) {
-            RTP_LLM_LOG_WARNING("P2P KV force release timeout below RDMA disconnect grace, "
-                                "configured_ms=%ld effective_ms=%ld",
-                                config.p2p_kv_force_release_timeout_ms,
-                                disconnect_grace_ms);
-            config.p2p_kv_force_release_timeout_ms = disconnect_grace_ms;
-        }
-        constexpr int64_t tcp_force_release_warning_ms = 60'000;
-        if (config.role_type == RoleType::DECODE && !cache_store_config.cache_store_rdma_mode
-            && config.p2p_kv_force_release_timeout_ms > 0
-            && config.p2p_kv_force_release_timeout_ms < tcp_force_release_warning_ms) {
-            RTP_LLM_LOG_WARNING("P2P TCP KV force release timeout is below one minute, configured_ms=%ld. "
-                                "An in-flight H2D copy may still write to KV blocks after they are released",
-                                config.p2p_kv_force_release_timeout_ms);
+        if (config.role_type == RoleType::DECODE) {
+            constexpr int64_t min_tcp_quarantine_ms = 60'000;
+            const bool rdma = cache_store_config.cache_store_rdma_mode;
+            config.rdma_disconnect_grace_ms = rdma ? std::max<int64_t>(0, disconnect_grace_ms) : 0;
+            const auto minimum_ms = rdma ? config.rdma_disconnect_grace_ms : min_tcp_quarantine_ms;
+            if (config.p2p_kv_force_release_timeout_ms > 0 && config.p2p_kv_force_release_timeout_ms < minimum_ms) {
+                RTP_LLM_LOG_WARNING("P2P %s KV quarantine timeout below minimum, configured_ms=%ld effective_ms=%ld",
+                                    rdma ? "RDMA" : "TCP",
+                                    config.p2p_kv_force_release_timeout_ms,
+                                    minimum_ms);
+                config.p2p_kv_force_release_timeout_ms = minimum_ms;
+            }
         }
         config.p2p_cancel_broadcast_timeout_ms = cache_store_config.p2p_cancel_broadcast_timeout_ms;
         config.p2p_cancelled_keys_ttl_ms       = cache_store_config.p2p_cancelled_keys_ttl_ms;

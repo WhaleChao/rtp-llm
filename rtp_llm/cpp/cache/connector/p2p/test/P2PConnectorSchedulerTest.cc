@@ -429,7 +429,7 @@ TEST(P2PConnectorConfigTest, LoadTimeoutComesFromSharedPDSepConfig) {
     EXPECT_EQ(config.load_cache_timeout_ms, 900000);
 }
 
-TEST(P2PConnectorConfigTest, DecodeRdmaForceReleaseTimeoutUsesDisconnectGraceAsFloor) {
+TEST(P2PConnectorConfigTest, DecodeQuarantineTimeoutHonorsTransportFloor) {
     RuntimeConfig runtime;
     CacheStoreConfig cache_store;
     ParallelismConfig parallelism;
@@ -447,7 +447,7 @@ TEST(P2PConnectorConfigTest, DecodeRdmaForceReleaseTimeoutUsesDisconnectGraceAsF
     cache_store.p2p_kv_force_release_timeout_ms = 1;
     EXPECT_EQ(P2PConnectorSchedulerConfig::create(runtime, cache_store, parallelism, pd_sep)
                   .p2p_kv_force_release_timeout_ms,
-              1);
+              60000);
 }
 
 // ==================== sendKVCache 测试 (Prefill 端功能) ====================
@@ -1740,6 +1740,9 @@ TEST_F(P2PConnectorSchedulerTest, AsyncRead_ReadPerRankTimeout_WaitsForEveryRank
                > 0;
     }));
 
+    const auto timeout_at_ms = context->quarantine_deadline_ms_.load();
+    ASSERT_GT(timeout_at_ms, 0);
+    ASSERT_FALSE(context->expireLeaseHoldIfNeeded(timeout_at_ms * 1000 - 1));
     tp_broadcast_servers_[0]->service()->setLeaseStatus(true, 1, 1, true);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     EXPECT_TRUE(context->resourceHoldPending());
@@ -1760,7 +1763,7 @@ TEST_F(P2PConnectorSchedulerTest, AsyncRead_CancelTimeout_DoesNotQueryOrReleaseT
     for (auto& server : tp_broadcast_servers_) {
         server->service()->setP2PRequestSleepMillis(P2PConnectorBroadcastType::READ, 500);
         server->service()->setP2PRequestSleepMillis(P2PConnectorBroadcastType::CANCEL_READ, 200);
-        server->service()->setLeaseStatus(true, 1, 1, true);
+        server->service()->setLeaseStatus(true, 1, 0, false);
     }
 
     auto result = decode_scheduler_->asyncRead(
@@ -1773,8 +1776,11 @@ TEST_F(P2PConnectorSchedulerTest, AsyncRead_CancelTimeout_DoesNotQueryOrReleaseT
     ASSERT_TRUE(waitUntil([&]() {
         return tp_broadcast_servers_[0]->service()->getP2PRequestCallCount(P2PConnectorBroadcastType::CANCEL_READ) > 0;
     }));
-    EXPECT_EQ(
-        tp_broadcast_servers_[0]->service()->getP2PRequestCallCount(P2PConnectorBroadcastType::QUERY_LEASE_STATUS), 0);
+    ASSERT_TRUE(waitUntil([&] { return context->quarantine_deadline_ms_.load() > 0; }));
+    const auto first_deadline_ms = context->quarantine_deadline_ms_.load();
+    EXPECT_EQ(tp_broadcast_servers_[0]->service()->getP2PRequestCallCount(
+                  P2PConnectorBroadcastType::QUERY_LEASE_STATUS),
+              0);
     EXPECT_EQ(allocated.allocator->freeBlocksNum(), allocated.free_blocks_before - allocated.held_blocks);
     EXPECT_TRUE(allBlocksHeldByLease(allocated));
 
@@ -1786,6 +1792,11 @@ TEST_F(P2PConnectorSchedulerTest, AsyncRead_CancelTimeout_DoesNotQueryOrReleaseT
                    P2PConnectorBroadcastType::QUERY_LEASE_STATUS)
                > 0;
     }));
+    EXPECT_GE(tp_broadcast_servers_[0]->service()->getP2PRequestCallCount(P2PConnectorBroadcastType::CANCEL_READ), 2);
+    EXPECT_EQ(context->quarantine_deadline_ms_.load(), first_deadline_ms);
+    for (auto& server : tp_broadcast_servers_) {
+        server->service()->setLeaseStatus(true, 1, 1, true);
+    }
     ASSERT_TRUE(waitUntil([&]() { return !context->resourceHoldPending(); }));
     context.reset();
     result.context.reset();
@@ -1854,7 +1865,7 @@ TEST_F(P2PConnectorSchedulerTest, LeaseQueriesForDistinctRequestsCanOverlap) {
     ASSERT_TRUE(waitUntil([&] { return !first->resourceHoldPending() && !second->resourceHoldPending(); }));
 }
 
-TEST(P2PRetainedKvTest, ReleasesExpiredLeaseWithoutPhysicalStopConfirmation) {
+TEST_F(P2PConnectorSchedulerTest, TimeoutStartsFiveMinuteGraceAfterCancelBroadcast) {
     const auto deadline = currentTimeMs() - 1;
     auto make_context = [&](const std::string& key) {
         auto context = std::make_shared<P2PConnectorAsyncReadContext>(
@@ -1865,18 +1876,63 @@ TEST(P2PRetainedKvTest, ReleasesExpiredLeaseWithoutPhysicalStopConfirmation) {
     };
     auto expired = make_context("expired-hold");
     expired->markKickoffUnconfirmed({ErrorCode::GENERATE_TIMEOUT, "late kickoff error"});
-    const auto hold_start_us = expired->lease_hold_start_us_.load();
-    constexpr int64_t timeout_us = 5 * 60 * 1000 * 1000LL;
-    EXPECT_EQ(expired->nextWakeupMs(false), (hold_start_us + timeout_us + 999) / 1000);
-    EXPECT_FALSE(expired->expireLeaseHoldIfNeeded(hold_start_us + timeout_us - 1));
+    constexpr int64_t timeout_ms = 5 * 60 * 1000;
+    ASSERT_TRUE(expired->resourceHoldPending());
+    EXPECT_EQ(expired->quarantine_deadline_ms_.load(), 0);
+    EXPECT_FALSE(expired->expireLeaseHoldIfNeeded(std::numeric_limits<int64_t>::max()));
+    const auto before_ms = P2PNotification::nowMs();
+    expired->cancel(tp_broadcast_client_);
+    const auto release_at_ms = expired->quarantine_deadline_ms_.load();
+    ASSERT_GE(release_at_ms, before_ms + timeout_ms);
+    ASSERT_LE(release_at_ms, P2PNotification::nowMs() + 1 + timeout_ms);
+    EXPECT_FALSE(expired->cancel_confirmed_.load());
+    size_t released = 0;
+    expired->onTargetSafeToRelease([&] { ++released; });
+    EXPECT_EQ(expired->nextWakeupMs(false), release_at_ms);
+    EXPECT_FALSE(expired->expireLeaseHoldIfNeeded(release_at_ms * 1000 - 1));
     EXPECT_TRUE(expired->resourceHoldPending());
     EXPECT_TRUE(expired->resource_);
-    EXPECT_TRUE(expired->expireLeaseHoldIfNeeded(hold_start_us + timeout_us));
+    EXPECT_EQ(released, 0u);
+    EXPECT_TRUE(expired->expireLeaseHoldIfNeeded(release_at_ms * 1000));
+    EXPECT_EQ(released, 1u);
     EXPECT_FALSE(expired->resourceHoldPending());
     EXPECT_FALSE(expired->resource_);
     EXPECT_FALSE(expired->lease_all_ranks_stopped_.load());
     EXPECT_EQ(expired->nextWakeupMs(false), std::numeric_limits<int64_t>::max());
-    EXPECT_FALSE(expired->expireLeaseHoldIfNeeded(hold_start_us + timeout_us + 1));
+    EXPECT_FALSE(expired->expireLeaseHoldIfNeeded(release_at_ms * 1000 + 1));
+    EXPECT_EQ(released, 1u);
+}
+
+TEST_F(P2PConnectorSchedulerTest, EarlyCancellationStartsQuarantineOnlyAfterBroadcastForTcpAndRdma) {
+    const auto deadline = currentTimeMs() + 600000;
+    auto rejected = std::make_shared<P2PBroadcastClient>(tp_broadcast_addrs_, /*cancel_broadcast_timeout_ms=*/0);
+    ASSERT_TRUE(rejected->init());
+    for (const int64_t grace_ms : {0, 10000}) {
+        SCOPED_TRACE(grace_ms);
+        P2PConnectorAsyncReadContext context(
+            std::make_shared<KVCacheResource>(), "early-hold", nullptr, 1, false, deadline, deadline, 300000, 1, grace_ms);
+        ASSERT_TRUE(context.beginKickoff());
+        context.cancel(rejected);
+        ASSERT_TRUE(context.cancelRequested());
+        ASSERT_TRUE(context.resourceHoldPending());
+        EXPECT_EQ(context.quarantine_deadline_ms_.load(), 0);
+        EXPECT_FALSE(context.expireLeaseHoldIfNeeded(std::numeric_limits<int64_t>::max()));
+        EXPECT_TRUE(context.resource_);
+        ASSERT_TRUE(waitUntil([&] { return context.needsControl(); }));
+        context.cancel(tp_broadcast_client_);
+        const auto timeout_at_ms = context.quarantine_deadline_ms_.load();
+        ASSERT_GT(timeout_at_ms, 0);
+        EXPECT_LT(timeout_at_ms, context.transfer_stop_at_ms_);
+        context.cancel(tp_broadcast_client_);
+        context.markKickoffUnconfirmed({ErrorCode::GENERATE_TIMEOUT, "late kickoff error"});
+        EXPECT_EQ(context.quarantine_deadline_ms_.load(), timeout_at_ms);
+        EXPECT_EQ(context.nextWakeupMs(false), timeout_at_ms);
+        EXPECT_FALSE(context.expireLeaseHoldIfNeeded(timeout_at_ms * 1000 - 1));
+        EXPECT_TRUE(context.resourceHoldPending());
+        EXPECT_TRUE(context.expireLeaseHoldIfNeeded(timeout_at_ms * 1000));
+        EXPECT_FALSE(context.resourceHoldPending());
+        EXPECT_FALSE(context.resource_);
+    }
 }
 
 TEST(P2PRetainedKvTest, SharedDeviceCapacityCountsEachPoolOnce) {

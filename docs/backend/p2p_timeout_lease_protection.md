@@ -1,6 +1,6 @@
 # P2P 超时与 KV 资源保护
 
-Decode 请求失败时，如果接收任务可能已经派发，目标 KV 进入隔离。所有 rank 确认停写后立即释放。隔离满 5 分钟仍未确认停写时，执行强制释放。
+Decode 请求失败时，如果接收任务可能已经派发，Decode 继续持有目标 KV。首次提交 `CANCEL_READ` 广播后进入隔离。所有 rank 确认停写后立即释放。从目标 KV 首次进入隔离时起，默认等待 5 分钟。届时仍未确认停写的目标 KV 会被强制释放。
 
 ## 部署端口
 
@@ -8,13 +8,13 @@ Prefill 向 Decode 的各个 worker 发起 P2P KV 数据传输。TCP 和 RDMA �
 
 ## 处理顺序
 
-1. 到达 transfer deadline 后，请求进入失败终态，后台发送 `CANCEL_READ`，取消未开始的任务。正在传输的任务只记录取消意图，等待真实完成回调。
+1. 主动取消或到达 transfer deadline 时，Decode 保留目标块引用，取消仍在进行的 StartLoad 调用，并向 Decode workers 广播 `CANCEL_READ`。广播提交失败就保留引用并重试；首次提交成功即开始隔离计时。worker 取消未开始的任务，正在传输的任务记录取消意图，等待真实完成回调。
 2. RDMA watchdog 先结束超时 RPC。如果回调仍未到达，在 deadline 加 `P2P_TRANSFER_NOT_DONE_RESOURCE_HOLD_MS`（默认 10000ms）后关闭相关 connection。等待完成回调期间，对应 KV 计入滞留量。
-3. `P2PConnectorAsyncReadContextChecker` 在后台继续持有目标资源。取消广播成功后，按 10～100ms 的退避间隔查询全部 rank 的 lease。单轮查询最多等待 500ms，并受 `P2P_LEASE_QUERY_TIMEOUT_MS` 限制。每个请求同时最多执行一个控制任务，不同请求最多并行四个。
+3. `P2PConnectorAsyncReadContextChecker` 在后台继续持有目标资源。收到全部 rank 的取消确认后，按 10～100ms 的退避间隔查询全部 rank 的 lease。单轮查询最多等待 500ms，并受 `P2P_LEASE_QUERY_TIMEOUT_MS` 限制。每个请求同时最多执行一个控制任务，不同请求最多并行四个。
 4. 全部 rank 都满足 `sealed && started_ops == finished_ops` 时，立即释放该上下文持有的 KV 引用。
-5. 查询失败、取消失败或仍有未完成任务时，继续持有 KV 并重试。单个请求从进入隔离起达到 `P2P_KV_FORCE_RELEASE_TIMEOUT_MS` 后，即使未确认所有 rank 停写，也会释放 KV 引用并记录 WARN。默认 300000 毫秒，可用 `--p2p_kv_force_release_timeout_ms` 覆盖。强制释放依赖先前提交的 RDMA 或 H2D 操作已停止访问这些块。
+5. 取消、查询失败或仍有未完成任务时，在宽限期内继续重试。隔离持续满生效等待时间后，即使 worker 不可达，也释放目标 KV 引用一次。日志 `forced_quarantine_release` 记录请求、传输 deadline、取消确认状态和块信息，同时上报 `rtp_llm_p2p_connector_decode_scheduler_forced_kv_release_count`。此路径未取得物理停写确认，迟到的写入可能影响已复用的块。
 
-RDMA Decode 会将低于 `P2P_TRANSFER_NOT_DONE_RESOURCE_HOLD_MS` 的正数强制释放阈值提高到该宽限期，并记录配置值和生效值。隔离计时从进入隔离开始，断连宽限从传输 deadline 开始。此下限约束的是两项配置的时长。
+额外等待时间由 `--p2p_kv_force_release_timeout_ms`（环境变量 `P2P_KV_FORCE_RELEASE_TIMEOUT_MS`）配置，默认 300000 毫秒。TCP 下限为 60000 毫秒，RDMA 下限为断连宽限期。主动取消和超时使用相同顺序。广播已提交但确认超时，或后续查询重试时，都沿用首次提交后的隔离截止时刻。
 
 ## 滞留量
 
