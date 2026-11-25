@@ -4,6 +4,7 @@
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/TransferBackendConfig.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
+#include "rtp_llm/cpp/utils/Logger.h"
 #include <algorithm>
 #include <limits>
 #include <cstddef>
@@ -70,7 +71,7 @@ struct P2PConnectorSchedulerConfig {
     std::vector<std::string>           worker_addrs;
     std::string                        pipeline_layout;
     int64_t                            p2p_lease_query_timeout_ms          = 500;
-    int                                p2p_kv_force_release_timeout_ms = CacheStoreConfig::kDefaultP2PKvForceReleaseTimeoutMs;
+    int64_t                            p2p_kv_force_release_timeout_ms = CacheStoreConfig::kDefaultP2PKvForceReleaseTimeoutMs;
     int64_t                            p2p_cancel_broadcast_timeout_ms     = 1000;
     int64_t                            p2p_cancelled_keys_ttl_ms           = 3600 * 1000;
     bool                               p2p_writeback_require_device_prefix = true;
@@ -139,17 +140,35 @@ struct P2PConnectorSchedulerConfig {
                                               const ParallelismConfig& parallelism_config,
                                               const PDSepConfig&       pd_sep_config) {
         P2PConnectorSchedulerConfig config;
-        config.parallelism_config                  = parallelism_config;
-        config.role_type                           = pd_sep_config.role_type;
-        config.load_cache_timeout_ms               = pd_sep_config.load_cache_timeout_ms;
-        config.worker_grpc_addrs                   = runtime_config.worker_grpc_addrs;
-        config.worker_addrs                        = runtime_config.worker_addrs;
-        config.p2p_lease_query_timeout_ms          = cache_store_config.p2p_lease_query_timeout_ms;
-        config.p2p_kv_force_release_timeout_ms     = cache_store_config.p2p_kv_force_release_timeout_ms;
-        config.p2p_cancel_broadcast_timeout_ms     = cache_store_config.p2p_cancel_broadcast_timeout_ms;
-        config.p2p_cancelled_keys_ttl_ms           = cache_store_config.p2p_cancelled_keys_ttl_ms;
-        config.p2p_writeback_require_device_prefix = cache_store_config.p2p_writeback_require_device_prefix;
-        config.p2p_writeback_max_kv_ratio          = cache_store_config.p2p_writeback_max_kv_ratio;
+        config.parallelism_config                     = parallelism_config;
+        config.role_type                              = pd_sep_config.role_type;
+        config.load_cache_timeout_ms                  = pd_sep_config.load_cache_timeout_ms;
+        config.worker_grpc_addrs                      = runtime_config.worker_grpc_addrs;
+        config.worker_addrs                           = runtime_config.worker_addrs;
+        config.p2p_lease_query_timeout_ms = cache_store_config.p2p_lease_query_timeout_ms;
+        config.p2p_kv_force_release_timeout_ms = cache_store_config.p2p_kv_force_release_timeout_ms;
+        const auto disconnect_grace_ms = cache_store_config.p2p_transfer_not_done_resource_hold_ms;
+        if (config.role_type == RoleType::DECODE && cache_store_config.cache_store_rdma_mode
+            && config.p2p_kv_force_release_timeout_ms > 0
+            && config.p2p_kv_force_release_timeout_ms < disconnect_grace_ms) {
+            RTP_LLM_LOG_WARNING("P2P KV force release timeout below RDMA disconnect grace, "
+                                "configured_ms=%ld effective_ms=%ld",
+                                config.p2p_kv_force_release_timeout_ms,
+                                disconnect_grace_ms);
+            config.p2p_kv_force_release_timeout_ms = disconnect_grace_ms;
+        }
+        constexpr int64_t tcp_force_release_warning_ms = 60'000;
+        if (config.role_type == RoleType::DECODE && !cache_store_config.cache_store_rdma_mode
+            && config.p2p_kv_force_release_timeout_ms > 0
+            && config.p2p_kv_force_release_timeout_ms < tcp_force_release_warning_ms) {
+            RTP_LLM_LOG_WARNING("P2P TCP KV force release timeout is below one minute, configured_ms=%ld. "
+                                "An in-flight H2D copy may still write to KV blocks after they are released",
+                                config.p2p_kv_force_release_timeout_ms);
+        }
+        config.p2p_cancel_broadcast_timeout_ms = cache_store_config.p2p_cancel_broadcast_timeout_ms;
+        config.p2p_cancelled_keys_ttl_ms       = cache_store_config.p2p_cancelled_keys_ttl_ms;
+        config.p2p_writeback_require_device_prefix    = cache_store_config.p2p_writeback_require_device_prefix;
+        config.p2p_writeback_max_kv_ratio             = cache_store_config.p2p_writeback_max_kv_ratio;
         return config;
     }
 };
