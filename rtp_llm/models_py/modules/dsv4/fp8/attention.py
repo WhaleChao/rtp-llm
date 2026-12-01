@@ -57,7 +57,12 @@ from rtp_llm.models_py.modules.dsv4.utils import _v4_fp8_linear
 from rtp_llm.models_py.utils.memory import dispose_tensor
 
 _DEEPGEMM_MOD = "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_deepgemm_linear"
-_DSV4_FP8_KV_ENTRY_BYTES = 584
+from rtp_llm.models_py.modules.dsv4.fp8._compressor_consts import (
+    KV_ENTRY_BYTES as _DSV4_FP8_KV_ENTRY_BYTES,
+)
+from rtp_llm.models_py.modules.dsv4.fp8._compressor_consts import (
+    KV_TOKEN_DATA_SIZE as _DSV4_FP8_KV_PAYLOAD_BYTES,
+)
 _DSV4_FP8_INDEXER_ENTRY_BYTES = 132
 
 _FLASH_MLA_SPARSE_Q_CHUNK = dsv4_chunk_tokens_from_env(
@@ -220,6 +225,8 @@ def _assert_flash_mla_inputs(q, q_ws, idxs, tkl, fc, nh, hd):
 
 
 class AttentionFP8(nn.Module):
+    offload_plan: Any = None
+
     """DeepSeek-V4 Multi-Head Attention supporting FP8 KV cache and HCA/CSA/SWA modes."""
 
     prefill_fast_protocol: ClassVar[str] = "dsv4.fp8-attention.v1"
@@ -304,6 +311,7 @@ class AttentionFP8(nn.Module):
         self.n_heads, self.n_groups = int(n_heads) // tp_size, int(o_groups) // tp_size
         self.head_dim, self.rope_head_dim = int(head_dim), int(rope_head_dim)
         self.eps, self.compress_ratio = float(norm_eps), ratio
+        self.offload_plan = None
         self.softmax_scale = self.head_dim**-0.5
         self._rope_dim, self._rope_max_seq_len = self.rope_head_dim, int(max_seq_len)
         self._rope_o_seq_len = int(original_seq_len) if ratio > 0 else 0
@@ -349,6 +357,27 @@ class AttentionFP8(nn.Module):
 
     def set_cp_ctx(self, cp_ctx: Optional[CPContext]) -> None:
         self._cp_ctx = cp_ctx
+
+    def configure_sparse_offload(self, plan, max_write_rows: int) -> None:
+        if self.compress_ratio != 4 or self.compressor is None:
+            raise ValueError("V4 sparse offload requires a CSA layer")
+        self.offload_plan = plan
+        self.compressor.offload_plan = plan
+        # One native striped page keeps both row-copy planes contiguous and
+        # lets the fused CSA writer use its existing cache geometry contract.
+        stride = (
+            (max_write_rows * _DSV4_FP8_KV_ENTRY_BYTES + _DSV4_FP8_KV_PAYLOAD_BYTES - 1)
+            // _DSV4_FP8_KV_PAYLOAD_BYTES
+        ) * _DSV4_FP8_KV_PAYLOAD_BYTES
+        raw = torch.zeros(
+            (1, stride),
+            dtype=torch.uint8,
+            device=plan.storage.resident_planes[0].device,
+        )
+        self.compressor.offload_staging = raw.as_strided(
+            (1, max_write_rows, _DSV4_FP8_KV_ENTRY_BYTES),
+            (stride, _DSV4_FP8_KV_ENTRY_BYTES, 1),
+        )
 
     def _pool_view(self, attn_type: str) -> Optional[torch.Tensor]:
         return _kv_utils.PoolBinding.from_owner(self).pool_view(attn_type)
@@ -606,15 +635,54 @@ class AttentionFP8(nn.Module):
         k2 = {"swa_topk_3d": tk, "swa_block_table": bt, "sched_meta": sched}
         return attn_fp8_swa_paged(**k1, **k2, fp8_op=self._get_fp8_decode_op())
 
+    def _translate_compressed_selection(
+        self, cmp_raw, bsz: int, q_len: int, meta, cmp_attn_type: str
+    ) -> torch.Tensor:
+        from rtp_llm.models_py.modules.dsv4.fp8.decode import (
+            paged_topk_translator as _dpt,
+        )
+
+        T, Kc, cr = bsz * q_len, cmp_raw.shape[-1], int(self.compress_ratio)
+        if self.indexer is None and meta.hca_cmp_global_slots is not None:
+            return meta.hca_cmp_global_slots[:T]
+        assert meta.req_id_per_token is not None
+        cbt = meta.pool_block_tables[cmp_attn_type]
+        tpb = int(meta.paged_pool_tokens_per_block[cmp_attn_type]) // cr
+        return _dpt.translate_local_to_global_slots(
+            meta.req_id_per_token[:T],
+            cbt[:bsz],
+            cmp_raw.reshape(T, Kc),
+            entries_per_block=self._pool_entries_per_block(cmp_attn_type),
+            tokens_per_block_for_block_table=tpb,
+        )
+
     def _forward_decode_cmp_mode(
-        self, x, qkv, bsz, q_len, sp, pids, meta, st_t, kv_t, cmp_tk
+        self,
+        x,
+        qkv,
+        bsz,
+        q_len,
+        sp,
+        pids,
+        meta,
+        st_t,
+        kv_t,
+        cmp_tk,
+        *,
+        prefetch_started: bool = False,
     ) -> torch.Tensor:
         cm = self._decode_compressor_meta_from_metadata(
             meta, state_attn_type=st_t, kv_attn_type=kv_t, bsz=bsz, q_len=q_len
         )
         self.compressor.forward_decode_vectorized(x, sp, position_ids=pids, meta=cm)
         return self._forward_decode_compressed(
-            qkv.q, cmp_tk, bsz, q_len, meta, cmp_attn_type=kv_t
+            qkv.q,
+            cmp_tk,
+            bsz,
+            q_len,
+            meta,
+            cmp_attn_type=kv_t,
+            prefetch_started=prefetch_started,
         )
 
     def _forward_decode_csa(self, x, qkv, bsz, q_len, sp, pids, meta) -> torch.Tensor:
@@ -626,8 +694,20 @@ class AttentionFP8(nn.Module):
         self.indexer.forward_decode_vectorized(
             x, qkv.qr, sp, tb, position_ids=pids, compressor_meta=im
         )
+        plan = self.offload_plan
+        if plan is not None:
+            # Compressor compute targets private staging. Its runtime.write
+            # waits for this fetch before updating Host/resident KV rows.
+            selection = self._translate_compressed_selection(
+                tb, bsz, q_len, meta, _kv.CSA_KV
+            )
+            plan.runtime.begin(
+                selection.contiguous(),
+                request_keys=meta.pool_block_tables[_kv.CSA_KV][:bsz, 0],
+                request_ids=meta.req_id_per_token[: bsz * q_len],
+            )
         args = (x, qkv, bsz, q_len, sp, pids, meta, _kv.CSA_STATE, _kv.CSA_KV, tb)
-        return self._forward_decode_cmp_mode(*args)
+        return self._forward_decode_cmp_mode(*args, prefetch_started=plan is not None)
 
     def _forward_decode_hca(self, x, qkv, bsz, q_len, sp, pids, meta) -> torch.Tensor:
         cr = int(self.compress_ratio)
@@ -642,12 +722,17 @@ class AttentionFP8(nn.Module):
         return self._forward_decode_cmp_mode(*args)
 
     def _forward_decode_compressed(
-        self, q, cmp_raw, bsz, q_len, meta, cmp_attn_type: str
+        self,
+        q,
+        cmp_raw,
+        bsz,
+        q_len,
+        meta,
+        cmp_attn_type: str,
+        *,
+        prefetch_started: bool = False,
     ) -> torch.Tensor:
         from rtp_llm.models_py.modules.dsv4.fp8.decode import attention_kernels as _dak
-        from rtp_llm.models_py.modules.dsv4.fp8.decode import (
-            paged_topk_translator as _dpt,
-        )
 
         sp, sbt, stk, sched, sl = self._prepare_decode_swa_ctx(
             meta, bsz, q_len, cmp_attn_type
@@ -661,15 +746,23 @@ class AttentionFP8(nn.Module):
         if None in (cp, cbt, meta.req_id_per_token) or cbt.numel() <= 0:
             raise RuntimeError(f"[DSV4 decode] cmp missing (L={self.layer_id})")
         T, Kc, cr = bsz * q_len, cmp_raw.shape[-1], int(self.compress_ratio)
-        if self.indexer is None and meta.hca_cmp_global_slots is not None:
-            cg = meta.hca_cmp_global_slots[:T]
+        plan = self.offload_plan
+        if cmp_attn_type == _kv.CSA_KV and plan is not None:
+            if not prefetch_started:
+                # Mega CSA still produces its selection in the fused tail.
+                selection = self._translate_compressed_selection(
+                    cmp_raw, bsz, q_len, meta, cmp_attn_type
+                )
+                plan.runtime.begin(
+                    selection.contiguous(),
+                    request_keys=cbt[:bsz, 0],
+                    request_ids=meta.req_id_per_token[:T],
+                )
+            read = plan.runtime.acquire(plan.storage_index)
+            cg = read.indices
         else:
-            tpb = int(meta.paged_pool_tokens_per_block[cmp_attn_type]) // cr
-            tkw = {"entries_per_block": self._pool_entries_per_block(cmp_attn_type)}
-            tkw["tokens_per_block_for_block_table"] = tpb
-            r_id = meta.req_id_per_token[:T]
-            cg = _dpt.translate_local_to_global_slots(
-                r_id, cbt[:bsz], cmp_raw.reshape(T, Kc), **tkw
+            cg = self._translate_compressed_selection(
+                cmp_raw, bsz, q_len, meta, cmp_attn_type
             )
         cl_m = meta.compressed_topk_length_by_ratio
         cl = cl_m[cr] if cr in cl_m else None

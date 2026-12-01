@@ -224,6 +224,100 @@ def test_row_indices_mapping_subset_and_validation():
         _assert_raises_runtime(lambda ri=bad_ri: call(ri), msg)
 
 
+def _run_fast_topk(logits, starts, ends, K):
+    lengths = (ends - starts).clamp_min(0)
+    out = torch.full((logits.size(0), K), -1, dtype=torch.int32, device=logits.device)
+    rtp_llm_ops.fast_topk_v2_variable(logits, out, lengths, starts, K)
+    return out
+
+
+def test_fast_topk_stable_cutoff_ties_and_output_order():
+    """Repeated scores must select the same keys in the same reduction order."""
+    from rtp_llm.models_py.kernels.cuda.fast_topk import (
+        fast_topk_transform_fused,
+        fast_topk_transform_ragged_fused,
+    )
+
+    for K, width in ((512, 526), (1024, 4096), (2048, 2384), (2048, 65536)):
+        starts = torch.tensor(
+            [0, 7, 13, 0, 3, 11, 5, 9], device="cuda", dtype=torch.int32
+        )
+        lengths = torch.tensor(
+            [width, width, K - 1, 0, width, width, width, width],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        ends = starts + lengths
+        logits = torch.full((8, width + 16), 1e6, device="cuda")
+        for row, (start, length) in enumerate(zip(starts.tolist(), lengths.tolist())):
+            scores = torch.ones(length, device="cuda")
+            if row == 1:
+                scores = (torch.arange(length, device="cuda") % 7).float() - 3
+            if row == 5:
+                scores = (
+                    1.001 + (torch.arange(length, device="cuda") % 128).float() * 1e-6
+                )
+            if row == 4:
+                scores.zero_()
+                scores[::2] = -0.0
+            if row in (6, 7):
+                bits = torch.arange(length, device="cuda", dtype=torch.int32) % 128 + 1
+                if row == 7:
+                    bits = bits.bitwise_or(-2147483648)
+                scores = bits.view(torch.float32)
+            logits[row, start : start + length] = scores
+
+        expected = torch.full((8, K), -1, device="cuda", dtype=torch.int32)
+        for row, (start, length) in enumerate(zip(starts.tolist(), lengths.tolist())):
+            selected = (
+                torch.argsort(
+                    logits[row, start : start + length], descending=True, stable=True
+                )[:K]
+                .sort()
+                .values
+            )
+            expected[row, : selected.numel()] = selected.to(torch.int32)
+        for _ in range(8):
+            actual = _run_fast_topk(logits, starts, ends, K)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = _run_fast_topk(logits, starts, ends, K)
+        graph.replay()
+        torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+        logits.neg_()
+        graph.replay()
+        for row, (start, length) in enumerate(zip(starts.tolist(), lengths.tolist())):
+            selected = (
+                torch.argsort(
+                    logits[row, start : start + length], descending=True, stable=True
+                )[:K]
+                .sort()
+                .values.to(torch.int32)
+            )
+            torch.testing.assert_close(
+                captured[row, : selected.numel()], selected, rtol=0, atol=0
+            )
+            assert (captured[row, selected.numel() :] == -1).all()
+        logits.neg_()
+        if K == 2048:
+            cu_q = torch.arange(9, device="cuda", dtype=torch.int32)
+            offsets = torch.tensor(
+                [3, 5, 9, 11, 17, 23, 27, 31], device="cuda", dtype=torch.int32
+            )
+            for _ in range(8):
+                paged = fast_topk_transform_fused(logits, lengths, cu_q, K)
+                direct = _run_fast_topk(logits, torch.zeros_like(starts), lengths, K)
+                torch.testing.assert_close(paged, direct, rtol=0, atol=0)
+                ragged = fast_topk_transform_ragged_fused(
+                    logits, lengths, offsets, K, starts
+                )
+                shifted = torch.where(
+                    expected >= 0, expected + offsets[:, None], expected
+                )
+                torch.testing.assert_close(ragged, shifted, rtol=0, atol=0)
+
+
 def test_auto_masked_rows_topk_2048_matches_torch():
     """Auto backend must route masked topk=2048 rows to fast_topk_v2.
 
@@ -268,7 +362,6 @@ def test_auto_masked_rows_topk_2048_matches_torch():
             )
         print(f"  [{tag}] N={N} L={L} K={K} OK")
 
-
 def bench_prefill_sweep():
     print("\n  prefill sweep — kernel vs torch.topk")
     for N, T, K in (
@@ -299,5 +392,6 @@ if __name__ == "__main__":
         raise RuntimeError("rtp_llm_ops.dsv4_top_k_per_row_prefill is required")
     test_strided_windows_fast_topk_and_relu_ties()
     test_row_indices_mapping_subset_and_validation()
+    test_fast_topk_stable_cutoff_ties_and_output_order()
     test_auto_masked_rows_topk_2048_matches_torch()
     bench_prefill_sweep()

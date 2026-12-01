@@ -179,6 +179,9 @@ class ModelFactory:
                 )
                 engine_config.sp_config.type = SpeculativeType.MTP
                 sp_type = SpeculativeType.MTP
+            elif model_type == "glm_5_mtp":
+                engine_config.sp_config.type = SpeculativeType.EAGLE
+                sp_type = SpeculativeType.EAGLE
             elif model_type == "qwen_3_moe-mtp":
                 logging.warning(
                     f"create sp model type is {model_type}, so change the sp type to eagle3"

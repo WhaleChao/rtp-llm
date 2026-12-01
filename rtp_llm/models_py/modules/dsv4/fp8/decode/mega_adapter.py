@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
@@ -427,24 +427,37 @@ class MegaCSAAdapter(_MegaAdapterBase):
 
     def _bind_pools(self, block: Any, meta: Any, tc: int) -> MegaCSAPoolContext:
         attn, bs = block.attn, int(meta.batch_size)
+        offload = attn.offload_plan
+        if offload is not None:
+            staging = attn.compressor.offload_staging
+            mc_raw = staging.as_strided((1, staging.stride(0)), (staging.stride(0), 1))
+        else:
+            mc_raw = attn._pool_raw_u8(_kv.CSA_KV)
         ms, idxs, mc, ic, sc = self._require_pools(
             (
                 ("CSA_STATE", attn._pool_view(_kv.CSA_STATE)),
                 ("INDEXER_STATE", attn._pool_view(_kv.INDEXER_STATE)),
-                ("CSA_KV", attn._pool_raw_u8(_kv.CSA_KV)),
+                ("CSA_KV", mc_raw),
                 ("INDEXER_KV", attn._pool_raw_u8(_kv.INDEXER_KV)),
                 ("SWA_KV", attn._pool_raw_u8(_kv.SWA_KV)),
             )
         )
-        epb = tuple(
-            attn._pool_entries_per_block(t)
-            for t in (
-                _kv.CSA_KV,
-                _kv.INDEXER_KV,
-                _kv.SWA_KV,
-                _kv.CSA_STATE,
-                _kv.INDEXER_STATE,
-            )
+        main_epb = (
+            int(staging.shape[1])
+            if offload is not None
+            else attn._pool_entries_per_block(_kv.CSA_KV)
+        )
+        epb = (
+            main_epb,
+            *(
+                attn._pool_entries_per_block(t)
+                for t in (
+                    _kv.INDEXER_KV,
+                    _kv.SWA_KV,
+                    _kv.CSA_STATE,
+                    _kv.INDEXER_STATE,
+                )
+            ),
         )
         tpb_m = meta.paged_pool_tokens_per_block
         mst, ist = (
@@ -458,6 +471,18 @@ class MegaCSAAdapter(_MegaAdapterBase):
             for t in (_kv.CSA_STATE, _kv.INDEXER_STATE, _kv.INDEXER_KV)
         )
         sbs = tuple(int(x.stride(0) * x.element_size()) for x in (mc, ic, sc))
+        slots = self.runtime.slot_mappings(meta, tc)
+        if offload is not None:
+            if tc > main_epb:
+                raise ValueError("V4 offload compressor staging capacity exceeded")
+            slots = replace(
+                slots,
+                main_destinations=torch.where(
+                    slots.main_destinations >= 0,
+                    torch.arange(tc, device=mc.device, dtype=torch.int64),
+                    -1,
+                ),
+            )
         return MegaCSAPoolContext(
             ms,
             idxs,
@@ -469,7 +494,7 @@ class MegaCSAAdapter(_MegaAdapterBase):
             mst,
             ist,
             *sbs,
-            self.runtime.slot_mappings(meta, tc),
+            slots,
         )
 
     def _alloc_layer_workspace(self, tc: int, ns: int, dev: torch.device) -> Any:
@@ -619,6 +644,10 @@ class MegaCSAAdapter(_MegaAdapterBase):
             query_eps=attn.eps,
             pdl=True,
         )
+        if attn.offload_plan is not None:
+            attn.compressor.write_offloaded_kv(
+                meta.pool_write_slot_mappings[_kv.CSA_KV][:tc]
+            )
         rtp_llm_ops.dsv4_persistent_topk(
             logits,
             clens,

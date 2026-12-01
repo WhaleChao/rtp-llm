@@ -527,9 +527,22 @@ def _run_compressor_launch_core(
         may = raw_dis or (meta.has_prefix and not meta.can_skip_state_cache_read)
         passes.append((sr, br, raw_dis, may, meta.active_boundary_indices))
 
+    plan = comp.offload_plan
+    kv_pool = comp._kv_pool_view
+    kv_slots = meta.kv_slots
+    if plan is not None:
+        n_rows = int(meta.positions.shape[0])
+        if n_rows > comp.offload_staging.shape[1]:
+            raise ValueError("V4 offload compressor staging capacity exceeded")
+        kv_pool = comp.offload_staging
+        kv_slots = torch.where(
+            meta.kv_slots >= 0,
+            torch.arange(n_rows, device=kv_slots.device, dtype=kv_slots.dtype),
+            -1,
+        )
     c1 = (meta.token_to_req, meta.positions, meta.state_slots)
-    c2 = (comp.norm.weight, comp.norm_eps, cos_sin, comp._kv_pool_view)
-    c3 = (meta.kv_slots, kv_flat, score_flat, comp.ape, eff_sp)
+    c2 = (comp.norm.weight, comp.norm_eps, cos_sin, kv_pool)
+    c3 = (kv_slots, kv_flat, score_flat, comp.ape, eff_sp)
     wkw = {
         "head_dim": comp.head_dim,
         "rope_head_dim": comp.rope_head_dim,
@@ -553,3 +566,5 @@ def _run_compressor_launch_core(
                 may_use_cache=may,
                 active_token_indices=act,
             )
+    if plan is not None and passes:
+        comp.write_offloaded_kv(meta.kv_slots)

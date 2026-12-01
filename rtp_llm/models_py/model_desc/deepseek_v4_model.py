@@ -430,6 +430,7 @@ class DeepSeekV4Model(GptModelBase):
     def _initialize_impl(self, init_resource: PyModelInitResources) -> bool:
         super().initialize(init_resource)
         if self._materialized:
+            self._initialize_sparse_offload()
             return True
         gw = self.weight.global_weights
         device_str = str(next(iter(gw.values())).device if gw else "cuda:0")
@@ -457,6 +458,8 @@ class DeepSeekV4Model(GptModelBase):
             self.v4.set_aux_hidden_capture_layer_ids(self._capture_aux_hidden_layer_ids)
         for layer in self.v4.layers:
             layer.attn.init_rope_cache(device=device_str)
+
+        self._initialize_sparse_offload()
         self._load_extra_weights(self.weight)
         del self.weight
         if device_str.startswith("cuda") and model_warm_up_enabled():
@@ -468,6 +471,55 @@ class DeepSeekV4Model(GptModelBase):
         self._bind_runtime_buffers(torch.device(device_str))
         self._materialized = True
         return True
+
+    def _initialize_sparse_offload(self) -> None:
+        if self.kv_cache is None:
+            return
+        descs = self.config.kv_cache_spec_descs
+        if not any(
+            desc.offload is not None and desc.offload.enabled
+            for layer in descs
+            for desc in layer
+        ):
+            self.release_sparse_kv_offload()
+            return
+        from rtp_llm.models_py.modules.offload.plan import (
+            build_offload_plans,
+            offload_plan_signature,
+        )
+
+        max_write_rows = self.offload_max_write_rows(
+            self._max_generate_batch_size, self._gen_num_per_cycle
+        )
+        storage_signature = offload_plan_signature(self.kv_cache, descs)
+        # Multiple speculative wrappers initialize the same model. Keep
+        # runtimes and staging addresses used by already captured graphs.
+        signature = (storage_signature, max_write_rows)
+        if self._offload_signature == signature:
+            return
+        self.release_sparse_kv_offload()
+        plans = build_offload_plans(self.kv_cache, descs) if storage_signature else {}
+        for (i, tag), plan in plans.items():
+            if tag != "csa_kv" or not self.fp8_kv_cache:
+                raise ValueError(f"V4 has no sparse offload adapter for {tag}")
+            self.v4.layers[i].attn.configure_sparse_offload(plan, max_write_rows)
+        self.offload_plans = plans
+        self._offload_signature = signature
+
+    def release_model_kv_cache_resources(self) -> None:
+        for layer in getattr(getattr(self, "v4", None), "layers", ()):
+            attn = layer.attn
+            attn._kv_cache = None
+            attn._block_tables_by_type = None
+
+    def release_model_offload_resources(self) -> None:
+        for layer in getattr(getattr(self, "v4", None), "layers", ()):
+            attn = layer.attn
+            attn.offload_plan = None
+            compressor = getattr(attn, "compressor", None)
+            if compressor is not None:
+                compressor.offload_plan = None
+                compressor.offload_staging = None
 
     def _should_capture_cuda_graph(self, attn: Any, is_target_verify: bool) -> bool:
         return not (bool(attn.is_prefill) and not is_target_verify)
@@ -484,6 +536,8 @@ class DeepSeekV4Model(GptModelBase):
         is_cuda_graph: bool = False,
         cuda_graph_selection_mode: Optional[str] = None,
     ) -> Any:
+        if getattr(self, "offload_plans", {}):
+            self.validate_sparse_kv_offload_inputs(inputs.attention_inputs)
         if cuda_graph_selection_mode == CudaGraphSelectionMode.GENERATION_PREFILL_GRAPH:
             raise GenerationPrefillCudaGraphUnsupportedBackend(
                 "DeepSeek V4 does not support generation prefill CUDA graphs"

@@ -17,6 +17,11 @@
 #include <c10/util/Exception.h>
 #include <cuda.h>
 #include <cuda_fp16.h>
+#ifdef USE_ROCM
+#include <hipcub/block/block_radix_sort.hpp>
+#else
+#include <cub/block/block_radix_sort.cuh>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -122,7 +127,44 @@ __device__ __forceinline__ constexpr uint32_t stage2_mask(int round) {
 
 __device__ __forceinline__ auto convert_to_uint32(float x) -> uint32_t {
     uint32_t bits = __float_as_uint(x);
+    if ((bits & 0x7fffffffu) == 0) {
+        bits = 0;
+    }
     return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+
+template<int kTopK>
+#ifdef USE_ROCM
+using TopKBlockSort = hipcub::BlockRadixSort<int, kThreadsPerBlock, (kTopK + kThreadsPerBlock - 1) / kThreadsPerBlock>;
+#else
+using TopKBlockSort = cub::BlockRadixSort<int, kThreadsPerBlock, (kTopK + kThreadsPerBlock - 1) / kThreadsPerBlock>;
+#endif
+
+// Keep output indices in globally ascending key-index order across refinement
+// passes so downstream attention reduction order is deterministic.
+template<int kTopK>
+__device__ void sort_topk_indices(int* index, int length, int* scratch) {
+    constexpr int items = (kTopK + kThreadsPerBlock - 1) / kThreadsPerBlock;
+    using Sort          = TopKBlockSort<kTopK>;
+    static_assert(sizeof(typename Sort::TempStorage) <= kSmem);
+    auto& storage = *reinterpret_cast<typename Sort::TempStorage*>(scratch);
+    int   keys[items];
+#pragma unroll
+    for (int i = 0; i < items; ++i) {
+        const int pos = threadIdx.x * items + i;
+        keys[i]       = pos < kTopK ? index[pos] : length;
+    }
+    // The row length sorts after every valid index, including padded lanes.
+    const int end_bit = 32 - __clz(length);
+    Sort(storage).Sort(keys, 0, end_bit);
+#pragma unroll
+    for (int i = 0; i < items; ++i) {
+        const int pos = threadIdx.x * items + i;
+        if (pos < kTopK) {
+            index[pos] = keys[i];
+        }
+    }
+    __syncthreads();
 }
 
 __device__ __forceinline__ WarpMask warp_ballot(bool pred) {
@@ -616,6 +658,7 @@ __device__ void fast_topk_cuda_tl(const float* __restrict__ input,
             index[base + i] = s_input_idx[0][i];
         }
         __syncthreads();
+        sort_topk_indices<kTopK>(index, length, s_dyn_smem);
         return;
     }
 
@@ -817,6 +860,7 @@ __device__ void fast_topk_cuda_tl(const float* __restrict__ input,
         prefix_shift         = shift;
         prefix_val           = (prefix_val << round_bits) | static_cast<uint32_t>(threshold_bin);
     }
+    sort_topk_indices<kTopK>(index, length, s_dyn_smem);
 }
 
 __global__ __launch_bounds__(kThreadsPerBlock)  // topk
@@ -1063,6 +1107,9 @@ size_t resolve_kernel_smem(int device) {
     TORCH_CHECK(input_cap >= static_cast<size_t>(kMinTopK),
                 "Insufficient dynamic shared memory for fast_topk: input_cap=",
                 input_cap);
+    TORCH_CHECK(dyn_smem >= sizeof(typename TopKBlockSort<kMinTopK>::TempStorage),
+                "Insufficient dynamic shared memory for fast_topk sort: dyn_smem=",
+                dyn_smem);
     const auto result =
         ::cudaFuncSetAttribute(f, ::cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_smem));
     TORCH_CHECK(result == cudaSuccess, "set_up_kernel_once failed:", ::cudaGetErrorString(result));

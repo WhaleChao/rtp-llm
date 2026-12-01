@@ -104,6 +104,8 @@ class CompressorFP8(PoolBackedModule):
     _kv_cache_sharded: bool = False
     _profile_label: Optional[str] = None
     _kv_pool_view = _kv_block_table = _state_pool_3d = _state_block_table = None
+    offload_plan: Any = None
+    offload_staging: Optional[torch.Tensor] = None
     _kv_eb = _kv_tokens_per_block = _kv_owner_tokens_per_block = 0
     _state_eb = _state_tokens_per_block = 0
 
@@ -135,6 +137,8 @@ class CompressorFP8(PoolBackedModule):
             else _cc.INDEXER_ENTRY_BYTES
         )
         self._pool_entry_bytes = eb
+        self.offload_plan = None
+        self.offload_staging: Optional[torch.Tensor] = None
         self.ape = nn.Parameter(cw["ape"].float().contiguous(), requires_grad=False)
         self.wkv = nn.Linear(dim, coff * head_dim, bias=False)
         self.wgate = nn.Linear(dim, coff * head_dim, bias=False)
@@ -177,8 +181,31 @@ class CompressorFP8(PoolBackedModule):
         )
 
     def _kv_pool_rows(self) -> int:
+        if self.offload_plan is not None:
+            return self.offload_plan.runtime.total_rows
         pv = self._kv_pool_view
         return 0 if pv is None else int(pv.numel() // pv.shape[-1])
+
+    def write_offloaded_kv(self, backing_ids: torch.Tensor) -> None:
+        from rtp_llm.models_py.modules.offload.runtime import KVWrite
+
+        staging = self.offload_staging
+        n = backing_ids.numel()
+        if n > staging.shape[1]:
+            raise ValueError("V4 offload compressor staging capacity exceeded")
+        payload = staging.as_strided(
+            (n, _cc.KV_TOKEN_DATA_SIZE), (_cc.KV_TOKEN_DATA_SIZE, 1)
+        )
+        scales = staging.as_strided(
+            (n, _cc.KV_SCALES_PER_TOKEN),
+            (_cc.KV_SCALES_PER_TOKEN, 1),
+            staging.shape[1] * _cc.KV_TOKEN_DATA_SIZE,
+        )
+        plan = self.offload_plan
+        plan.runtime.write(
+            plan.storage_index,
+            KVWrite(backing_ids.to(torch.int32).contiguous(), (payload, scales)),
+        )
 
     def _has_pools(self) -> bool:
         return (

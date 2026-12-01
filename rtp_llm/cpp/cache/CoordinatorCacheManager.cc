@@ -1463,10 +1463,10 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
                 // the ordinary path. Keep its suffix without moving the GC frontier.
                 const int future_slots = std::max(0, static_cast<int>(blocks.blocksNum()) - base_slots);
                 const int extra_tail_blocks =
-                    writebackExtraTailBlocks(kv_resource->writebackAlignmentTokens(), *manager);
+                    future_slots + writebackExtraTailBlocks(kv_resource->writebackAlignmentTokens(), *manager);
                 if (skipLinearForRequest(malloc_info, group_desc)) {
                     // A PD handoff owns only the decode tail and its live reservations.
-                    manager->releaseRequestStateToDecodeTail(blocks, group_reserve + future_slots, extra_tail_blocks);
+                    manager->releaseRequestStateToDecodeTail(blocks, group_reserve, extra_tail_blocks);
                 } else if (config_.isLegacyLinearGroup(group_desc)
                            && malloc_info.linear_cache_policy == LinearCachePolicy::RECLAIM_COMMITTED
                            && malloc_info.enable_cache_lookup
@@ -1482,10 +1482,8 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
                     // the request's whole lifetime.
                     continue;
                 } else {
-                    manager->removeSkippedBlocks(blocks,
-                                                 reuseEnabledForGroup(malloc_info, group_desc),
-                                                 group_reserve + future_slots,
-                                                 extra_tail_blocks);
+                    manager->removeSkippedBlocks(
+                        blocks, reuseEnabledForGroup(malloc_info, group_desc), group_reserve, extra_tail_blocks);
                 }
                 if (malloc_info.preserve_inflight
                     && isMutableLinearReplayGroup(config_, kv_resource->cacheResource(b), group_desc.tag)) {
@@ -2418,6 +2416,7 @@ bool CoordinatorCacheManager::doInit() {
     for (const GroupBase& group : topology_groups) {
         const int              group_id    = static_cast<int>(group_pool_configs.size());
         DeviceBlockPoolConfig  pool_config = DeviceBlockPoolConfigHelper::createConfigForGroup(config_, group);
+        pool_config.offload_version_owner = offload_version_owner_;
         const CacheGroupPolicy policy      = group.policy;
         if (policy.memory_placement == CacheMemoryPlacement::DEVICE) {
             pool_config.use_pinned_cpu_backing = allocation_type_ == AllocationType::HOST;
@@ -2542,7 +2541,7 @@ bool CoordinatorCacheManager::doInit() {
     }
 
 #if USING_CUDA || USING_ROCM
-    if (allocation_type_ == AllocationType::DEVICE && group_nums == 1
+    if (allocation_type_ == AllocationType::DEVICE && group_nums == 1 && !group_block_pools_.front()->isOffload()
         && topology_groups.front().get().policy.group_type == CacheGroupType::FULL) {
         const GroupBase&               group         = topology_groups.front();
         const auto                     kv_tensors    = kv_cache_groups_.front()->allLayerCacheBase();
@@ -2609,7 +2608,22 @@ const SingleTypeCacheManager& CoordinatorCacheManager::managerForLayer(int layer
 CacheLayerLayout CoordinatorCacheManager::groupCacheBase(const GroupBase& group) const {
     std::vector<BlockBufferPtrInfo> layers(config_.moduleTopology(group.model_id).layers().size());
     if (group.model_id == 0 || config_.ownsLocalDraft()) {
-        const auto& manager = kv_cache_groups_.at(config_.requestRow(group.tag));
+        const size_t row  = config_.requestRow(group.tag);
+        const auto&  pool = group_block_pools_.at(row);
+        if (pool->isOffload()) {
+            const auto  group_layers = config_.layerIdsForGroup(group.tag);
+            const auto& storages     = pool->allLayerOffloadStorage();
+            RTP_LLM_CHECK_WITH_INFO(storages.size() == group_layers.size(), "offload storage count mismatch");
+            for (size_t i = 0; i < storages.size(); ++i) {
+                const int layer_id = group_layers[i];
+                RTP_LLM_CHECK_WITH_INFO(layer_id >= 0 && static_cast<size_t>(layer_id) < layers.size(),
+                                        "invalid offload layer_id=%d",
+                                        layer_id);
+                layers[static_cast<size_t>(layer_id)].offload = storages[i];
+            }
+            return CacheLayerLayout(std::move(layers));
+        }
+        const auto& manager = kv_cache_groups_.at(row);
         for (const auto& [layer_id, tensor] : manager->allLayerCacheBase()) {
             layers.at(static_cast<size_t>(layer_id)).kv_addr = tensor;
         }
@@ -2744,6 +2758,12 @@ void CoordinatorCacheManager::copyBlocksByRequestRow(const std::vector<GroupBloc
         return;
     }
 
+    struct Copy {
+        BlockInfo                 source;
+        BlockInfo                 destination;
+        BatchCopyParams::CopyType type;
+    };
+    std::vector<Copy> copies;
     size_t copy_nums[BatchCopyParams::TYPE_SIZE] = {};
     for (const auto& mapping : copy_mapping) {
         const auto       request_row = mapping.group_id;
@@ -2755,56 +2775,32 @@ void CoordinatorCacheManager::copyBlocksByRequestRow(const std::vector<GroupBloc
         RTP_LLM_CHECK_WITH_INFO(static_cast<size_t>(request_row) < group_block_pools_.size(),
                                 "missing block pool for group %d",
                                 request_row);
-        const auto copy_type =
-            BatchCopyParams::get_copy_type(group_block_pools_[static_cast<size_t>(request_row)]->where(),
-                                           group_block_pools_[static_cast<size_t>(request_row)]->where());
-        copy_nums[copy_type] += layer_ids.size() * (group.kvScaleStrideBytes() > 0 ? 2 : 1);
+        const auto& cache_group = kv_cache_groups_[static_cast<size_t>(request_row)];
+        for (int layer_id : layer_ids) {
+            const auto source      = cache_group->convertIndexToBuffer(layer_id, mapping.src);
+            const auto destination = cache_group->convertIndexToBuffer(layer_id, mapping.dst);
+            RTP_LLM_CHECK_WITH_INFO(source.size() == destination.size(), "block copy plane count mismatch");
+            for (size_t plane = 0; plane < source.size(); ++plane) {
+                const auto& src = source[plane];
+                const auto& dst = destination[plane];
+                RTP_LLM_CHECK_WITH_INFO(src.addr && dst.addr && src.size_bytes == dst.size_bytes,
+                                        "block copy plane address or size mismatch for tag=%s",
+                                        group.tag.c_str());
+                const auto type =
+                    BatchCopyParams::get_copy_type(dst.is_cuda ? MemoryType::MEMORY_GPU : MemoryType::MEMORY_CPU,
+                                                   src.is_cuda ? MemoryType::MEMORY_GPU : MemoryType::MEMORY_CPU);
+                copies.push_back({src, dst, type});
+                ++copy_nums[type];
+            }
+        }
     }
 
     BatchCopyParams copy_params;
     for (size_t i = 0; i < BatchCopyParams::TYPE_SIZE; ++i) {
         copy_params.reserve(static_cast<BatchCopyParams::CopyType>(i), copy_nums[i]);
     }
-
-    for (const auto& mapping : copy_mapping) {
-        const auto       request_row = mapping.group_id;
-        const GroupBase& group       = config_.groups().at(request_row);
-        const auto       layer_ids   = config_.layerIdsForGroup(group.tag);
-        if (layer_ids.empty()) {
-            continue;
-        }
-        RTP_LLM_CHECK_WITH_INFO(static_cast<size_t>(request_row) < group_block_pools_.size(),
-                                "missing block pool for group %d",
-                                request_row);
-        const auto copy_type =
-            BatchCopyParams::get_copy_type(group_block_pools_[static_cast<size_t>(request_row)]->where(),
-                                           group_block_pools_[static_cast<size_t>(request_row)]->where());
-
-        const size_t kv_block_size_bytes = group.kvBlockStrideBytes();
-        const size_t scale_block_bytes   = group.kvScaleStrideBytes();
-        for (int layer_id : layer_ids) {
-            auto src_addr_info =
-                kv_cache_groups_[static_cast<size_t>(request_row)]->convertIndexToAddr(layer_id, mapping.src);
-            auto dst_addr_info =
-                kv_cache_groups_[static_cast<size_t>(request_row)]->convertIndexToAddr(layer_id, mapping.dst);
-
-            if (!src_addr_info.kv_addr || !dst_addr_info.kv_addr) {
-                RTP_LLM_LOG_ERROR("Failed to get block address for pool %s(group %d) layer %d, src_block %d, "
-                                  "dst_block %d",
-                                  group_block_pools_[static_cast<size_t>(request_row)]->poolName().c_str(),
-                                  request_row,
-                                  layer_id,
-                                  mapping.src,
-                                  mapping.dst);
-                continue;
-            }
-
-            copy_params.add(dst_addr_info.kv_addr, src_addr_info.kv_addr, kv_block_size_bytes, copy_type);
-
-            if (scale_block_bytes > 0 && src_addr_info.kv_scale_addr && dst_addr_info.kv_scale_addr) {
-                copy_params.add(dst_addr_info.kv_scale_addr, src_addr_info.kv_scale_addr, scale_block_bytes, copy_type);
-            }
-        }
+    for (const auto& copy : copies) {
+        copy_params.add(copy.destination.addr, copy.source.addr, copy.source.size_bytes, copy.type);
     }
 
     execBatchCopy(copy_params);

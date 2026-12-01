@@ -5,6 +5,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <stdexcept>
 #include <utility>
 #include <cstring>
 
@@ -23,6 +24,23 @@
 namespace rtp_llm {
 
 namespace {
+
+// Byte widths for GPU-resident metadata allocated by Python OffloadRuntime
+// (rtp_llm/models_py/modules/offload/runtime.py). Keep in lockstep with runtime tensors.
+constexpr size_t kOffloadHostMapBytesPerRow         = sizeof(int32_t);
+constexpr size_t kOffloadGenerationBytesPerBlock    = sizeof(int64_t);
+constexpr size_t kOffloadResidentMetaBytesPerRow    = sizeof(int32_t) + 2 * sizeof(int64_t);
+constexpr size_t kOffloadSelectedScratchBytesPerRow = 3 * sizeof(int32_t);
+constexpr size_t kOffloadRequestMetaBytesPerRequest = 6 * sizeof(int64_t) + 3 * sizeof(int32_t);
+constexpr size_t kOffloadRuntimeScalarBytes         = 36;
+constexpr size_t kOffloadWriteIndexBytesPerRow      = 3 * sizeof(int32_t);
+
+void validateOffloadPolicy(const KVCacheConfig& config) {
+    const auto& policy = config.sparse_kv_offload_policy;
+    RTP_LLM_CHECK_WITH_INFO(policy == "rr" || policy == "lru",
+                            "sparse_kv_offload_policy must be rr or lru, got '%s'",
+                            policy.c_str());
+}
 
 // Kernel blocks feeding a compressed (OpaqueKV) pool must be a whole number of
 // 128-token units: 128 is the HCA compression unit and also FlashMLA's block
@@ -293,8 +311,9 @@ void populateGroups(ModuleLayout&           layout,
                     const KVCacheConfig&    kv_cache_config,
                     const SpecBuildContext& ctx,
                     const StageLayerRange&  range) {
-    const auto&                   layer_descs = model_config.kv_cache_spec_descs;
-    std::map<std::string, size_t> group_ids;
+    const auto&                                                layer_descs = model_config.kv_cache_spec_descs;
+    std::map<std::string, std::set<std::pair<bool, uint32_t>>> runtime_groups;
+    std::map<std::string, size_t>                              group_ids;
     auto&                         groups = layout.groups;
     auto&                         layers = layout.layers;
 
@@ -334,7 +353,14 @@ void populateGroups(ModuleLayout&           layout,
                 layout.config.is_sparse |= spec->type == KVCacheSpecType::OpaqueKV;
                 layers.back().group_tags.push_back(desc.tag);
             }
+            if (is_local && policy.offload.enabled) {
+                const auto group = desc.offload ? desc.offload->runtime_group : std::nullopt;
+                runtime_groups[desc.tag].emplace(group.has_value(), group.value_or(layer_id));
+            }
         }
+    }
+    for (const auto& [tag, runtimes] : runtime_groups) {
+        layout.config.offload_runtime_counts[tag] = runtimes.size();
     }
     for (auto& group : groups) {
         const uint32_t override_blocks =
@@ -434,6 +460,42 @@ uint32_t maxKVCacheBlockNumForBudget(size_t total_budget_bytes, const KVCacheBlo
     return low;
 }
 
+// Maximize host blocks with at least two HBM blocks, then spend the remaining
+// GPU budget on HBM blocks.
+std::pair<uint32_t, uint32_t> solveTieredCacheCapacity(const TieredCacheBudget& budget) {
+    if (budget.offload_block_bytes == 0) {
+        throw std::invalid_argument("invalid sparse KV offload block size");
+    }
+    const uint32_t min_hbm = budget.test_hbm_blocks == 0 ? 2 : budget.test_hbm_blocks;
+    if (min_hbm < 2 || min_hbm > budget.max_blocks) {
+        throw std::invalid_argument("sparse KV offload requires at least two HBM blocks, including sentinel 0");
+    }
+    if (budget.offload_block_bytes > std::numeric_limits<size_t>::max() - budget.common_gpu_block_bytes
+        || budget.common_gpu_block_bytes > std::numeric_limits<size_t>::max() - budget.host_gpu_metadata_bytes) {
+        throw std::invalid_argument("sparse KV offload per-block GPU byte overflow");
+    }
+    const size_t gpu_per_hbm  = budget.offload_block_bytes + budget.common_gpu_block_bytes;
+    const size_t gpu_per_host = budget.common_gpu_block_bytes + budget.host_gpu_metadata_bytes;
+    if (budget.fixed_gpu_bytes > budget.gpu_bytes
+        || min_hbm > (budget.gpu_bytes - budget.fixed_gpu_bytes) / gpu_per_hbm) {
+        throw std::invalid_argument("GPU budget cannot hold sparse KV offload fixed storage and two HBM blocks");
+    }
+    size_t remaining_gpu = budget.gpu_bytes - budget.fixed_gpu_bytes - static_cast<size_t>(min_hbm) * gpu_per_hbm;
+
+    size_t max_host = std::min<size_t>(budget.host_bytes / budget.offload_block_bytes, budget.max_blocks - min_hbm);
+    if (gpu_per_host > 0) {
+        max_host = std::min<size_t>(max_host, remaining_gpu / gpu_per_host);
+    }
+    const uint32_t host = static_cast<uint32_t>(max_host);
+    remaining_gpu -= static_cast<size_t>(host) * gpu_per_host;
+
+    const uint32_t extra_hbm =
+        budget.test_hbm_blocks != 0 ?
+            0 :
+            static_cast<uint32_t>(std::min<size_t>(remaining_gpu / gpu_per_hbm, budget.max_blocks - min_hbm - host));
+    return {min_hbm + extra_hbm, host};
+}
+
 CacheConfig CacheConfigCreator::createWarmupConfig(const ModelConfig&       model_config,
                                                    const ParallelismConfig& parallelism_config,
                                                    int                      gen_num_per_cycle) {
@@ -464,7 +526,23 @@ CacheConfig CacheConfigCreator::createWarmupConfig(const ModelConfig&       mode
     const auto main_range = stageLayerRange(parallelism_config, parallelism_config.pp_rank, model_config.num_layers);
     config.global_layer_begin = main_range.begin;
     config.stage_layer_count  = main_range.size;
-    config.applyGroupBlockNums(std::vector<uint32_t>(config.groups().size(), 2));
+    // Offload warmup exercises one Host block in addition to the two HBM blocks.
+    const uint32_t blocks = kv_cache_config.enable_sparse_kv_offload ? 3 : 2;
+    config.applyGroupBlockNums(std::vector<uint32_t>(config.groups().size(), blocks));
+    if (kv_cache_config.enable_sparse_kv_offload) {
+        validateOffloadPolicy(kv_cache_config);
+        for (const GroupBase& group : config.groups()) {
+            if (group.policy.offload.enabled) {
+                RTP_LLM_CHECK_WITH_INFO(group.policy.offload.max_selected_rows > 0,
+                                        "offload warmup requires a positive selection for tag=%s",
+                                        group.tag.c_str());
+                config.tiered_cache_configs.emplace(
+                    group.tag, TieredCacheConfig{blocks, 2, group.policy.offload.max_selected_rows});
+            }
+        }
+        RTP_LLM_CHECK_WITH_INFO(!config.tiered_cache_configs.empty(),
+                                "offload warmup requires at least one declared offload group");
+    }
     return config;
 }
 
@@ -498,7 +576,12 @@ CacheConfig CacheConfigCreator::createConfig(const ModelConfig&                 
         config.disable_decode_first_malloc_device_reuse |= draft.config.disable_decode_first_malloc_device_reuse;
         config.use_typed_cache_regions |= draft.config.use_typed_cache_regions;
         for (int slot = 0; slot < num_mtp_modules; ++slot) {
+            const size_t model_id = config.moduleCount();
             config.addDraftTopology(draft.groups, draft.layers);
+            const auto prefix = "mtp." + std::to_string(model_id) + ".";
+            for (const auto& [tag, count] : draft.config.offload_runtime_counts) {
+                config.offload_runtime_counts[prefix + tag] = count;
+            }
         }
     }
     // PP layer window: main slice of this stage, extended past mainLayerNum()
@@ -670,6 +753,185 @@ uint32_t CacheConfigCreator::computeLocalBlockNum(const CacheConfig&            
     // Only the baseline candidate is available here. Group capacities are
     // applied after runtime cross-rank agreement, before any pool allocation.
     return block_num;
+}
+
+uint32_t CacheConfigCreator::configureOffloadCapacity(CacheConfig&         config,
+                                                      const KVCacheConfig& kv_cache_config,
+                                                      size_t               gpu_bytes,
+                                                      size_t               max_write_rows) {
+    RTP_LLM_CHECK_WITH_INFO(kv_cache_config.enable_sparse_kv_offload, "tiered cache capacity requires sparse offload");
+    if (const auto it = config.tier_pools.find(Tier::DEVICE); it != config.tier_pools.end()) {
+        RTP_LLM_CHECK_WITH_INFO(
+            std::all_of(it->second.begin(),
+                        it->second.end(),
+                        [](const auto& pool) { return pool.weight == 1 && pool.group_tags.size() <= 1; }),
+            "sparse KV offload requires unit, unshared DEVICE KV cache pool block weights");
+    }
+    validateOffloadPolicy(kv_cache_config);
+    RTP_LLM_CHECK_WITH_INFO(kv_cache_config.sparse_kv_offload_host_mb_per_rank >= 0,
+                            "sparse_kv_offload_host_mb_per_rank must be non-negative");
+    if (kv_cache_config.sparse_kv_offload_host_mb_per_rank == 0) {
+        RTP_LLM_LOG_WARNING(
+            "enable_sparse_kv_offload=true with sparse_kv_offload_host_mb_per_rank=0 allocates 0 pinned host blocks; "
+            "set --sparse_kv_offload_host_mb_per_rank > 0 to offload KV to host memory");
+    }
+    TieredCacheBudget budget;
+    budget.gpu_bytes = gpu_bytes;
+    addBudgetBytes(budget.host_bytes, 1024 * 1024, kv_cache_config.sparse_kv_offload_host_mb_per_rank);
+    if (kv_cache_config.test_block_num > 0) {
+        budget.max_blocks = static_cast<uint32_t>(
+            std::min<int64_t>(kv_cache_config.test_block_num, std::numeric_limits<int32_t>::max()));
+    }
+    std::map<std::string, TieredCacheConfig> tiered;
+    for (const GroupBase& group : config.groups()) {
+        const auto& policy      = group.policy;
+        const auto  block_bytes = config.blockSizeBytesForGroup(group.tag);
+        if (!policy.offload.enabled) {
+            RTP_LLM_CHECK_WITH_INFO(policy.memory_placement == CacheMemoryPlacement::DEVICE,
+                                    "sparse KV offload does not support non-DEVICE cache group tag=%s",
+                                    group.tag.c_str());
+            if (policy.explicit_block_num > 0) {
+                addBudgetBytes(budget.fixed_gpu_bytes, block_bytes, policy.explicit_block_num);
+            } else {
+                addBudgetBytes(budget.common_gpu_block_bytes, block_bytes);
+            }
+            continue;
+        }
+        RTP_LLM_CHECK_WITH_INFO(policy.group_type == CacheGroupType::FULL && policy.explicit_block_num == 0
+                                    && policy.memory_placement == CacheMemoryPlacement::DEVICE,
+                                "offload tag=%s requires a paged FULL DEVICE group",
+                                group.tag.c_str());
+        RTP_LLM_CHECK_WITH_INFO(group.kvScaleStrideBytes() == 0,
+                                "offload tag=%s does not support separate scale buffers",
+                                group.tag.c_str());
+        const auto pages  = group.kernelBlocksPerKvBlock();
+        const auto layout = group.spec->entryLayout();
+        layout.validate(group.kvBlockStrideBytes() / pages);
+        const uint32_t page_rows = layout.rows_per_page;
+        RTP_LLM_CHECK_WITH_INFO(pages <= UINT32_MAX / page_rows, "offload entry count overflow");
+        const uint32_t rows     = page_rows * pages;
+        const uint32_t selected = policy.offload.max_selected_rows;
+        RTP_LLM_CHECK_WITH_INFO(policy.offload.max_requests > 0 && selected % policy.offload.max_requests == 0,
+                                "offload selection capacity must contain a whole hot-cache quota per request");
+        const TieredCacheConfig capacity{0, 0, selected};
+        const uint64_t resident = capacity.residentRows(page_rows);
+        RTP_LLM_CHECK_WITH_INFO(
+            selected > 0 && resident < static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
+            "offload tag=%s needs a positive selection fitting int32 after page alignment, S=%u page=%u",
+            group.tag.c_str(),
+            selected,
+            page_rows);
+        budget.max_blocks =
+            std::min<uint32_t>(budget.max_blocks, (std::numeric_limits<int32_t>::max() - resident) / rows);
+        const size_t owners        = config.layerIdsForGroup(group.tag).size();
+        if (owners == 0) {
+            tiered.emplace(group.tag, capacity);
+            continue;
+        }
+        const auto   runtime_count = config.offload_runtime_counts.find(group.tag);
+        const size_t runtimes = runtime_count == config.offload_runtime_counts.end() ? owners : runtime_count->second;
+        RTP_LLM_CHECK_WITH_INFO(runtimes > 0 && runtimes <= owners,
+                                "offload tag=%s has invalid runtime count=%zu for %zu storages",
+                                group.tag.c_str(),
+                                runtimes,
+                                owners);
+        addBudgetBytes(budget.offload_block_bytes, block_bytes);
+        RTP_LLM_CHECK_WITH_INFO(
+            block_bytes % pages == 0, "offload tag=%s has a partial page stride", group.tag.c_str());
+        addBudgetBytes(budget.fixed_gpu_bytes, block_bytes / pages, resident / page_rows);
+        // Reserve worst-case per-layer 64 KiB GPUDirect RDMA stride padding.
+        const size_t per_layer_page_bytes = group.kvBlockStrideBytes() / pages;
+        const size_t layer_align_pad =
+            kOffloadRdmaAlignmentBytes - std::gcd(per_layer_page_bytes, kOffloadRdmaAlignmentBytes);
+        addBudgetBytes(budget.fixed_gpu_bytes, layer_align_pad, owners);
+        // Per-runtime host mapping plus one shared owners scratch buffer per model/tag.
+        // HBM backing rows never enter the hot cache and need no mapping/owners entries.
+        const size_t owner_buffers = 1;
+        addBudgetBytes(budget.host_gpu_metadata_bytes,
+                       kOffloadHostMapBytesPerRow * static_cast<size_t>(rows),
+                       runtimes + owner_buffers);
+        addBudgetBytes(budget.common_gpu_block_bytes, kOffloadGenerationBytesPerBlock);  // generations shared by tag
+        size_t runtime_fixed = 0;
+        addBudgetBytes(runtime_fixed, kOffloadResidentMetaBytesPerRow, resident);
+        addBudgetBytes(runtime_fixed, kOffloadSelectedScratchBytesPerRow, selected);
+        // Request identity/generation, quota binding, per-request RR cursor and
+        // pending counters. Admission reuses the existing write-index scratch.
+        addBudgetBytes(runtime_fixed, kOffloadRequestMetaBytesPerRequest, policy.offload.max_requests);
+        addBudgetBytes(runtime_fixed, kOffloadRuntimeScalarBytes);
+        addBudgetBytes(budget.fixed_gpu_bytes, runtime_fixed, runtimes);
+        size_t pack_indices = 0;
+        addBudgetBytes(pack_indices, kOffloadWriteIndexBytesPerRow, max_write_rows);
+        addBudgetBytes(budget.fixed_gpu_bytes, pack_indices, owners);
+        addBudgetBytes(budget.fixed_gpu_bytes, block_bytes / pages, (max_write_rows + page_rows - 1) / page_rows);
+        tiered.emplace(group.tag, capacity);
+    }
+    RTP_LLM_CHECK_WITH_INFO(!tiered.empty(), "model declares no sparse KV offload groups");
+    const auto [hbm, host] = solveTieredCacheCapacity(budget);
+    const uint32_t total   = hbm + host;
+    for (auto& [tag, capacity] : tiered) {
+        capacity.total_blocks    = total;
+        capacity.hbm_blocks      = hbm;
+        const auto&  group       = config.group(tag);
+        const size_t block_bytes = config.blockSizeBytesForGroup(tag);
+        const size_t page_rows   = group.spec->entryLayout().rows_per_page;
+        const size_t resident    = capacity.residentRows(page_rows);
+        const size_t hot_bytes   = (block_bytes / group.kernelBlocksPerKvBlock()) * (resident / page_rows);
+        RTP_LLM_LOG_INFO("sparse KV offload tag=%s H=%u P=%u N=%u R=%u S=%u host_bytes=%zu resident_bytes=%zu",
+                         tag.c_str(),
+                         hbm,
+                         host,
+                         total,
+                         static_cast<uint32_t>(resident),
+                         capacity.max_selected_rows,
+                         static_cast<size_t>(host) * block_bytes,
+                         static_cast<size_t>(hbm) * block_bytes + hot_bytes);
+    }
+    config.tiered_cache_configs = std::move(tiered);
+    const size_t hbm_bytes      = static_cast<size_t>(hbm) * budget.offload_block_bytes;
+    const size_t common_bytes   = static_cast<size_t>(total) * budget.common_gpu_block_bytes;
+    const size_t host_meta      = static_cast<size_t>(host) * budget.host_gpu_metadata_bytes;
+    RTP_LLM_LOG_INFO(
+        "sparse KV offload bytes: GPU=%zu host=%zu HBM_backing=%zu common_gpu=%zu host_metadata=%zu fixed_gpu=%zu",
+        budget.fixed_gpu_bytes + hbm_bytes + common_bytes + host_meta,
+        static_cast<size_t>(host) * budget.offload_block_bytes,
+        hbm_bytes,
+        common_bytes,
+        host_meta,
+        budget.fixed_gpu_bytes);
+    return total;
+}
+
+uint32_t CacheConfigCreator::computeLocalOffloadConfig(CacheConfig&                       config,
+                                                       const ModelConfig&                 model_config,
+                                                       const RuntimeConfig&               runtime_config,
+                                                       const KVCacheConfig&               kv_cache_config,
+                                                       const ParallelismConfig&           parallelism_config,
+                                                       const std::optional<WarmUpResult>& warm_up_result) {
+    const auto bytes = MemoryEvaluationHelper::getKVCacheMemorySize(
+        runtime_config, kv_cache_config, model_config, parallelism_config, warm_up_result, std::nullopt);
+    RTP_LLM_CHECK_WITH_INFO(runtime_config.max_generate_batch_size > 0,
+                            "offload requires a positive decode batch size");
+    const size_t query_tokens = std::max<int64_t>(1, model_config.gen_num_per_cycle + 1);
+    RTP_LLM_CHECK_WITH_INFO(query_tokens <= std::numeric_limits<size_t>::max()
+                                                / static_cast<size_t>(runtime_config.max_generate_batch_size),
+                            "sparse KV offload write capacity overflow");
+    return configureOffloadCapacity(
+        config, kv_cache_config, bytes, runtime_config.max_generate_batch_size * query_tokens);
+}
+
+uint32_t CacheConfigCreator::synchronizeOffloadConfig(CacheConfig&             config,
+                                                      const ParallelismConfig& parallelism_config) {
+    RTP_LLM_CHECK_WITH_INFO(!config.tiered_cache_configs.empty(), "missing sparse KV offload capacity");
+    const auto&    local = config.tiered_cache_configs.begin()->second;
+    const uint32_t hbm   = synchronizeBlockNum(local.hbm_blocks, parallelism_config, config);
+    // Encode P + 1 because the existing capacity agreement requires positive counts.
+    const uint32_t host = synchronizeBlockNum(local.total_blocks - local.hbm_blocks + 1, parallelism_config) - 1;
+    RTP_LLM_CHECK_WITH_INFO(hbm >= 2, "sparse KV offload requires two HBM blocks on every rank");
+    for (auto& [tag, capacity] : config.tiered_cache_configs) {
+        capacity.hbm_blocks   = hbm;
+        capacity.total_blocks = hbm + host;
+    }
+    return hbm + host;
 }
 
 uint32_t CacheConfigCreator::synchronizeBlockNum(uint32_t                 candidate_block_num,

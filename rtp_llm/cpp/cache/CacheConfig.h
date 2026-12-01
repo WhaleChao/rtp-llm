@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -22,6 +23,16 @@
 #include "rtp_llm/cpp/utils/StringUtil.h"
 
 namespace rtp_llm {
+
+struct TieredCacheConfig {
+    uint32_t total_blocks      = 0;
+    uint32_t hbm_blocks        = 0;
+    uint32_t max_selected_rows = 0;
+
+    uint64_t residentRows(uint32_t rows_per_page) const {
+        return (static_cast<uint64_t>(max_selected_rows) + rows_per_page - 1) / rows_per_page * rows_per_page;
+    }
+};
 
 using PPBlockNumOverrides = std::unordered_map<std::string, uint32_t>;
 
@@ -110,6 +121,8 @@ public:
                                       const std::map<std::string, std::vector<std::string>>& members_by_tag,
                                       const std::map<std::string, std::string>&              inherited_weight_source_by_tag = {});
     const std::string& poolName(Tier tier, const std::string& group_tag) const;
+    std::map<std::string, TieredCacheConfig> tiered_cache_configs;
+    std::map<std::string, size_t>            offload_runtime_counts;
 
     // Accepted-prefix replay is enabled for target LINEAR groups during MTP.
     // The plan identifies participating target pools by their qualified tags.

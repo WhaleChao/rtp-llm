@@ -42,6 +42,11 @@ public:
             config.total_size_bytes      = layout.total_size_bytes;
             config.memory_layouts.push_back(std::move(layout));
         }
+        const auto tiered = cache_config.tiered_cache_configs.find(group.tag);
+        if (tiered != cache_config.tiered_cache_configs.end()) {
+            config.offload        = tiered->second;
+            config.offload_layout = spec->entryLayout();
+        }
         return config;
     }
 

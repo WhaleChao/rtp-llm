@@ -15,6 +15,30 @@ cuda13_torch_link_deps = select({
     "//conditions:default": [],
 })
 
+cc_test(
+    name = "tiered_cache_config_test",
+    srcs = ["TieredCacheConfigTest.cc"],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/cpp/cache:cache_core",
+        "//rtp_llm/cpp/cache:cache_config",
+    ] + select({
+        "@//:using_rocm": [
+            "//rtp_llm/models_py/bindings/core:exec_ctx_rocm",
+        ],
+        "//conditions:default": [
+            "//rtp_llm/models_py/bindings/cuda/ops:cuda_impl",
+            "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
+            "@local_config_cuda//cuda:cuda_headers",
+            "@local_config_cuda//cuda:cudart",
+        ],
+    }) + cuda13_torch_link_deps + torch_deps() + [
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+    env = {},
+)
+
 test_copts = [
     "-fno-access-control",
 ] + copts()
@@ -224,6 +248,8 @@ cc_library(
     copts = copts(),
     deps = [
         "//rtp_llm/cpp/cache:cache_core",
+        "//rtp_llm/cpp/cache:coordinator_cache_manager",
+        "//rtp_llm/models_py/bindings:op_defs",
         "//rtp_llm/cpp/pybind:py_utils",
         "//rtp_llm/cpp/pybind:th_compute_lib",
     ] + torch_deps(),
@@ -359,6 +385,7 @@ cc_test(
     data = [],
     copts = test_copts,
     deps = test_deps + [
+        "//rtp_llm/cpp/cache/connector/p2p:layer_block_converter",
         "//rtp_llm/cpp/cache/connector/p2p/test:mock_generate_stream",
         ":block_pool_test_helper",
         "//rtp_llm/cpp/cache/block_tree_cache",

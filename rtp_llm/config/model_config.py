@@ -178,6 +178,7 @@ class ModelConfig(CppModelConfig):
     # Python-only fields that are allowed to be set
     _python_fields = {
         "is_mtp",
+        "mtp_layer_offset",
         "is_deepseek_v41",
         "deepseek_v41_config",
         "hy4_config",
@@ -798,6 +799,10 @@ class ModelConfig(CppModelConfig):
         # Additional Python-only fields
         self.indexer_types: Optional[list[str]] = None
         self.is_mtp: bool = False
+        self.index_topk_freq: int = 1
+        self.index_skip_topk_offset: Optional[int] = None
+        self.index_topk_pattern = None
+        self.indexer_types = None
         self.is_deepseek_v41: bool = False
         self.deepseek_v41_config = None
         self.hy4_config = None

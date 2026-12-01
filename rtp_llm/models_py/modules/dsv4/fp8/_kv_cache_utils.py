@@ -141,6 +141,7 @@ class PoolBinding:
         "pool_spec",
         "compressor",
         "indexer",
+        "offload_plan",
     )
 
     def __init__(
@@ -154,6 +155,7 @@ class PoolBinding:
         pool_spec: Any,
         compressor: Any = None,
         indexer: Any = None,
+        offload_plan: Any = None,
     ) -> None:
         self.layer_id = layer_id
         self.compress_ratio = compress_ratio
@@ -163,6 +165,7 @@ class PoolBinding:
         self.pool_spec = pool_spec
         self.compressor = compressor
         self.indexer = indexer
+        self.offload_plan = offload_plan
 
     @classmethod
     def from_owner(cls, owner: Any) -> "PoolBinding":
@@ -176,6 +179,7 @@ class PoolBinding:
             pool_spec=owner._pool_spec or {},
             compressor=owner.compressor,
             indexer=owner.indexer,
+            offload_plan=owner.offload_plan,
         )
 
     def pool_meta(self, attn_type: str):
@@ -202,6 +206,16 @@ class PoolBinding:
         )
 
     def pool_view_3d_fp8(self, attn_type: str) -> Optional[torch.Tensor]:
+        if attn_type == _kv.CSA_KV and self.offload_plan is not None:
+            payload = self.offload_plan.storage.resident_planes[0]
+            return payload.as_strided(
+                (
+                    payload.shape[0],
+                    payload.shape[1],
+                    _DSV4_FP8_KV_ENTRY_BYTES,
+                ),
+                (payload.stride(0), _DSV4_FP8_KV_ENTRY_BYTES, 1),
+            )
         dt, vd, sb, raw, _ = self.pool_meta(attn_type)
         if raw is None or dt != torch.uint8 or vd <= 0 or sb < vd:
             return None
@@ -211,6 +225,8 @@ class PoolBinding:
         return self.pool_meta(attn_type)[3]
 
     def pool_entries_per_block(self, attn_type: str) -> int:
+        if attn_type == _kv.CSA_KV and self.offload_plan is not None:
+            return int(self.offload_plan.storage.resident_planes[0].shape[1])
         _, _, sb, raw, bpe = self.pool_meta(attn_type)
         return sb // bpe if (raw is not None and bpe > 0) else 0
 
@@ -272,6 +288,8 @@ class PoolBinding:
 
 class PoolBackedModule(nn.Module):
     """Base class for modules backed by framework-managed paged pools."""
+
+    offload_plan: Any = None
 
     def __init__(self) -> None:
         super().__init__()
