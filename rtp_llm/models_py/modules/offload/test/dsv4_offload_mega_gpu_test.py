@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import torch
 
-from rtp_llm.models_py.modules.offload.test.dsv4_offload_gpu_test import make_runtime
 from rtp_llm.models_py.modules.offload.plan import LayerOffloadPlan
+from rtp_llm.models_py.modules.offload.test.dsv4_offload_gpu_test import make_runtime
 
 
 class Dsv4OffloadMegaGpuTest(unittest.TestCase):
@@ -33,9 +33,10 @@ class Dsv4OffloadMegaGpuTest(unittest.TestCase):
                 self._compare_mega_csa(batch_size, q_len)
 
     def test_deployment_verify_shape_uses_non_mega_path(self):
-        from rtp_llm.models_py.modules.dsv4.fp8.decode.mega_csa_adapter import (
+        from rtp_llm.models_py.modules.dsv4.fp8.decode.mega_adapter import (
             MegaCSAAdapter,
         )
+
         hidden = torch.empty((150, 4, 1, 1), device="cuda")
         self.assertFalse(
             MegaCSAAdapter.supports_decode_shape(
@@ -48,27 +49,30 @@ class Dsv4OffloadMegaGpuTest(unittest.TestCase):
         from rtp_llm.models_py.modules.dsv4.fp8.decode.decode_attn_metadata import (
             build_decode_metadata_fp8,
         )
-        from rtp_llm.models_py.modules.dsv4.fp8.decode.mega_csa_weights import (
+        from rtp_llm.models_py.modules.dsv4.fp8.decode.mega_weights import (
             FLASH_GEOMETRY,
             HC,
         )
-        from rtp_llm.models_py.modules.dsv4.fp8.test.test_mega_csa_rtp_eager import (
-            MegaCSARTPEagerTest,
-            _make_pools,
-            _fill_random_context,
+        from rtp_llm.models_py.modules.dsv4.fp8.test.mega_attention_test_utils import (
+            fill_random_mega_context,
+            make_mega_layer,
+            make_mega_pools,
         )
         from rtp_llm.models_py.modules.dsv4.kv_cache_utils import CSA_KV
 
         device = torch.device("cuda", torch.cuda.current_device())
-        block, mega_runtime, adapter = MegaCSARTPEagerTest._make_layer(
-            device, FLASH_GEOMETRY
+        block, mega_runtime, adapter = make_mega_layer("csa", device, FLASH_GEOMETRY)
+        native = make_mega_pools("csa", device, batch_size=batch_size, max_seq_len=1024)
+        offloaded = make_mega_pools(
+            "csa", device, batch_size=batch_size, max_seq_len=1024
         )
-        native = _make_pools(device, batch_size=batch_size, max_seq_len=1024)
-        offloaded = _make_pools(device, batch_size=batch_size, max_seq_len=1024)
-        _fill_random_context(native, device, seed=123)
-        _fill_random_context(offloaded, device, seed=123)
+        fill_random_mega_context("csa", native, device, seed=123)
+        fill_random_mega_context("csa", offloaded, device, seed=123)
         runtime, host_raw, resident_raw = make_runtime(
-            maximum=batch_size * 4 * 2048, page=64, total=offloaded.tensors[CSA_KV].shape[0]
+            maximum=batch_size * 4 * 2048,
+            page=64,
+            total=offloaded.tensors[CSA_KV].shape[0],
+            max_requests=batch_size,
         )
         host_raw.copy_(offloaded.tensors[CSA_KV][2:].cpu())
         resident_raw[:2].copy_(offloaded.tensors[CSA_KV][:2])
@@ -124,6 +128,7 @@ class Dsv4OffloadMegaGpuTest(unittest.TestCase):
         graph.replay()
         torch.cuda.synchronize()
         torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

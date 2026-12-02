@@ -3193,6 +3193,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, InflightSwaGcMatchesCommittedFront
     constexpr int upper_bound      = 68;
     constexpr int reserve_step     = 3;
     constexpr int block_tokens     = 4;
+    constexpr int window_tokens    = 8;
+    constexpr int window_begin     = (completed_length - window_tokens) / block_tokens;
     constexpr int completed_slots  = (completed_length + reserve_step + block_tokens - 1) / block_tokens;
     constexpr int reserved_slots   = (upper_bound + reserve_step + block_tokens - 1) / block_tokens;
     for (const bool reuse_cache : {false, true}) {
@@ -3200,8 +3202,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, InflightSwaGcMatchesCommittedFront
         auto config = makeSingleGroupCacheConfig(
             makeMhaSpec("swa", block_tokens, DataType::TYPE_FP16, 1, 1), CacheGroupType::SWA, 1, 64);
         auto groups                               = config.moduleTopology(0).groups();
-        groups.front().policy.sliding_window_size = 8;
-        groups.front().policy.active_tail_blocks  = 2;
+        groups.front().policy.sliding_window_size = window_tokens;
+        groups.front().policy.active_tail_blocks  = window_tokens / block_tokens;
         groups.front().policy.enable_prefix_reuse = true;
         config.setTopology(std::move(groups), config.moduleTopology(0).layers());
         auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
@@ -3233,11 +3235,11 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, InflightSwaGcMatchesCommittedFront
             EXPECT_FALSE(isNullBlockIdx(reserved[position]));
         }
 
-        // Both the old attention window (tokens 24..31) and every future page survive.
-        for (size_t position = 4; position < completed.size(); ++position) {
+        // The committed window and its partial reservation retain their original pages.
+        for (size_t position = window_begin; position < completed.size(); ++position) {
             EXPECT_EQ(reserved[position], completed[position]);
         }
-        for (size_t position = 0; position < 4; ++position) {
+        for (size_t position = 0; position < window_begin; ++position) {
             EXPECT_TRUE(isNullBlockIdx(reserved[position]));
         }
         allocator->free(FreeInfo{baseline, nullptr});

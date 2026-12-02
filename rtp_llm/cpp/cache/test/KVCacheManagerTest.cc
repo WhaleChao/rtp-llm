@@ -117,20 +117,20 @@ TEST_F(KVCacheManagerTest, RegistrationUsesNativeBuffersAndExcludesHotRows) {
     const auto compressed           = SpecBuilder::build(desc, context);
     EXPECT_EQ(compressed->block_size_bytes(), 2u * 8192u);
     for (const auto& spec :
-         std::vector<KVCacheSpecPtr>{compressed, test::makeResolvedMhaSpec(TYPE_INT8, 2, 8, 8, "sparse_heads")}) {
+         std::vector<KVCacheSpecPtr>{compressed, test::makeResolvedMlaSpec(TYPE_BF16, 16, 8, 8, "mla")}) {
         auto config = test::makeSingleGroupCacheConfig(spec, CacheGroupType::FULL, 2, 6);
         config.tiered_cache_configs.emplace(spec->tag, TieredCacheConfig{6, 2, 17});
         KVCacheManager manager(config);
         ASSERT_TRUE(manager.init());
         LayerBlockConverterImpl converter(manager.coordinator_manager_);
         const auto              buffers = converter.getAllBuffers();
-        ASSERT_EQ(buffers.size(), spec->scale_block_size_bytes() ? 8u : 4u);
+        ASSERT_EQ(buffers.size(), 4u);
         size_t host_bytes = 0, device_bytes = 0;
         for (const auto& [block, block_stride] : buffers) {
             EXPECT_EQ(block_stride, block.size_bytes / (block.is_cuda ? 2u : 4u));
             (block.is_cuda ? device_bytes : host_bytes) += block.size_bytes;
         }
-        const size_t block_bytes = spec->block_size_bytes() + spec->scale_block_size_bytes();
+        const size_t block_bytes = spec->block_size_bytes();
         EXPECT_EQ(device_bytes, 2u * 2u * block_bytes);
         EXPECT_EQ(host_bytes, 2u * 4u * block_bytes);
         for (const int block_id : {1, 2, 5}) {
@@ -4037,7 +4037,7 @@ TEST_F(KVCacheManagerTest, AllocationWaitBackoffBoundsRepeatedPrefixRollback) {
 
 TEST_F(KVCacheManagerTest, OffloadCapacityChargesEveryPhysicalOwner) {
     autil::EnvGuard test_hbm_guard("RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS", "2");
-    auto config =
+    auto            config =
         makeSingleGroupCacheConfig(makeResolvedMlaSpec(TYPE_BF16, 16, 8, 4, "default"), CacheGroupType::FULL, 2, 6);
     auto policy    = config.group("default").policy;
     policy.offload = {true, 8};
@@ -4058,7 +4058,7 @@ TEST_F(KVCacheManagerTest, OffloadCapacityChargesEveryPhysicalOwner) {
 
 TEST_F(KVCacheManagerTest, DisabledOffloadKeepsLegacyCapacityAndNoTieredStorage) {
     autil::EnvGuard test_hbm_guard("RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS", "2");
-    auto config =
+    auto            config =
         makeSingleGroupCacheConfig(makeResolvedMlaSpec(TYPE_BF16, 16, 8, 4, "default"), CacheGroupType::FULL, 2, 6);
     KVCacheConfig options;
     options.test_block_num                     = 6;
@@ -4072,7 +4072,7 @@ TEST_F(KVCacheManagerTest, DisabledOffloadKeepsLegacyCapacityAndNoTieredStorage)
 
 TEST_F(KVCacheManagerTest, OffloadCapacityChargesSharedRuntimeOnceButKeepsBothStorages) {
     autil::EnvGuard test_hbm_guard("RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS", "2");
-    ModelConfig model;
+    ModelConfig     model;
     model.num_layers                   = 2;
     model.data_type                    = TYPE_BF16;
     model.attn_config.use_mla          = true;
@@ -4106,7 +4106,7 @@ TEST_F(KVCacheManagerTest, OffloadCapacityChargesSharedRuntimeOnceButKeepsBothSt
 
 TEST_F(KVCacheManagerTest, WarmupOffloadPublishesRealStorageWithDeploymentSelectionCapacity) {
     autil::EnvGuard test_hbm_guard("RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS", "100");
-    ModelConfig model;
+    ModelConfig     model;
     model.num_layers                          = 2;
     model.data_type                           = TYPE_BF16;
     model.attn_config.use_mla                 = true;
@@ -4146,7 +4146,7 @@ TEST_F(KVCacheManagerTest, WarmupOffloadPublishesRealStorageWithDeploymentSelect
 
 TEST_F(KVCacheManagerTest, OffloadMtpBudgetsDraftAndProjectsItsStorageToLocalLayer) {
     autil::EnvGuard test_hbm_guard("RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS", "2");
-    ModelConfig model;
+    ModelConfig     model;
     model.num_layers                   = 2;
     model.data_type                    = TYPE_BF16;
     model.attn_config.use_mla          = true;
@@ -4154,13 +4154,13 @@ TEST_F(KVCacheManagerTest, OffloadMtpBudgetsDraftAndProjectsItsStorageToLocalLay
     model.attn_config.rope_head_dim    = 8;
     model.attn_config.tokens_per_block = 4;
     KVCacheSpecDesc desc;
-    desc.tag                   = "default";
-    desc.cache_type            = MultiHeadLatentAttention;
+    desc.tag                  = "default";
+    desc.cache_type           = MultiHeadLatentAttention;
     desc.offload              = CacheOffloadPolicy{true, 16, 1, "rr", 0};
-    model.kv_cache_spec_descs  = {{desc}, {desc}};
-    auto draft                 = model;
-    draft.num_layers           = 1;
-    draft.kv_cache_spec_descs  = {{desc}};
+    model.kv_cache_spec_descs = {{desc}, {desc}};
+    auto draft                = model;
+    draft.num_layers          = 1;
+    draft.kv_cache_spec_descs = {{desc}};
     KVCacheConfig options;
     options.enable_sparse_kv_offload           = true;
     options.sparse_kv_offload_host_mb_per_rank = 1;
@@ -4190,21 +4190,22 @@ TEST_F(KVCacheManagerTest, OffloadMtpBudgetsDraftAndProjectsItsStorageToLocalLay
 }
 
 TEST_F(KVCacheManagerTest, OffloadImportHoldsHostBlockUntilReleaseAndInvalidatesOnReallocation) {
-    auto config = makeSingleGroupCacheConfig(makeResolvedMlaSpec(TYPE_BF16, 16, 8, 8, "default"), CacheGroupType::FULL, 1, 3);
+    auto config =
+        makeSingleGroupCacheConfig(makeResolvedMlaSpec(TYPE_BF16, 16, 8, 8, "default"), CacheGroupType::FULL, 1, 3);
     config.tiered_cache_configs.emplace("default", TieredCacheConfig{3, 2, 8});
     KVCacheManager manager(config);
     ASSERT_TRUE(manager.init());
     auto resource = std::make_shared<BatchKVCacheResource>();
     resource->resetBatchSize(1);
     resource->initGroups(config.topologyPtr());
-    auto tokens = makeDSV4CompleteTokenIds(16, 16, 8);
+    auto       tokens = makeDSV4CompleteTokenIds(16, 16, 8);
     MallocInfo info{resource, tokens};
     info.reuse_cache         = false;
     info.enable_cache_lookup = false;
     ASSERT_TRUE(manager.malloc(info).success);
     auto held = manager.incrKVCacheRef(resource->cacheResource(0), resource->cacheKeys(0), /*is_connector=*/true);
     ASSERT_TRUE(held);
-    auto pool = manager.coordinator_manager_->groupBlockPools().front();
+    auto        pool    = manager.coordinator_manager_->groupBlockPools().front();
     const auto& storage = pool->allLayerOffloadStorage().front();
     manager.publishOffloadVersions(manager.takeOffloadVersionUpdates(), {"default"});
     const int host_block = 2;
