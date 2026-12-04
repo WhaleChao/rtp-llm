@@ -1458,6 +1458,8 @@ class AttentionInputMetadataTest(unittest.TestCase):
                 self.assertFalse(result.is_prefill)
                 self.assertEqual(result.total_tokens, 0)
                 self.assertEqual(result.context_total_kv_length, 0)
+                self.assertFalse(result.decode_cu_seqlens.is_cuda)
+                self.assertEqual(result.decode_cu_seqlens.tolist(), [0, 1, 2])
                 self.assertEqual(
                     result.decode_cu_seqlens_device.cpu().tolist(), [0, 1, 2]
                 )

@@ -201,6 +201,7 @@ private:
     mutable std::vector<int64_t>                    cached_kv_cache_payload_rows_;
     mutable torch::Tensor                           cached_decode_zeros_device_;
     mutable torch::Tensor                           cached_decode_arange_device_;
+    mutable torch::Tensor                           cached_decode_arange_host_;
     bool                                            deferred_context_total_kv_length_{false};
     std::shared_ptr<KVCacheManager>                 cache_manager_;  // For cache_store access
     torch::Tensor                                   cp_mtp_last_hidden_states_;

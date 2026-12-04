@@ -1148,7 +1148,7 @@ TEST_F(MtpBatchStreamProcessorTest, testDispatchDecodeStream) {
     EXPECT_EQ(stream1->speculativeVerifiedDraftTokens(), 4);
     EXPECT_EQ(stream2->speculativeVerifiedDraftTokens(), 0);
     // Device-state real_seq_len publication moved to the executor layer
-    // (MtpExecutor::publishSyncMtpDeviceState); dispatchDecode itself only
+    // Device state publication on the executor; dispatchDecode itself only
     // performs host bookkeeping now, so no device-state asserts here.
 }
 
@@ -1352,7 +1352,6 @@ TEST_F(MtpBatchStreamProcessorTest, EmptyDSpARKDecodeRoundPreservesEmptyEngramHi
 }
 
 TEST_F(MtpBatchStreamProcessorTest, DSparkGatherReusesEngramHistoryAndDefersReplacedMetadata) {
-    autil::EnvGuard device_input("RTP_LLM_DEVICE_INPUT", "1");
     ModelConfig     model;
     model.max_seq_len                         = 2048;
     model.vocab_size                          = 256;
@@ -1585,7 +1584,7 @@ TEST_F(MtpBatchStreamProcessorTest, testPrepareOneStepSpecDecodeModelInput) {
 }
 
 TEST_F(MtpBatchStreamProcessorTest, testPrepareOneStepSpecDecodeModelInputFromDeviceState) {
-    setenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE", "1", 1);
+    setenv("RTP_LLM_STREAM_ASYNC", "1", 1);
     ModelConfig                 model_config;
     RuntimeConfig               runtime_config;
     SpeculativeExecutionConfig  sp_config;
@@ -1699,7 +1698,7 @@ TEST_F(MtpBatchStreamProcessorTest, testPrepareOneStepSpecDecodeModelInputFromDe
             EXPECT_EQ(position_ids[second], position_ids[first] + 1);
         }
     }
-    unsetenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
+    unsetenv("RTP_LLM_STREAM_ASYNC");
 }
 
 TEST_F(MtpBatchStreamProcessorTest, testExpandTargetVerifyPositionIdsPreservesMropeOffsetFromDevicePrefix) {
@@ -1741,7 +1740,6 @@ TEST_F(MtpBatchStreamProcessorTest, testExpandTargetVerifyPositionIdsPreservesMr
 
 TEST_F(MtpBatchStreamProcessorTest, testprepareDecodeDraftModelInput) {
     autil::EnvGuard             stream_async("RTP_LLM_STREAM_ASYNC", "0");
-    autil::EnvGuard             device_state("RTP_LLM_MTP_ASYNC_DEVICE_STATE", "0");
     ModelConfig                 model_config;
     RuntimeConfig               runtime_config;
     SpeculativeExecutionConfig  sp_config;
@@ -1856,7 +1854,7 @@ TEST_F(MtpBatchStreamProcessorTest, testprepareDecodeDraftModelInput) {
 
     // Device state includes the carried target token. Draft KV and target
     // verification both start one slot before that committed length.
-    autil::EnvGuard                     enabled_device_state("RTP_LLM_MTP_ASYNC_DEVICE_STATE", "1");
+    autil::EnvGuard                     enabled_stream_async("RTP_LLM_STREAM_ASYNC", "1");
     GenerateStream::MtpAsyncDeviceState state1;
     state1.propose_tokens_gpu = torch::tensor({{3}}, torch::kInt32).to(torch::kCUDA);
     state1.next_seq_len_gpu   = torch::tensor({7}, torch::kInt32).to(torch::kCUDA);
@@ -1875,9 +1873,8 @@ TEST_F(MtpBatchStreamProcessorTest, testprepareDecodeDraftModelInput) {
 }
 
 TEST_F(MtpBatchStreamProcessorTest, DraftPreparationPreservesProposalOnlyRowsAndDeviceLengths) {
-    autil::EnvGuard stream_async("RTP_LLM_STREAM_ASYNC", "0");
     for (const auto* enabled : {"0", "1"}) {
-        autil::EnvGuard device_state("RTP_LLM_MTP_ASYNC_DEVICE_STATE", enabled);
+        autil::EnvGuard stream_async("RTP_LLM_STREAM_ASYNC", enabled);
         SCOPED_TRACE(enabled);
         for (bool pending : {false, true}) {
             SCOPED_TRACE(pending);
@@ -1962,7 +1959,6 @@ TEST_F(MtpBatchStreamProcessorTest, DraftPreparationPreservesProposalOnlyRowsAnd
 
 TEST_F(MtpBatchStreamProcessorTest, DraftCacheWritesRemainContiguousAcrossPreparationPaths) {
     autil::EnvGuard             stream_async("RTP_LLM_STREAM_ASYNC", "0");
-    autil::EnvGuard             device_state("RTP_LLM_MTP_ASYNC_DEVICE_STATE", "0");
     ModelConfig                 model_config;
     RuntimeConfig               runtime_config;
     PDSepConfig                 pd_sep_config;
@@ -2004,7 +2000,7 @@ TEST_F(MtpBatchStreamProcessorTest, DraftCacheWritesRemainContiguousAcrossPrepar
         // and explicit positional coordinates must not be rewritten.
         for (int path = 0; path < 4; ++path) {
             SCOPED_TRACE(path);
-            autil::EnvGuard active_device_state("RTP_LLM_MTP_ASYNC_DEVICE_STATE", path >= 2 ? "1" : "0");
+            autil::EnvGuard active_stream_async("RTP_LLM_STREAM_ASYNC", path >= 2 ? "1" : "0");
             stream->setMtpAsyncDeviceState({});
             stream->getSPOutputBuffer()->propose_tokens_gpu = torch::Tensor();
             GptModelInputs input;
@@ -2070,7 +2066,7 @@ TEST_F(MtpBatchStreamProcessorTest, DraftCacheWritesRemainContiguousAcrossPrepar
             stream->setMtpAsyncDeviceState(std::move(state));
             next.sequence_lengths = torch::tensor({99}, torch::kInt32);
             {
-                autil::EnvGuard enabled_device_state("RTP_LLM_MTP_ASYNC_DEVICE_STATE", "1");
+                autil::EnvGuard enabled_stream_async("RTP_LLM_STREAM_ASYNC", "1");
                 processor.prepareDecodeDraftModelInput(groups, next, holder);
             }
             EXPECT_EQ((vector<int>{next_slot}), toVec<int>(next.sequence_lengths));
@@ -2588,7 +2584,6 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdatePrefillPostDraftModelInputShiftsCo
 
 TEST_F(MtpBatchStreamProcessorTest, testUpdateDecodePostDraftModelInput) {
     unsetenv("RTP_LLM_STREAM_ASYNC");
-    unsetenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
     ModelConfig                 model_config;
     RuntimeConfig               runtime_config;
     SpeculativeExecutionConfig  sp_config;
@@ -2667,7 +2662,7 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateDecodePostDraftModelInput) {
 }
 
 TEST_F(MtpBatchStreamProcessorTest, testUpdateDecodePostDraftModelInputKeepsDenseDeviceState) {
-    setenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE", "1", 1);
+    setenv("RTP_LLM_STREAM_ASYNC", "1", 1);
     ModelConfig                 model_config;
     PDSepConfig                 pd_sep_config;
     ProfilingDebugLoggingConfig profiling_debug_logging_config;
@@ -2715,7 +2710,7 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateDecodePostDraftModelInputKeepsDens
     EXPECT_EQ(6, model_input.last_hidden_states.size(0));
     EXPECT_TRUE(torch::equal(hidden_states_d_t, model_output.all_hidden_states));
     EXPECT_FALSE(model_input.is_target_verify);
-    unsetenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
+    unsetenv("RTP_LLM_STREAM_ASYNC");
 }
 
 TEST_F(MtpBatchStreamProcessorTest, testUpdateDecodePostDraftModelInputCompactsComboPositionIds) {
@@ -3148,7 +3143,7 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateOneStepDraftSamplerOutput) {
 }
 
 TEST_F(MtpBatchStreamProcessorTest, testUpdateOneStepDraftSamplerOutputFromDeviceState) {
-    setenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE", "1", 1);
+    setenv("RTP_LLM_STREAM_ASYNC", "1", 1);
 
     ModelConfig                 model_config;
     RuntimeConfig               runtime_config;
@@ -3215,7 +3210,7 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateOneStepDraftSamplerOutputFromDevic
     EXPECT_TRUE(sampler_output.all_probs.is_cuda());
     EXPECT_EQ(expect_all_probs, toVec<float>(sampler_output.all_probs));
 
-    unsetenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
+    unsetenv("RTP_LLM_STREAM_ASYNC");
 }
 
 TEST_F(MtpBatchStreamProcessorTest, updateMultiStepDraftSamplerOutput) {
@@ -4733,13 +4728,12 @@ TEST_F(MtpBatchStreamProcessorTest, testChunkedPrefillDraftCarriesTheNextImageRo
     constexpr int prompt_length = 12;
     constexpr int chunk_length  = 4;
     constexpr int hidden_size   = 4;
-    // Host MROPE inputs exercise the fallback; device DEFAULT inputs also
-    // exercise the CUDA shift when the image is outside the current window.
-    for (const auto& [device_input, mrope] : {std::pair<bool, bool>{false, true}, {true, false}}) {
-        autil::EnvGuard device_input_env("RTP_LLM_DEVICE_INPUT", device_input ? "1" : "0");
+    // Exercise both MROPE (index_factor=3) and DEFAULT (index_factor=1)
+    // position styles when the image falls inside or outside the chunk window.
+    for (bool mrope : {true, false}) {
         for (const auto& [image_start, image_end] : {std::pair<int, int>{0, 1}, {0, 2}, {2, 9}, {4, 9}}) {
-            SCOPED_TRACE(testing::Message() << "device_input=" << device_input << " mrope=" << mrope
-                                            << " image_start=" << image_start << " image_end=" << image_end);
+            SCOPED_TRACE(testing::Message() << "mrope=" << mrope << " image_start=" << image_start
+                                            << " image_end=" << image_end);
             const int   image_length = image_end - image_start;
             const int   factor       = mrope ? 3 : 1;
             ModelConfig model;
@@ -4805,7 +4799,7 @@ TEST_F(MtpBatchStreamProcessorTest, testChunkedPrefillDraftCarriesTheNextImageRo
                 GptModelOutputs output;
                 output.all_hidden_states = torch::zeros({chunk_length, hidden_size});
                 SamplerOutput sampled;
-                sampled.token_ids = torch::tensor({{63}}, torch::kInt32).to(device_input ? torch::kCUDA : torch::kCPU);
+                sampled.token_ids = torch::tensor({{63}}, torch::kInt32).to(input.combo_tokens.device());
                 processor.updatePrefillPostDraftModelInput(groups, input, output, sampled, holder);
 
                 const int shifted_start   = chunk_start + 1;

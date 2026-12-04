@@ -22,8 +22,11 @@
 #include <vector>
 
 #define private public
+#define protected public
+#include "rtp_llm/cpp/normal_engine/AsyncEnv.h"
 #include "rtp_llm/cpp/normal_engine/NormalEngine.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
+#undef protected
 #undef private
 
 #include "rtp_llm/models_py/bindings/core/Types.h"
@@ -1671,7 +1674,6 @@ TEST_F(NormalEngineTest, testPrefillWarmUpUsesCachelessSingleInput) {
 #if USING_CUDA
 TEST_F(NormalEngineTest, testPpPrefillWarmupStaysCachelessWithGenerationGraphBuckets) {
     autil::EnvGuard stream_async("RTP_LLM_STREAM_ASYNC", "0");
-    autil::EnvGuard device_input("RTP_LLM_DEVICE_INPUT", "0");
     ModelConfig     model_config;
     RuntimeConfig   runtime_config;
     KVCacheConfig   kv_cache_config;
@@ -1713,7 +1715,6 @@ TEST_F(NormalEngineTest, testPpPrefillWarmupStaysCachelessWithGenerationGraphBuc
 
 TEST_F(NormalEngineTest, testPpChunkedPrefillWarmupUsesStageCacheAndChunkShapes) {
     autil::EnvGuard stream_async("RTP_LLM_STREAM_ASYNC", "0");
-    autil::EnvGuard device_input("RTP_LLM_DEVICE_INPUT", "0");
     struct WarmupCase {
         int                       budget;
         SpeculativeType           type;
@@ -1808,7 +1809,6 @@ TEST_F(NormalEngineTest, testPpChunkedPrefillWarmupUsesStageCacheAndChunkShapes)
 
 TEST_F(NormalEngineTest, testPpDecodeWarmupUsesStageCacheAndSpeculativeHeadroom) {
     autil::EnvGuard stream_async("RTP_LLM_STREAM_ASYNC", "0");
-    autil::EnvGuard device_input("RTP_LLM_DEVICE_INPUT", "0");
     ModelConfig     model_config;
     RuntimeConfig   runtime_config;
     KVCacheConfig   kv_cache_config;
@@ -3012,12 +3012,68 @@ TEST_F(NormalEngineTest, testRejectOutputVocabWithPrefillCP) {
     EXPECT_THROW(createMockEngine(config), std::exception);
 }
 
-TEST_F(NormalEngineTest, testRejectOutputVocabWithDeviceInput) {
+TEST_F(NormalEngineTest, testOutputVocabPruningWithDeviceInput) {
     CustomConfig config;
-    config.output_vocab_ids = {0, 2, 7};
-    setenv("RTP_LLM_DEVICE_INPUT", "1", 1);
-    EXPECT_THROW(createMockEngine(config), std::exception);
-    unsetenv("RTP_LLM_DEVICE_INPUT");
+    config.output_vocab_ids = {10, 25, 88, 99};
+    ModelConfig   model_config;
+    RuntimeConfig runtime_config;
+    KVCacheConfig kv_cache_config;
+    auto          params = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+    params.model_config_.special_tokens.eos_token_id = 99;
+    const size_t vocab                               = static_cast<size_t>(params.model_config_.output_vocab_padded_size);
+    NormalExecutor::test_model_factory               = [vocab](const GptModelInitParams&) {
+        return std::make_unique<MockModel>(vocab);
+    };
+    struct FactoryResetGuard {
+        ~FactoryResetGuard() {
+            NormalExecutor::test_model_factory = nullptr;
+        }
+    } factory_reset_guard;
+    auto engine = make_shared<NormalEngine>(params, nullptr);
+    THROW_IF_STATUS_ERROR(engine->startLoop());
+
+    auto query                             = make_shared<GenerateInput>();
+    query->input_ids                       = torch::tensor({1, 2, 3, 4}, torch::kInt32);
+    query->generate_config                 = make_shared<GenerateConfig>();
+    query->generate_config->max_new_tokens = 3;
+    query->generate_config->ignore_eos     = true;
+    query->generate_config->is_streaming   = true;
+    auto stream                            = engine->enqueue(query);
+    ASSERT_TRUE(stream != nullptr);
+
+    std::vector<int32_t> generated_tokens;
+    while (true) {
+        auto output = stream->nextOutput();
+        if (!output.ok()) {
+            break;
+        }
+        const auto& ids = output.value().generate_outputs[0].output_ids;
+        generated_tokens.push_back(ids.data_ptr<int32_t>()[ids.numel() - 1]);
+    }
+    ASSERT_EQ(generated_tokens.size(), 3);
+    for (int32_t tok : generated_tokens) {
+        EXPECT_TRUE(tok == 10 || tok == 25 || tok == 88 || tok == 99) << "Unexpected un-restored token id: " << tok;
+    }
+
+    auto* executor = dynamic_cast<NormalExecutor*>(engine->executor_.get());
+    ASSERT_NE(executor, nullptr);
+    ASSERT_TRUE(executor->output_vocab_ids_gpu_.defined());
+
+    ResourceContext resource_context;
+    auto            state_query                  = make_shared<GenerateInput>();
+    state_query->input_ids                       = torch::tensor({1, 2, 3, 4}, torch::kInt32);
+    state_query->generate_config                 = make_shared<GenerateConfig>();
+    state_query->generate_config->max_new_tokens = 3;
+    auto decode_stream                           = make_shared<NormalGenerateStream>(
+        state_query, params.model_config_, params.runtime_config, resource_context, nullptr);
+    decode_stream->setIsContextStream(false);
+    StreamGroups  stream_groups(std::list<GenerateStreamPtr>{decode_stream});
+    SamplerOutput sampler_output;
+    sampler_output.token_ids = torch::full({1}, 2, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+    executor->publishNormalDeviceState(stream_groups, sampler_output);
+    const auto state = decode_stream->getNormalAsyncDeviceState();
+    ASSERT_TRUE(state.last_sample_token_gpu.defined());
+    EXPECT_EQ(state.last_sample_token_gpu.item<int32_t>(), 88);
 }
 
 TEST_F(NormalEngineTest, testRejectOutputVocabWithSpeculative) {
@@ -3061,6 +3117,39 @@ TEST_F(NormalEngineTest, testAllowsUnsupportedCombosWithoutOutputVocab) {
     auto         proposal = makeLocalProposalParams(params);
     NormalEngine engine(params, std::move(proposal));
     EXPECT_NE(dynamic_cast<MtpExecutor*>(engine.executor_.get()), nullptr);
+}
+
+TEST_F(NormalEngineTest, testEnsureModelInputsOnCudaKeepsPurePrefillOnHost) {
+    auto  engine   = createMockEngine(CustomConfig{});
+    auto* executor = dynamic_cast<NormalExecutor*>(engine->executor_.get());
+    ASSERT_NE(executor, nullptr);
+
+    const auto pinned_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).pinned_memory(true);
+
+    GptModelInputs prefill_input;
+    prefill_input.combo_tokens      = torch::tensor({1, 2, 3}, pinned_i32);
+    prefill_input.input_lengths     = torch::tensor({3}, pinned_i32);
+    prefill_input.prefix_lengths    = torch::tensor({0}, pinned_i32);
+    prefill_input.sequence_lengths  = torch::empty({0}, pinned_i32);
+    prefill_input.lm_output_indexes = torch::tensor({2}, pinned_i32);
+    executor->ensureModelInputsOnCuda(prefill_input, "test.prefill");
+    EXPECT_FALSE(prefill_input.combo_tokens.is_cuda());
+    EXPECT_FALSE(prefill_input.input_lengths.is_cuda());
+    EXPECT_FALSE(prefill_input.prefix_lengths.is_cuda());
+    EXPECT_FALSE(prefill_input.sequence_lengths.is_cuda());
+    EXPECT_FALSE(prefill_input.lm_output_indexes.is_cuda());
+
+    GptModelInputs decode_input;
+    decode_input.combo_tokens      = torch::tensor({7}, pinned_i32);
+    decode_input.input_lengths     = torch::tensor({1}, pinned_i32);
+    decode_input.prefix_lengths    = torch::empty({0}, pinned_i32);
+    decode_input.sequence_lengths  = torch::tensor({4}, pinned_i32);
+    decode_input.lm_output_indexes = torch::tensor({0}, pinned_i32);
+    executor->ensureModelInputsOnCuda(decode_input, "test.decode");
+    EXPECT_EQ(decode_input.combo_tokens.is_cuda(), isDeviceInputSupported());
+    EXPECT_EQ(decode_input.input_lengths.is_cuda(), isDeviceInputSupported());
+    EXPECT_EQ(decode_input.sequence_lengths.is_cuda(), isDeviceInputSupported());
+    EXPECT_EQ(decode_input.lm_output_indexes.is_cuda(), isDeviceInputSupported());
 }
 
 }  // namespace rtp_llm

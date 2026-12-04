@@ -607,7 +607,7 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
             py_attn_inputs.context_total_kv_length = -1;
         }
 #if USING_CUDA
-        else if (enable_cuda_graph_ && !inputs.warmup && py_attn_inputs.is_target_verify
+        else if (enable_cuda_graph_ && !inputs.warmup && (py_attn_inputs.is_target_verify || inputs.is_draft_extend)
                  && py_attn_inputs.prefix_lengths.defined() && py_attn_inputs.prefix_lengths.numel() > 0
                  && py_attn_inputs.prefix_lengths.is_cuda()) {
             py_attn_inputs.context_total_kv_length = py_attn_inputs.total_tokens;
@@ -694,9 +694,12 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
             if (!cached_decode_arange_device_.defined() || cached_decode_arange_device_.numel() < decode_need) {
                 cached_decode_arange_device_ = torch::arange(0, std::max<int64_t>(decode_need, 64), 1, cuda_i32);
             }
+            if (!cached_decode_arange_host_.defined() || cached_decode_arange_host_.numel() < decode_need) {
+                cached_decode_arange_host_ = torch::arange(0, std::max<int64_t>(decode_need, 64), 1, host_i32);
+            }
             const auto empty_host_i32 = cached_zeros.numel() >= 0 ? torch::empty({0}, host_i32) : torch::Tensor();
-            py_attn_inputs.cu_seqlens = empty_host_i32;
-            py_attn_inputs.decode_cu_seqlens        = empty_host_i32;
+            py_attn_inputs.cu_seqlens               = empty_host_i32;
+            py_attn_inputs.decode_cu_seqlens        = cached_decode_arange_host_.narrow(0, 0, decode_need);
             py_attn_inputs.decode_cu_seqlens_device = cached_decode_arange_device_.narrow(0, 0, decode_need);
         } else {
             py_attn_inputs.cu_seqlens = torch::zeros({batch_size + 1}, host_i32);
