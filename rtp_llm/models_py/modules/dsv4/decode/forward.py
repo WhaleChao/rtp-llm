@@ -71,7 +71,7 @@ def build_paged_pool_specs(
                     ltags[attn.layer_id] = {
                         c.tag for c in kv_cache.get_layer_cache_groups(attn.layer_id)
                     }
-                    if getattr(attn, "offload_plan", None) is not None:
+                    if attn.offload_plan is not None:
                         ltags[attn.layer_id].add("csa_kv")
                 if tag not in ltags[attn.layer_id]:
                     continue

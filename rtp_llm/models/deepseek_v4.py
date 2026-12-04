@@ -652,8 +652,8 @@ class DeepSeekV4(DeepSeekV2):
                     policy.enabled = True
                     policy.max_selected_rows = selected
                     policy.max_requests = self.max_generate_batch_size
-                    policy.eviction_policy = getattr(
-                        self.kv_cache_config, 'sparse_kv_offload_policy', 'rr'
+                    policy.eviction_policy = (
+                        self.kv_cache_config.sparse_kv_offload_policy
                     )
                     desc.offload = policy
         self.model_config.kv_cache_spec_descs = descs

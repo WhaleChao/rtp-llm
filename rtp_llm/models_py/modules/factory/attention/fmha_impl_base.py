@@ -87,6 +87,10 @@ class MlaImplBase(MtpAttentionCapabilities):
         """Whether this backend can be captured by generation-prefill CUDA Graph."""
         return False
 
+    def supports_sparse_kv_offload(self) -> bool:
+        """Whether this backend supports sparse KV offload decode execution."""
+        return False
+
     def prepare(self, attn_inputs: PyAttentionInputs):
         """Prepare for attention computation."""
         pass
@@ -196,6 +200,10 @@ class FMHAImplBase(ABC):
 
     def supports_generation_prefill_cuda_graph(self) -> bool:
         """Whether this backend can be captured by generation-prefill CUDA Graph."""
+        return False
+
+    def supports_sparse_kv_offload(self) -> bool:
+        """Whether this backend supports sparse KV offload decode execution."""
         return False
 
     @classmethod

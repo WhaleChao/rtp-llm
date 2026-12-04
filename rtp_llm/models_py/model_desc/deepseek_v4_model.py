@@ -223,6 +223,7 @@ class DeepSeekV4Model(GptModelBase):
     _prepare_prefill_hidden: ClassVar[Optional[Callable[..., torch.Tensor]]] = None
     _prefill_fn = staticmethod(forward_prefill)
     _decode_fn = staticmethod(forward_decode)
+    v4: Any = None
 
     def __init__(
         self,
@@ -507,16 +508,20 @@ class DeepSeekV4Model(GptModelBase):
         self._offload_signature = signature
 
     def release_model_kv_cache_resources(self) -> None:
-        for layer in getattr(getattr(self, "v4", None), "layers", ()):
+        if self.v4 is None:
+            return
+        for layer in self.v4.layers:
             attn = layer.attn
             attn._kv_cache = None
             attn._block_tables_by_type = None
 
     def release_model_offload_resources(self) -> None:
-        for layer in getattr(getattr(self, "v4", None), "layers", ()):
+        if self.v4 is None:
+            return
+        for layer in self.v4.layers:
             attn = layer.attn
             attn.offload_plan = None
-            compressor = getattr(attn, "compressor", None)
+            compressor = attn.compressor
             if compressor is not None:
                 compressor.offload_plan = None
                 compressor.offload_staging = None
@@ -536,7 +541,7 @@ class DeepSeekV4Model(GptModelBase):
         is_cuda_graph: bool = False,
         cuda_graph_selection_mode: Optional[str] = None,
     ) -> Any:
-        if getattr(self, "offload_plans", {}):
+        if self.offload_plans:
             self.validate_sparse_kv_offload_inputs(inputs.attention_inputs)
         if cuda_graph_selection_mode == CudaGraphSelectionMode.GENERATION_PREFILL_GRAPH:
             raise GenerationPrefillCudaGraphUnsupportedBackend(
