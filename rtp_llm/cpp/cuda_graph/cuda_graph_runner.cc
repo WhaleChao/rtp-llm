@@ -6,6 +6,7 @@
 #include "rtp_llm/cpp/cuda_graph/generation_prefill_cuda_graph_replay_metadata.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -151,6 +152,8 @@ bool streamAsyncReplayPrepEnabled() {
     return enabled;
 }
 
+bool skipsHostPrepare(py::handle impl);
+
 void callPrepareCudaGraph(py::object attn_pyobj, PyModelInputs& inputs, int valid_request_count) {
     if (!attn_pyobj || attn_pyobj.is_none()) {
         return;
@@ -191,6 +194,9 @@ void callPrepareCudaGraph(py::object attn_pyobj, PyModelInputs& inputs, int vali
                                     "missing CUDA graph attention inputs for implementation tag=%s",
                                     tag.c_str());
             auto impl = item.second;
+            if (skipsHostPrepare(impl)) {
+                continue;
+            }
             RTP_LLM_CHECK_WITH_INFO(py::hasattr(impl, "prepare_cuda_graph"),
                                     "attention implementation for tag=%s has no prepare_cuda_graph",
                                     tag.c_str());
@@ -221,6 +227,58 @@ bool cudaGraphBackendFlag(py::handle impl, const char* name) {
         return true;
     }
     return py::hasattr(impl, name) && impl.attr(name).cast<bool>();
+}
+
+bool skipsHostPrepare(py::handle impl) {
+    if (!impl || impl.is_none()) {
+        return true;
+    }
+    if (py::isinstance<py::dict>(impl)) {
+        for (auto item : py::reinterpret_borrow<py::dict>(impl)) {
+            if (!skipsHostPrepare(item.second)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return cudaGraphBackendFlag(impl, "cuda_graph_preparation_in_graph")
+           && !cudaGraphBackendFlag(impl, "cuda_graph_uses_valid_request_count");
+}
+
+bool sameStorage(const torch::Tensor& a, const torch::Tensor& b) {
+    if (!a.defined() || !b.defined() || !a.has_storage() || !b.has_storage()) {
+        return false;
+    }
+    if (a.storage().is_alias_of(b.storage())) {
+        return true;
+    }
+    const auto ab = a.storage().nbytes();
+    const auto bb = b.storage().nbytes();
+    const auto ap = reinterpret_cast<uintptr_t>(a.storage().data_ptr().get());
+    const auto bp = reinterpret_cast<uintptr_t>(b.storage().data_ptr().get());
+    return ab > 0 && bb > 0 && ap < (bp + bb) && bp < (ap + ab);
+}
+
+template<typename SetFn>
+void bindGraphOutput(const torch::Tensor& src,
+                     torch::Tensor&       dst,
+                     const torch::Tensor& input_hiddens,
+                     const torch::Tensor& guard,
+                     SetFn&&              set_fn) {
+    if (src.defined() && dst.defined() && src.is_contiguous() && src.sizes() == dst.sizes()
+        && src.scalar_type() == dst.scalar_type()) {
+        if (src.data_ptr() == dst.data_ptr()) {
+            return;
+        }
+        if (src.is_cuda() && dst.is_cuda() && src.device() == dst.device() && src.has_storage()
+            && src.storage_offset() == 0
+            && src.storage().nbytes() == static_cast<size_t>(src.numel()) * static_cast<size_t>(src.element_size())
+            && !sameStorage(src, input_hiddens) && !sameStorage(src, guard)) {
+            set_fn(src);
+            return;
+        }
+    }
+    dst.copy_(src);
 }
 
 #if USING_CUDA || USING_ROCM
@@ -457,7 +515,7 @@ void CudaGraphRunner::prepareInputData(const PyModelInputs& inputs, CudaGraphSta
                                     && inputs.engram_token_windows.size(0) == token_num
                                     && inputs.engram_token_windows.size(1) == engram_window_size_,
                                 "invalid Engram graph history");
-        if (!copies) {
+        if (!copies && token_num < py_model_inputs.engram_token_windows.size(0)) {
             py_model_inputs.engram_token_windows.fill_(-1);
         }
         copy(inputs.engram_token_windows,
@@ -575,8 +633,15 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
             forward_event_.synchronize();
         }
     } else if (!skip_forward_event_sync || !streamAsyncReplayPrepEnabled()) {
-        RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareAttentionInputs(wait_forward_event)");
-        forward_event_.synchronize();
+        const size_t idx = is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
+        if (graph_instances_[idx].mem_hold_.uses_device_metadata_) {
+            // Device-only replay prep runs strictly on the capture stream;
+            // preserve GPU stream ordering without blocking the host CPU.
+            forward_event_.block(cuda_graph::graphGetCurrentStream());
+        } else {
+            RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareAttentionInputs(wait_forward_event)");
+            forward_event_.synchronize();
+        }
     }
 
     struct GenerationPrefillPrepareCompletionGuard {
@@ -660,12 +725,7 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
     // requests. A smaller prefill graph can have fewer TopK rows than the
     // previous replay, so stale tail indices are not necessarily in bounds.
     auto& seed_rows = py_model_inputs_.attention_inputs.mtp_indexer_seed_rows;
-    if (has_padded_rows && seed_rows.defined() && seed_rows.numel() > 0) {
-        seed_rows.slice(0, state.current_batch_size, selected_graph_batch_size).zero_();
-    }
-    tryAddD2DCopy(inputs.attention_inputs.mtp_indexer_seed_rows,
-                  py_model_inputs_.attention_inputs.mtp_indexer_seed_rows,
-                  state.current_batch_size * sizeof(int32_t));
+    tryAddD2DCopy(inputs.attention_inputs.mtp_indexer_seed_rows, seed_rows, state.current_batch_size * sizeof(int32_t));
 
     auto tryAddStridedD2DCopy = [&strided_d2d_copies, &d2d_copies](const torch::Tensor& src, torch::Tensor& dst) {
         if (!src.defined() || src.numel() <= 0)
@@ -966,11 +1026,25 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
             py::gil_scoped_acquire gil;
             addCudaGraphValidRequestCountFill(attn_pyobj, fill_params, state.current_batch_size);
         }
-        if (!uses_device_metadata) {
+        if (has_padded_rows && seed_rows.defined() && seed_rows.numel() > 0) {
+            if (seed_rows.is_cuda() && seed_rows.is_contiguous() && seed_rows.scalar_type() == torch::kInt32
+                && fill_params.region_count < kMaxCudaGraphPrepareFillRegions) {
+                addCudaGraphPrepareFillRegion(
+                    fill_params, seed_rows, state.current_batch_size, selected_graph_batch_size, 0);
+            } else {
+                seed_rows.slice(0, state.current_batch_size, selected_graph_batch_size).zero_();
+            }
+        }
+        // Device-metadata paths execute fill_params via tryInvokeCudaGraphPrepare
+        // (or the !fused fallback below) so fills fuse with D2D/strided copies.
+        if (!uses_device_metadata && fill_params.region_count > 0) {
             invokeCudaGraphPrepareFill(fill_params, cuda_graph::graphGetCurrentStream().stream());
         }
     }
 #else
+    if (has_padded_rows && seed_rows.defined() && seed_rows.numel() > 0) {
+        seed_rows.slice(0, state.current_batch_size, selected_graph_batch_size).zero_();
+    }
     if (!has_tagged_cache) {
         py_model_inputs_.attention_inputs.kv_cache_kernel_block_id_device.fill_(0);
     } else {
@@ -996,8 +1070,8 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
         auto& host_bt = py_model_inputs_.attention_inputs.kv_cache_kernel_block_id;
         if (host_bt.defined() && host_bt.numel() > 0 && !host_bt.is_cuda() && host_bt.is_contiguous()) {
             std::memset(host_bt.data_ptr(), 0, static_cast<size_t>(host_bt.numel()) * host_bt.element_size());
-        } else {
-            host_bt.fill_(0);
+        } else if (host_bt.defined() && host_bt.numel() > 0 && !host_bt.is_cuda()) {
+            host_bt.zero_();
         }
     }
 
@@ -1098,7 +1172,7 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
                                     tag.c_str());
             auto& dst_inputs = dst_it->second;
             if (!skip_host_bt_mirror && dst_inputs.kv_cache_kernel_block_id.defined()
-                && !dst_inputs.kv_cache_kernel_block_id.is_cuda()) {
+                && dst_inputs.kv_cache_kernel_block_id.numel() > 0 && !dst_inputs.kv_cache_kernel_block_id.is_cuda()) {
                 auto& host_bt = dst_inputs.kv_cache_kernel_block_id;
                 if (host_bt.is_contiguous()) {
                     std::memset(host_bt.data_ptr(), 0, static_cast<size_t>(host_bt.numel()) * host_bt.element_size());
@@ -1140,7 +1214,7 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
         (void)metadata;
 #endif
         if (!fused) {
-            if (uses_device_metadata) {
+            if (uses_device_metadata && fill_params.region_count > 0) {
                 invokeCudaGraphPrepareFill(fill_params, cuda_graph::graphGetCurrentStream().stream());
             }
 #endif
@@ -1404,12 +1478,13 @@ void CudaGraphRunner::prepareAttentionInputsImpl(const PyModelInputs&           
 #endif
     }
 
-    // launch prepare_cuda_graph when attention inputs are ready.
+    // launch prepare_cuda_graph when attention inputs are ready, unless the
+    // attention implementation refreshes its metadata inside the CUDA graph.
     // GIL is required: this function may be invoked from an AsyncRunner worker thread
     // (MtpExecutor::decodeStep) and from the engine main thread (PyWrappedModel::forward),
     // neither of which holds the GIL on entry. pybind11's attr() and call operator construct
     // a Python args tuple via PyTuple_New, which segfaults without the GIL.
-    {
+    if (!graph_instances_[graph_idx].skip_host_prepare_cuda_graph_) {
         RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareAttentionInputs(prepare_cuda_graph)");
         if (pending_host_mirror_d2h) {
             // Wait for the async D2H metadata copies above so the CPU-side
@@ -2664,14 +2739,23 @@ void CudaGraphRunner::captureOneGraphInstance(int key, const char* key_type) {
                 RTP_LLM_LOG_ERROR("Capture forward failed for %s %d: %s", key_type, key, e.what());
                 throw;
             }
-            graph_instances_[key].mem_hold_.decoder_layer_hidden_states_.copy_(outputs.hidden_states);
-            auto& mtp_target_hidden_states = graph_instances_[key].mem_hold_.mtp_target_hidden_states_;
+            auto& hold = graph_instances_[key].mem_hold_;
+            bindGraphOutput(outputs.hidden_states,
+                            hold.decoder_layer_hidden_states_,
+                            hold.py_model_inputs_.input_hiddens,
+                            hold.mtp_target_hidden_states_,
+                            [&](const auto& t) { hold.setHiddenStates(t); });
+            auto& mtp_target_hidden_states = hold.mtp_target_hidden_states_;
             RTP_LLM_CHECK_WITH_INFO(mtp_target_hidden_states.defined() == outputs.mtp_target_hidden_states.defined(),
                                     "MTP target hidden output presence changed during CUDA graph capture");
             if (mtp_target_hidden_states.defined()) {
                 RTP_LLM_CHECK_WITH_INFO(mtp_target_hidden_states.sizes() == outputs.mtp_target_hidden_states.sizes(),
                                         "MTP target hidden output shape changed during CUDA graph capture");
-                mtp_target_hidden_states.copy_(outputs.mtp_target_hidden_states);
+                bindGraphOutput(outputs.mtp_target_hidden_states,
+                                mtp_target_hidden_states,
+                                hold.py_model_inputs_.input_hiddens,
+                                hold.decoder_layer_hidden_states_,
+                                [&](const auto& t) { hold.setMtpTargetHiddenStates(t); });
             }
             auto& dspark_confidence_hidden_logits = graph_instances_[key].mem_hold_.dspark_confidence_hidden_logits_;
             RTP_LLM_CHECK_WITH_INFO(dspark_confidence_hidden_logits.defined()
@@ -2696,8 +2780,13 @@ void CudaGraphRunner::captureOneGraphInstance(int key, const char* key_type) {
         if (!py_after_capture_method_.is_none()) {
             py_after_capture_method_(key, inputs);
         }
-#if USING_CUDA && ((TORCH_VERSION_MAJOR > 2) || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 9))
         auto& instance = graph_instances_[key];
+        instance.mem_hold_.uses_device_metadata_ =
+            !isGenerationPrefillCudaGraph() && !isEmbeddingStylePrefillCudaGraph()
+            && cudaGraphBackendFlag(attn_pyobj, "cuda_graph_uses_device_metadata");
+        instance.mem_hold_.skip_host_block_table_mirror_d2h_ = shouldSkipHostBlockTableMirrorD2H(attn_pyobj);
+        instance.skip_host_prepare_cuda_graph_               = skipsHostPrepare(attn_pyobj);
+#if USING_CUDA && ((TORCH_VERSION_MAJOR > 2) || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 9))
         if (engram_nodes.windows) {
             const auto& windows                    = instance.mem_hold_.py_model_inputs_.engram_token_windows;
             instance.prepare_replay_.node          = engram_nodes.prepare;

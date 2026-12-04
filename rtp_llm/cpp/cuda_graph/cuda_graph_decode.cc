@@ -96,8 +96,6 @@ void CudaGraphRunner::captureDecode() {
             prepareFmhaImpl(graph.mem_hold_.py_model_inputs_,
                             true,
                             is_target_verify_ ? &graph.requires_uniform_verify_lengths : nullptr);
-        graph.mem_hold_.skip_host_block_table_mirror_d2h_ =
-            shouldSkipHostBlockTableMirrorD2H(graph.mem_hold_.attn_pyobj_);
         captureDecodeOneBatchSize(bs);
         cuda_graph::finish_capture_session();
         replayAndSyncCheck(bs, "batch size");

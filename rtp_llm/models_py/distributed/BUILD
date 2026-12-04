@@ -22,6 +22,8 @@ py_library(
         ":rank_layout",
         "//rtp_llm:torch",
         "//rtp_llm:collective_config",
+        "//rtp_llm:cuda_graph_config",
+        "//rtp_llm/models_py/triton_kernels:fast_launch",
         "//rtp_llm/models_py/triton_kernels:peer_all_reduce",
     ],
     visibility = ["//visibility:public"],

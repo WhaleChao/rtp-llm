@@ -125,17 +125,14 @@ void CudaGraphRunner::capturePrefill() {
         // Prefill reshapes common metadata after prepareCaptureInputs synchronized the tag map.
         refreshTaggedAttentionInputs(inputs);
         const int output_capacity = isGenerationPrefillCudaGraph() ? seq_len : capture_batch_size * num_tokens_per_bs_;
-        graph_instances_[seq_len].mem_hold_ = createCaptureMemoryHold(inputs, output_capacity);
-        graph_instances_[seq_len].mem_hold_.attn_pyobj_ =
-            prepareFmhaImpl(graph_instances_[seq_len].mem_hold_.py_model_inputs_, true);
-        graph_instances_[seq_len].mem_hold_.skip_host_block_table_mirror_d2h_ =
-            shouldSkipHostBlockTableMirrorD2H(graph_instances_[seq_len].mem_hold_.attn_pyobj_);
+        auto&     mem_hold        = graph_instances_[seq_len].mem_hold_;
+        mem_hold                  = createCaptureMemoryHold(inputs, output_capacity);
+        mem_hold.attn_pyobj_      = prepareFmhaImpl(mem_hold.py_model_inputs_, true);
         // Fixed-lane MTP draft prefill keeps its output at fixed graph capacity.
         // Other paths produce the real flattened seq_len and must keep their
         // metadata shapes aligned.
         if (!usesFixedCapacityMtpDraftPrefillCudaGraph()) {
-            graph_instances_[seq_len].mem_hold_.decoder_layer_hidden_states_ =
-                graph_instances_[seq_len].mem_hold_.decoder_layer_hidden_states_.slice(0, 0, seq_len);
+            mem_hold.setHiddenStates(mem_hold.decoder_layer_hidden_states_.slice(0, 0, seq_len));
         }
         capturePrefillOneSeqLen(seq_len);
         cuda_graph::finish_capture_session();

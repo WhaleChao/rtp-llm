@@ -114,6 +114,7 @@ public:
     rtp_llm::CudaGraphPrepareReplay prepare_replay_;
     rtp_llm::CudaGraphPrepareReplay metadata_replay_;
     bool                            requires_uniform_verify_lengths = false;
+    bool                            skip_host_prepare_cuda_graph_{false};
 };
 
 class CudaGraphStreamLife {
