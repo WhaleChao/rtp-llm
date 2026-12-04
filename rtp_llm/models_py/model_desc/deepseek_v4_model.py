@@ -223,7 +223,6 @@ class DeepSeekV4Model(GptModelBase):
     _prepare_prefill_hidden: ClassVar[Optional[Callable[..., torch.Tensor]]] = None
     _prefill_fn = staticmethod(forward_prefill)
     _decode_fn = staticmethod(forward_decode)
-    v4: Any = None
 
     def __init__(
         self,
@@ -508,20 +507,31 @@ class DeepSeekV4Model(GptModelBase):
         self._offload_signature = signature
 
     def release_model_kv_cache_resources(self) -> None:
-        if self.v4 is None:
+        try:
+            v4 = self.v4
+        except AttributeError:
             return
-        for layer in self.v4.layers:
+        if v4 is None:
+            return
+        for layer in v4.layers:
             attn = layer.attn
             attn._kv_cache = None
             attn._block_tables_by_type = None
 
     def release_model_offload_resources(self) -> None:
-        if self.v4 is None:
+        try:
+            v4 = self.v4
+        except AttributeError:
             return
-        for layer in self.v4.layers:
+        if v4 is None:
+            return
+        for layer in v4.layers:
             attn = layer.attn
             attn.offload_plan = None
-            compressor = attn.compressor
+            try:
+                compressor = attn.compressor
+            except AttributeError:
+                compressor = None
             if compressor is not None:
                 compressor.offload_plan = None
                 compressor.offload_staging = None
