@@ -144,7 +144,11 @@ class BaseModel(object):
         )
         self.ckpt_cache_config = ckpt_cache_config
         self._resident_weights: Optional[ResidentWeights] = None
-        if kv_cache_config.enable_sparse_kv_offload:
+        try:
+            offload_enabled = bool(kv_cache_config.enable_sparse_kv_offload)
+        except AttributeError:
+            offload_enabled = False
+        if offload_enabled:
             self._configure_sparse_kv_offload()
         self.weight = None
         self.weight_manager = None
