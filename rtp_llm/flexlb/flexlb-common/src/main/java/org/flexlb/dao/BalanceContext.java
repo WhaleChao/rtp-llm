@@ -40,7 +40,7 @@ public class BalanceContext {
     private long originalNumericRequestId;
 
     private Response response;
-    @ToString.Exclude private ByteString generateInputPb;
+    @ToString.Exclude private volatile ByteString generateInputPb;
 
     /** Captured at RPC entry and carried through asynchronous scheduling. */
     @ToString.Exclude private Context traceContext;
@@ -286,4 +286,16 @@ public class BalanceContext {
     }
 
     public record CacheMatchSelection(RoleType role, String selectedIp, long hitCacheTokens) {}
+
+public synchronized boolean claimPrefillComputeSample() {
+        if (prefillComputeCounted) {
+            return false;
+        }
+        prefillComputeCounted = true;
+        return true;
+    }
+
+@Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    private boolean prefillComputeCounted;
 }

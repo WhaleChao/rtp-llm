@@ -293,7 +293,6 @@ class RequestSchedulerTest {
         when(configService.loadBalanceConfig()).thenReturn(config);
         DefaultRouter router = mockRouter();
         EndpointRegistry endpointRegistry = mock(EndpointRegistry.class);
-        when(endpointRegistry.getEndpointCount(RoleType.PREFILL)).thenReturn(1);
         AtomicInteger availableSlots = new AtomicInteger();
         RequestRegistry lifecycle = mock(RequestRegistry.class);
         BalanceContext context = context(config, 899L);
@@ -753,8 +752,7 @@ class RequestSchedulerTest {
             assertTrue(fixture.requests.get(0).future.cancel(false));
             fixture.allowHeadRetry.countDown();
             fixture.requests.get(1).future.get(5, TimeUnit.SECONDS);
-            assertTrue(fixture.requests.get(2).blockedAttempt.await(5, TimeUnit.SECONDS));
-            fixture.awaitIndependentCommit();
+            RequestLifecycleTestSupport.awaitCondition(() -> fixture.requests.get(2).attempts.get()>= 2);
 
             assertEquals(List.of("821"), fixture.admitted);
             assertEquals(0, fixture.availableSlots.get());

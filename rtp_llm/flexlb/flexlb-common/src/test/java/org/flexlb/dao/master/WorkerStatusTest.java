@@ -23,6 +23,8 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertNull;
+
 
 /**
  * Contract tests for the redesigned {@link WorkerStatus} status-commit model.
@@ -471,15 +473,34 @@ class WorkerStatusTest {
             status.lock.lock();
             try {
                 status.recordSuccessfulPoll(true);
-                WorkerStatus.PollHealth afterFirst = status.recordTransportFailure();
-                WorkerStatus.PollHealth afterSecond = status.recordTransportFailure();
-                assertEquals(1L, afterFirst.consecutiveTransportFailures());
-                assertEquals(2L, afterSecond.consecutiveTransportFailures());
-                assertTrue(afterSecond.reportedAlive());
             } finally {
                 status.lock.unlock();
             }
+            for (long failures = 1; failures <= 2; failures++) {
+                try (WorkerStatus.PollLease poll = status.tryBeginStatusPoll()) {
+                    status.recordStatusRpcResult(
+                            poll, System.nanoTime() / 1000, false, false, true);
+                }
+                assertEquals(failures, status.pollHealth().consecutiveTransportFailures());
+                assertTrue(status.pollHealth().reportedAlive());
+            }
             assertSame(status.pollHealth(), status.pollHealth());
+        }
+    
+    @Test
+        void healthRetirementClaimsGenerationOnlyAfterThreshold() {
+            WorkerStatus status = discovered();
+            long limitUs = TimeUnit.SECONDS.toMicros(1);
+            status.lock.lock();
+            try {
+                var health = status.recordSuccessfulPoll(true);
+                long threshold = health.lastSuccessfulPollUs() + limitUs;
+                assertFalse(status.tryClaimHealthRetirement(threshold, limitUs));
+                assertTrue(status.tryClaimHealthRetirement(threshold + 1, limitUs));
+                assertFalse(status.tryClaimHealthRetirement(threshold + 2, limitUs));
+            } finally {
+                status.lock.unlock();
+            }
         }
     }
 }

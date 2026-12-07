@@ -138,8 +138,18 @@ public class ConfigService {
         try {
             JsonNode tree = JsonUtils.readStrictTree(document);
             JsonUtils.rejectJsonNull(tree, "$", FLEXLB_CONFIG_ENV);
+            normalizePolicyOverrides(tree);
             FlexlbConfigValidator.validateDocumentShape(tree);
             FlexlbConfig config = JsonUtils.strictTreeToValue(tree, FlexlbConfig.class);
+            JsonNode dispatch = tree.path("dispatcher");
+            boolean queuedNonBatch = config.isQueue()
+                    && config.getDispatcher().getType() == DispatcherConfig.Type.NON_BATCH;
+            if (!dispatch.has("smoothPrefillDispatch")) {
+                config.getDispatcher().setSmoothPrefillDispatch(queuedNonBatch);
+            }
+            if (!dispatch.has("prefillCostOrder")) {
+                config.getDispatcher().setPrefillCostOrder(queuedNonBatch && config.isSingleDecision());
+            }
             FlexlbConfigValidator.validate(config);
             return config;
         } catch (ConfigValidationException error) {
@@ -405,6 +415,42 @@ public class ConfigService {
                     scheduler.getType(),
                     config.getDispatcher().getType(),
                     scheduler.getDecision().getType());
+        }
+    }
+
+private static void migrateLegacyPrefillCostOrder(JsonNode tree) {
+        if (!(tree.path("scheduler").path("ordering") instanceof ObjectNode ordering)) {
+            return;
+        }
+        JsonNode legacy = ordering.remove("prefillCostOrder");
+        if (legacy == null) {
+            return;
+        }
+        ObjectNode dispatcher = ((ObjectNode) tree).with("dispatcher");
+        JsonNode configured = dispatcher.get("prefillCostOrder");
+        if (configured != null && !configured.equals(legacy)) {
+            throw new ConfigValidationException("dispatcher.prefillCostOrder",
+                    "conflicts with scheduler.ordering.prefillCostOrder");
+        }
+        dispatcher.set("prefillCostOrder", legacy);
+    }
+
+    public static void normalizePolicyOverrides(JsonNode tree) {
+        migrateLegacyPrefillCostOrder(tree);
+        if (tree.path("scheduler").path("decision") instanceof ObjectNode decision && !decision.has("type")
+                && (decision.has("maxRequests") || decision.has("maxCollectionWaitMs") || decision.has("maxPredictedExecutionMs"))) {
+            decision.put("type", DecisionPolicyConfig.Type.FIXED_WINDOW.name());
+        }
+        if (tree.path("workerRegistry") instanceof ObjectNode workers && workers.path("executors") instanceof ObjectNode executors) {
+            JsonNode parallelism = executors.remove("cacheDiffParallelism");
+            if (parallelism != null) {
+                ObjectNode cache = workers.with("cacheStatus");
+                if (cache.has("diffParallelism") && !cache.get("diffParallelism").equals(parallelism)) {
+                    throw new ConfigValidationException("workerRegistry.executors.cacheDiffParallelism", "conflicts with workerRegistry.cacheStatus.diffParallelism");
+                }
+                cache.set("diffParallelism", parallelism);
+            }
+            if (executors.isEmpty()) { workers.remove("executors"); }
         }
     }
 }

@@ -1,4 +1,5 @@
 package org.flexlb.balance.scheduler;
+import org.flexlb.testfixture.WorkerStatusTestFixtures;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
@@ -26,6 +27,7 @@ import org.flexlb.config.QueueOrderingConfig;
 import org.flexlb.config.VictimStage;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.SchedulingMetadata;
+import org.flexlb.dao.cache.HostCacheMatch;
 import org.flexlb.dao.loadbalance.Request;
 import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.master.TaskInfo;
@@ -74,6 +76,16 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import static org.junit.jupiter.api.Assertions.assertNull;
+
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+
+import java.util.concurrent.TimeoutException;
+
 
 /**
  * External contract for temporary P/D capacity pressure.
@@ -99,61 +111,14 @@ class TransientCapacityQueueContractTest {
         assertEquals(List.of("request-a"), metrics.requestIdsFrom(0));
     }
 
-    @Test
-    @Timeout(20)
-    void higherPriorityTakesQueuedReservationAndVictimReplansWithoutCompletingItsFuture()
-            throws Exception {
-        FlexlbConfig config = config();
-        config.queueScheduler().setOrdering(QueueOrderingConfig.priority());
-        PreemptionConfig preemption = new PreemptionConfig();
-        preemption.setAllowedVictimStages(EnumSet.of(VictimStage.DECODE_RESERVED));
-        config.queueScheduler().getOrdering().setPreemption(preemption);
-        config.getDispatcher().setType(DispatcherConfig.Type.BATCH);
-        config.fixedWindowDecision().setMaxRequests(64);
-        config.fixedWindowDecision().setMaxCollectionWaitMs(60_000L);
-        config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(1L);
-        try (Fixture fixture = new Fixture(null, config)) {
-            var low = fixture.runtime.scheduler().submit(fixture.context(990_001L, 20));
-            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 1, 2_000L);
-            var oldReservation = fixture.decodeEndpoint.reservationHandle("990001");
-            var high = fixture.runtime.scheduler().submit(fixture.context(990_002L, 80));
-            awaitCondition(
-                    () ->
-                            fixture.decodeEndpoint.reservationHandle("990002") != null
-                                    && fixture.decodeEndpoint.reservationHandle("990001") == null,
-                    2_000L);
-            awaitCapacityWaiters(fixture.runtime.scheduler(), 1);
-            assertFalse(low.isDone(), "local preemption must not return NO_AVAILABLE_WORKER");
-            assertFalse(high.isDone());
-            assertEquals(1, fixture.prefillEndpoint.queuedRequestCount());
-            assertEquals(1, fixture.decodeEndpoint.routingView().totalLoad());
-            fixture.runtime.scheduler().cancelRequest("990002", 0L, CancelReason.CLIENT_CANCELLED);
-            assertFalse(high.get(2, TimeUnit.SECONDS).isSuccess());
-            awaitCondition(
-                    () ->
-                            fixture.decodeEndpoint.reservationHandle("990001") != null
-                                    && fixture.prefillEndpoint.queuedRequestCount() == 1,
-                    2_000L);
-            assertFalse(low.isDone());
-            assertTrue(
-                    fixture.decodeEndpoint.reservationHandle("990001").reservationToken()
-                            != oldReservation.reservationToken());
-            assertEquals(
-                    List.of(),
-                    fixture.submission.requestIds(),
-                    "neither queued route was sent to the engine");
-            fixture.runtime.scheduler().cancelRequest("990001", 0L, CancelReason.CLIENT_CANCELLED);
-            assertFalse(low.get(2, TimeUnit.SECONDS).isSuccess());
-            assertEquals(0, fixture.decodeEndpoint.routingView().totalLoad());
-            assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
-        }
-    }
+    
 
     @Test
     @Timeout(20)
-    void deferredDecodeRetryWaitsForSettlementFenceToExpire() throws Exception {
+    void deferredDecodeRetryWaitsForSettlementFenceToExpire()
+            throws Exception {
         FlexlbConfig config = config();
-        config.queueScheduler().setOrdering(new QueueOrderingConfig());
+        config.queueScheduler().setOrdering(QueueOrderingConfig.fifo());
         config.setDispatcher(DispatcherConfig.nonBatch());
         verifyRetryWaitsForDecodeSettlementFence(config, 880_001L);
     }
@@ -190,10 +155,16 @@ class TransientCapacityQueueContractTest {
                     INCIDENT_DECODE_MAX_CONCURRENCY);
             assertEquals(
                     INCIDENT_PREFILL_ENGINES,
-                    fixture.runtime.endpointRegistry().getEndpointCount(RoleType.PREFILL));
+                    fixture.runtime
+                            .endpointRegistry()
+                            .endpointAddressSnapshot(RoleType.PREFILL)
+                            .size());
             assertEquals(
                     INCIDENT_DECODE_ENGINES,
-                    fixture.runtime.endpointRegistry().getEndpointCount(RoleType.DECODE));
+                    fixture.runtime
+                            .endpointRegistry()
+                            .endpointAddressSnapshot(RoleType.DECODE)
+                            .size());
             fixture.metrics.resetPlacementWakeups();
             fixture.submission.holdCompletions();
             long firstRequestId = 100_000L;
@@ -326,6 +297,51 @@ class TransientCapacityQueueContractTest {
 
     @Test
     @Timeout(20)
+    void nonBatchKeepsCacheAffinityWhenTheSelectedPrefillHasNoKvYet() throws Exception {
+        FlexlbConfig config = config();
+        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(16L);
+        var affinity = new org.flexlb.config.RoutingConfig.CacheAffinityConfig();
+        affinity.setMaxExtraTtftMs(5_000L);
+        affinity.setMinPrefixHitPercent(10.0);
+        config.getRouter().getRoles().getPrefill().setCacheAffinity(affinity);
+        try (Fixture fixture = new Fixture(null, config, true)) {
+            fixture.expandFleet(2, 1, 0);
+            var lowKv = statusResponse(RoleType.PREFILL, 2L, false);
+            lowKv.setAvailableKvCacheTokens(1L);
+            fixture.runtime.applyStatus(fixture.prefillStatus, lowKv);
+            when(fixture.cache.findMatchingEngines(any()))
+                    .thenReturn(
+                            new CacheMatchResult(
+                                    Map.of(
+                                            fixture.prefillStatus.getLogicalIpPort(),
+                                            HostCacheMatch.local(12)),
+                                    CacheMatchSource.LOCAL_SYNC,
+                                    0L,
+                                    8L));
+
+            var cacheKeys = LongStream.rangeClosed(1, 12).boxed().toList();
+            var firstContext = fixture.context(171L);
+            firstContext.getRequest().setBlockCacheKeys(cacheKeys);
+            var first = fixture.runtime.scheduler().submit(firstContext);
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 1, 2_000L);
+            var secondContext = fixture.context(172L);
+            secondContext.getRequest().setBlockCacheKeys(cacheKeys);
+            var second = fixture.runtime.scheduler().submit(secondContext);
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 2, 2_000L);
+            assertFalse(first.isDone());
+            assertFalse(second.isDone());
+            assertEquals(0, fixture.prefillEndpoints.get(1).queuedRequestCount());
+
+            fixture.runtime.applyStatus(
+                    fixture.prefillStatus, statusResponse(RoleType.PREFILL, 3L, false));
+            assertTrue(first.get(2, TimeUnit.SECONDS).isSuccess());
+            assertTrue(second.get(2, TimeUnit.SECONDS).isSuccess());
+        }
+    }
+
+    @Test
+    @Timeout(20)
     void decodePressureRetainsAndLaterDispatchesTheOriginalRequest() throws Exception {
         try (Fixture fixture = new Fixture(RoleType.DECODE)) {
             CompletableFuture<Response> waiting =
@@ -397,7 +413,7 @@ class TransientCapacityQueueContractTest {
             fixture.runtime.scheduler().submit(fixture.context(271L, 50));
             fixture.runtime.scheduler().submit(fixture.context(272L, 50));
 
-            awaitCapacityWaiters(fixture.runtime.scheduler(), 2);
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount()== 2 , 2_000L);
             fixture.releaseCapacity();
 
             assertTrue(fixture.submission.awaitCommands(1, 2, TimeUnit.SECONDS));
@@ -414,7 +430,7 @@ class TransientCapacityQueueContractTest {
             fixture.runtime.scheduler().submit(fixture.context(281L, 50));
             fixture.runtime.scheduler().submit(fixture.context(282L, 50));
 
-            awaitCapacityWaiters(fixture.runtime.scheduler(), 2);
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount()== 2 , 2_000L);
             fixture.releaseCapacity();
             fixture.runtime.applyStatus(
                     fixture.decodeStatus, statusResponse(RoleType.DECODE, 4L, false));
@@ -498,82 +514,52 @@ class TransientCapacityQueueContractTest {
 
     @Test
     @Timeout(20)
-    void batchCreditsLimitDispatchWhileAdditionalRequestsRemainOnTheWorkerQueue() throws Exception {
+    void batchCreditsLimitDispatchWhileAdditionalRequestsRemainOnTheWorkerQueue()
+            throws Exception {
         FlexlbConfig config = config();
-        config.queueScheduler().setOrdering(new QueueOrderingConfig());
+        config.queueScheduler().setOrdering(QueueOrderingConfig.fifo());
         config.fixedWindowDecision().setMaxRequests(2);
         config.fixedWindowDecision().setMaxCollectionWaitMs(60_000L);
-        config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(64L);
+        config.getRouter().getRoles().getDecode().getAvailability()
+                .setMaxEngineRequests(64L);
         assertEquals(DecodeMode.WAIT_AT_PLACEMENT, DecodeMode.from(config));
 
         try (Fixture fixture = new Fixture(null, config)) {
             fixture.submission.holdCompletions();
-            List<CompletableFuture<Response>> waiting =
-                    new ArrayList<>(
-                            LongStream.rangeClosed(401L, 406L)
-                                    .mapToObj(
-                                            requestId ->
-                                                    fixture.runtime
-                                                            .scheduler()
-                                                            .submit(fixture.context(requestId, 50)))
-                                    .toList());
+            List<CompletableFuture<Response>> waiting = new ArrayList<>(LongStream
+                    .rangeClosed(401L, 406L)
+                    .mapToObj(requestId -> fixture.runtime.scheduler().submit(
+                            fixture.context(requestId, 50)))
+                    .toList());
 
             assertTrue(fixture.submission.awaitCommands(2, 2, TimeUnit.SECONDS));
-            awaitCondition(
-                    () ->
-                            fixture.prefillEndpoint
-                                            .captureRouteProjectionInputs()
-                                            .queue()
-                                            .admissionBlock()
-                                    != null,
-                    2_000L);
-            assertTrue(
-                    fixture.prefillEndpoint.captureRouteProjectionInputs().queue().admissionBlock()
-                            != null,
+            awaitCondition(() -> fixture.prefillEndpoint.captureRouteProjectionInputs()
+                    .queue().admissionBlock() != null, 2_000L);
+            assertTrue(fixture.prefillEndpoint.captureRouteProjectionInputs()
+                    .queue().admissionBlock() != null,
                     "the third group must observe both batch credits in use before more requests arrive");
             assertEquals(2, fixture.prefillEndpoint.getInflightBatchCount());
-            waiting.addAll(
-                    LongStream.rangeClosed(407L, 464L)
-                            .mapToObj(
-                                    requestId ->
-                                            fixture.runtime
-                                                    .scheduler()
-                                                    .submit(fixture.context(requestId, 50)))
-                            .toList());
+            waiting.addAll(LongStream.rangeClosed(407L, 464L)
+                    .mapToObj(requestId -> fixture.runtime.scheduler().submit(
+                            fixture.context(requestId, 50)))
+                    .toList());
 
             assertTrue(waiting.stream().noneMatch(CompletableFuture::isDone));
             int capacityRequests = waiting.size();
-            awaitCondition(
-                    () ->
-                            fixture.decodeEndpoint.resourceSnapshot().reserved().size()
-                                            == capacityRequests
-                                    && fixture.prefillEndpoint.observedRequestCount()
-                                            == capacityRequests,
-                    2_000L);
-            assertEquals(
-                    capacityRequests,
-                    fixture.decodeEndpoint.resourceSnapshot().reserved().size(),
-                    () ->
-                            "batch credits must not become an extra worker request-count limit: prefill="
-                                    + fixture.prefillEndpoint.observedRequestCount()
-                                    + ", queued="
-                                    + fixture.runtime.scheduler().getQueuedRequestCount()
-                                    + ", done="
-                                    + waiting.stream().filter(CompletableFuture::isDone).count()
-                                    + ", attempts="
-                                    + fixture.metrics.totalPlacementAttempts());
+            awaitCondition(() -> fixture.prefillEndpoint.observedRequestCount() == capacityRequests, 2_000L);
+            assertEquals(4, fixture.decodeEndpoint.resourceSnapshot().reserved().size(),
+                    () -> "only the two dispatched pairs may own Decode capacity. prefill="
+                            + fixture.prefillEndpoint.observedRequestCount()
+                            + ", queued=" + fixture.runtime.scheduler().getQueuedRequestCount()
+                            + ", done=" + waiting.stream().filter(CompletableFuture::isDone).count()
+                            + ", attempts=" + fixture.metrics.totalPlacementAttempts());
             assertFalse(fixture.submission.awaitCommands(1, 100, TimeUnit.MILLISECONDS));
-            assertEquals(
-                    List.of(2, 2),
-                    fixture.submission.submittedItems.stream().map(List::size).toList(),
+            assertEquals(List.of(2, 2), fixture.submission.submittedItems.stream().map(List::size).toList(),
                     "each dispatched group respects decision.maxRequests");
             assertEquals(capacityRequests, fixture.prefillEndpoint.observedRequestCount());
-            assertEquals(
-                    capacityRequests - 4,
-                    fixture.prefillEndpoint.queuedRequestCount(),
+            assertEquals(capacityRequests - 4, fixture.prefillEndpoint.queuedRequestCount(),
                     "two in-flight batches leave the other requests on the worker queue");
-            assertEquals(
-                    0,
+            assertEquals(0,
                     fixture.runtime.scheduler().getQueuedRequestCount()
                             - fixture.prefillEndpoint.queuedRequestCount(),
                     "worker waiting requests are retained without a synthetic batch-times-size queue cap");
@@ -675,7 +661,7 @@ class TransientCapacityQueueContractTest {
             assertEquals(
                     2,
                     completedResponses(responses),
-                    "the configured request limit must hold the remaining requests in the global queue");
+                    "the configured request limit must hold the remaining requests before delivery");
 
             List<Long> delivered =
                     LongStream.range(0, responses.size())
@@ -919,32 +905,38 @@ class TransientCapacityQueueContractTest {
         return (int) responses.stream().filter(Future::isDone).count();
     }
 
-    private static void verifyCommittedDecodeCapacityWake(FlexlbConfig config, long requestId)
-            throws Exception {
-        config.queueScheduler().setOrdering(new QueueOrderingConfig());
+    private static void verifyCommittedDecodeCapacityWake(
+            FlexlbConfig config,
+            long requestId) throws Exception {
+        config.queueScheduler().setOrdering(QueueOrderingConfig.fifo());
         assertEquals(DecodeMode.WAIT_AT_PLACEMENT, DecodeMode.from(config));
 
         try (Fixture fixture = new Fixture(RoleType.DECODE, config)) {
-            WorkerStatus spareStatus = initializedStatus(RoleType.DECODE, "127.0.0.2", 18_082);
-            DecodeEndpoint spareEndpoint =
-                    (DecodeEndpoint)
-                            publishEndpoint(
-                                    fixture.runtime.endpointRegistry(),
-                                    RoleType.DECODE,
-                                    "127.0.0.2:18082",
-                                    spareStatus);
-            fixture.runtime.applyStatus(spareStatus, statusResponse(RoleType.DECODE, 2L, true));
+            WorkerStatus spareStatus = initializedStatus(
+                    RoleType.DECODE, "127.0.0.2", 18_082);
+            DecodeEndpoint spareEndpoint = (DecodeEndpoint)
+                    publishEndpoint(
+                            fixture.runtime.endpointRegistry(),
+                            RoleType.DECODE,
+                            "127.0.0.2:18082",
+                            spareStatus);
+            fixture.runtime.applyStatus(
+                    spareStatus,
+                    statusResponse(RoleType.DECODE, 2L, true));
 
             CompletableFuture<Response> waiting =
-                    fixture.runtime.scheduler().submit(fixture.context(requestId, 50, 128_000L));
-            awaitCapacityWaiters(fixture.runtime.scheduler(), 1);
+                    fixture.runtime.scheduler().submit(
+                            fixture.context(requestId, 50, 128_000L));
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 1, 2_000L);
             assertFalse(waiting.isDone());
-            assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
-            assertEquals(0, fixture.decodeEndpoint.resourceSnapshot().reserved().size());
-            assertEquals(0, spareEndpoint.resourceSnapshot().reserved().size());
+            assertEquals(0, fixture.decodeEndpoint
+                    .resourceSnapshot().reserved().size());
+            assertEquals(0, spareEndpoint
+                    .resourceSnapshot().reserved().size());
 
             fixture.runtime.applyStatus(
-                    fixture.decodeStatus, statusResponse(RoleType.DECODE, 3L, false));
+                    fixture.decodeStatus,
+                    statusResponse(RoleType.DECODE, 3L, false));
 
             Response response = waiting.get(2, TimeUnit.SECONDS);
             assertTrue(response.isSuccess());
@@ -1104,6 +1096,7 @@ class TransientCapacityQueueContractTest {
 
         private final FlexlbConfig config;
         private final ConfigService configService = mock(ConfigService.class);
+        private final CacheAwareService cache = mock(CacheAwareService.class);
         private final RecordingSubmissionPort submission = new RecordingSubmissionPort();
         private final PlacementMetrics metrics = new PlacementMetrics();
         private final RequestSchedulerTestRuntime runtime;
@@ -1162,7 +1155,6 @@ class TransientCapacityQueueContractTest {
             }
 
             WorkerDirectory workers = new WorkerDirectory(runtime.endpointRegistry());
-            CacheAwareService cache = mock(CacheAwareService.class);
             when(cache.findMatchingEngines(any()))
                     .thenReturn(CacheMatchResult.empty(CacheMatchSource.LOCAL_SYNC));
             CostBasedPrefillStrategy prefillSelector =
@@ -1175,8 +1167,7 @@ class TransientCapacityQueueContractTest {
                             new DefaultRouter(
                                     prefillSelector,
                                     decodeSelector,
-                                    new RandomStrategy(workers),
-                                    mock(EncoderStrategy.class),
+                                    new RandomStrategy(workers), mock(EncoderStrategy.class),
                                     configService,
                                     modelMeta(prefillFirst)),
                             metrics));
@@ -1344,7 +1335,12 @@ class TransientCapacityQueueContractTest {
                 metrics.placementFinished(startedAt);
             }
         }
-    }
+    
+@Override
+        boolean hasBetterResidentPrefix(ScheduledRequest item, String group) {
+            return delegate.hasBetterResidentPrefix(item, group);
+        }
+}
 
     /**
      * Collects placement attempts, wakeups and latency samples for capacity-release scenarios.
@@ -1361,7 +1357,6 @@ class TransientCapacityQueueContractTest {
         private long placementStarted(BalanceContext context) {
             String requestId = context.getRequestId();
             totalAttempts.incrementAndGet();
-            placementRequestIds.add(requestId);
             attemptsByRequest
                     .computeIfAbsent(requestId, ignored -> new AtomicInteger())
                     .incrementAndGet();
@@ -1493,6 +1488,7 @@ class TransientCapacityQueueContractTest {
      * Captures submitted batches and lets tests pause preparation or completion independently.
      */
     private static final class RecordingSubmissionPort {
+        private final Map<String, Long> batchIds = new java.util.concurrent.ConcurrentHashMap<>();
         private final List<List<ScheduledRequest>> submittedItems = new CopyOnWriteArrayList<>();
         private final Semaphore commandSignals = new Semaphore(0);
         private final Semaphore preparationSignals = new Semaphore(0);
@@ -1533,6 +1529,7 @@ class TransientCapacityQueueContractTest {
                                             predictedMs,
                                             decisionReason,
                                             observer) -> {
+                                        exactItems.forEach(item -> batchIds.put(item.requestId(), batchId));
                                         submittedItems.add(List.copyOf(exactItems));
                                         commandSignals.release();
                                         if (!holdCompletions.get()) {
@@ -1584,5 +1581,646 @@ class TransientCapacityQueueContractTest {
                 throws InterruptedException {
             return commandSignals.tryAcquire(count, timeout, unit);
         }
+    }
+
+private static DecodeEndpoint publishDecode(Fixture fixture, String ip, long availableKv, boolean busy) {
+        WorkerStatusResponse response = statusResponse(RoleType.DECODE, 1L, busy);
+        response.setAvailableKvCacheTokens(availableKv);
+        return (DecodeEndpoint) publishEndpoint(fixture.runtime.endpointRegistry(), ip + ":18081",
+                initializedStatus(RoleType.DECODE, ip, 18081), response);
+    }
+
+private static WorkerEndpoint publishEndpoint(
+            EndpointRegistry registry, String address, WorkerStatus status, WorkerStatusResponse response) {
+        status.lock.lock();
+        try {
+            WorkerStatus.PreparedStatus prepared = WorkerStatusTestFixtures.prepare(status, WorkerStatusTestFixtures.observation(status, response));
+            WorkerEndpoint endpoint = registry
+                    .publishPreparedEndpoint(address, status, prepared)
+                    .endpoint();
+            return endpoint;
+        } finally {
+            status.lock.unlock();
+        }
+    }
+
+@ParameterizedTest
+    @CsvSource({"BATCH,-1", "NON_BATCH,-1", "BATCH,1", "NON_BATCH,1"})
+    @Timeout(15)
+    void runningLimitWakesAtObservedReleaseWhileEngineOwnedLimitRemainsIndependent(
+            DispatcherConfig.Type delivery, long engineLimit) throws Exception {
+        FlexlbConfig config = config();
+        config.getDispatcher().setType(delivery);
+        config.queueScheduler().setOrdering(QueueOrderingConfig.fifo());
+        var limits = config.getRouter().getRoles().getDecode().getAvailability();
+        limits.setMaxEngineRequests(engineLimit);
+        limits.setMaxRunningStreamSize(1L);
+        try (Fixture fixture = new Fixture(null, config)) {
+            var busy = decodeRunningStatus(2L, 1);
+            TaskInfo allocated = new TaskInfo();
+            long allocatedId = Fixture.EXTERNAL_REQUEST_ID + 1L;
+            allocated.setRequestId(Long.toString(allocatedId));
+            allocated.setPhase(TaskPhase.KV_ALLOCATED);
+            busy.getRunningTaskInfo().put(Long.toString(allocatedId), allocated);
+            fixture.runtime.applyStatus(fixture.decodeStatus, busy);
+
+            var result = fixture.runtime.scheduler().submit(fixture.context(604L));
+            awaitCondition(() -> fixture.prefillEndpoint.captureRouteProjectionInputs()
+                    .queue().admissionBlock() != null, 2_000L);
+            assertFalse(result.isDone());
+
+            // One stream finished. The other still owns Decode KV and has not started running.
+            var idle = decodeRunningStatus(3L, 0);
+            idle.setRunningTaskInfo(Map.of(Long.toString(allocatedId), allocated));
+            fixture.runtime.applyStatus(fixture.decodeStatus, idle);
+            if (engineLimit > 0) {
+                assertThrows(TimeoutException.class, () -> result.get(100, TimeUnit.MILLISECONDS));
+                fixture.runtime.applyStatus(fixture.decodeStatus, decodeRunningStatus(4L, 0));
+            }
+            assertTrue(result.get(2, TimeUnit.SECONDS).isSuccess());
+            assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
+            assertEquals(delivery == DispatcherConfig.Type.BATCH ? List.of(604L) : List.of(),
+                    fixture.submission.requestIds());
+        }
+    }
+
+private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
+            DecodeEndpoint endpoint, WorkerEndpoint.GenerationPin pin, long requestId,
+            DecodeEndpoint.AdmissionCapacity capacity) {
+        var reservation = endpoint.reserve(pin, String.valueOf(requestId), 128L, 136L, 50);
+        assertNotNull(reservation);
+        return endpoint.acquireDispatchPermit(reservation, capacity).permit();
+    }
+
+@ParameterizedTest
+    @CsvSource({"unavailable,false", "insufficientKv,false", "onlyPromptFits,false",
+            "exactKvFit,true", "noSlot,false", "shadowOnly,true"})
+    @Timeout(10)
+    void singleNonBatchSelectsLowestRunningEligibleDecode(String firstWorkerState, boolean chooseFirst) throws Exception {
+        FlexlbConfig config = config();
+        config.queueScheduler().setDecision(org.flexlb.config.DecisionPolicyConfig.single());
+        config.setDispatcher(DispatcherConfig.nonBatch());
+        var decode = config.getRouter().getRoles().getDecode();
+        decode.getAvailability().setMaxEngineRequests(3L);
+        decode.getCostEstimator().setExpression("running_size");
+        try (Fixture fixture = new Fixture(null, config, true)) {
+            fixture.expandFleet(1, 2, 1);
+            var first = fixture.decodeEndpoint;
+            var idleStatus = decodeRunningStatus(3L, 0);
+            // Prompt = 128, output budget = 8. Exercise the hard and expected KV checks separately.
+            switch (firstWorkerState) {
+                case "insufficientKv" -> idleStatus.setAvailableKvCacheTokens(127L);
+                case "onlyPromptFits" -> idleStatus.setAvailableKvCacheTokens(128L);
+                case "exactKvFit" -> idleStatus.setAvailableKvCacheTokens(136L);
+            }
+            fixture.runtime.applyStatus(fixture.decodeStatus, idleStatus);
+            if (firstWorkerState.equals("unavailable")) {
+                fixture.decodeStatus.beginRetirementAfterEndpointGateClosed();
+            }
+            // Actual running load on the second worker is one in every case.
+            // The idle worker can have queued placements or issued permits despite zero running.
+            try (var pin = first.tryPinGeneration()) {
+                List<DecodeEndpoint.EngineDispatchPermit> permits = new ArrayList<>();
+                List<DecodeEndpoint.ReservationHandle> shadows = new ArrayList<>();
+                try {
+                    for (int i = 0; i < 3; i++) {
+                        if (firstWorkerState.equals("noSlot")) {
+                            var permit = takeDecodeSlot(first, pin, 7000L + i,
+                                    new DecodeEndpoint.AdmissionCapacity(3L, 100L));
+                            assertNotNull(permit);
+                            permits.add(permit);
+                        } else if (firstWorkerState.equals("shadowOnly")) {
+                            var shadow = first.reserve(pin, String.valueOf(7000L + i), 128L, 136L, 50);
+                            assertNotNull(shadow);
+                            shadows.add(shadow);
+                        }
+                    }
+                    var request = fixture.runtime.scheduler().submit(fixture.context(503L));
+                    Response result = assertDoesNotThrow(() -> request.get(2, TimeUnit.SECONDS),
+                            "a healthy Decode with sufficient capacity is available: " + firstWorkerState);
+                    assertTrue(result.isSuccess(), result.getErrorMessage());
+                    String expected = chooseFirst ? first.ipPort() : fixture.decodeEndpoints.get(1).ipPort();
+                    assertEquals(expected, decodeAddress(result), firstWorkerState);
+                } finally {
+                    permits.forEach(DecodeEndpoint.EngineDispatchPermit::release);
+                    shadows.forEach(handle -> first.release(handle, DecodeEndpoint.ReleaseReason.LOCAL_ROLLBACK));
+                }
+            }
+        }
+    }
+
+@ParameterizedTest
+    @CsvSource({"true", "false"})
+    @Timeout(15)
+    void losingTheLastDecodeSlotCanUseAnotherDecodeBeforeTheWinnerReleases(
+            boolean spareIsReadyOnRetry) throws Exception {
+        FlexlbConfig config = config();
+        config.queueScheduler().setDecision(org.flexlb.config.DecisionPolicyConfig.single());
+        try (Fixture fixture = new Fixture(null, config, true)) {
+            var spare = initializedStatus(RoleType.DECODE, "127.0.0.2", 18082);
+            var spareEndpoint = (DecodeEndpoint) publishEndpoint(fixture.runtime.endpointRegistry(),
+                    RoleType.DECODE, spare.getIpPort(), spare);
+            fixture.runtime.applyStatus(spare, statusResponse(RoleType.DECODE, 2L, true));
+
+            // D0 is the only eligible candidate. Pause before final submission admission,
+            // then let an independent caller claim its last real slot.
+            fixture.submission.blockPreparation();
+            long requestId = 501L;
+            var response = fixture.runtime.scheduler().submit(fixture.context(requestId, 50, 128_000L));
+            assertTrue(fixture.submission.awaitPreparation(2, TimeUnit.SECONDS));
+            var capacity = new DecodeEndpoint.AdmissionCapacity(1L, 100L);
+            try (var pin = fixture.decodeEndpoint.tryPinGeneration()) {
+                var competitor = takeDecodeSlot(fixture.decodeEndpoint, pin, 502L, capacity);
+                assertNotNull(competitor, "D0's last slot must actually belong to the competing request");
+                try {
+                    if (spareIsReadyOnRetry) {
+                        fixture.runtime.applyStatus(spare, statusResponse(RoleType.DECODE, 3L, false));
+                    }
+                    fixture.submission.unblockPreparation();
+
+                    if (!spareIsReadyOnRetry) {
+                        assertFalse(fixture.submission.awaitCommands(1, 200, TimeUnit.MILLISECONDS));
+                        assertFalse(response.isDone(), "temporary Decode exhaustion must leave A pending");
+                        assertEquals(0, fixture.prefillEndpoint.getInflightBatchCount(),
+                                "A cannot hold Prefill execution capacity while every Decode is full");
+                        assertEquals(0, spareEndpoint.resourceSnapshot().activeDispatchPermits());
+                        fixture.runtime.applyStatus(spare, statusResponse(RoleType.DECODE, 3L, false));
+                    }
+                    assertTrue(fixture.submission.awaitCommands(1, 2, TimeUnit.SECONDS),
+                            "the spare Decode must handle A without any release or heartbeat from D0");
+                    Response delivered = response.get(2, TimeUnit.SECONDS);
+                    assertTrue(delivered.isSuccess(), delivered.getErrorMessage());
+                    assertEquals(Fixture.PREFILL_ADDRESS, prefillAddress(delivered));
+                    assertEquals(spare.getIpPort(), decodeAddress(delivered));
+                    assertEquals(List.of(requestId), fixture.submission.requestIds());
+                    assertEquals(List.of(spare.getIpPort()), fixture.submission.decodeAddresses());
+                    assertEquals(1L, fixture.decodeEndpoint.routingView().dispatchUsage().occupiedRequests());
+                    assertNull(fixture.decodeEndpoint.reservationHandle(String.valueOf(requestId)),
+                            "the losing candidate must retain no reservation for A");
+                } finally {
+                    competitor.release();
+                }
+            }
+        }
+    }
+
+@ParameterizedTest(name = "{0}: earlier priority {1}, cancel later {2}, next dispatch {3}")
+    @CsvSource({"NON_BATCH,50,false,702", "NON_BATCH,70,false,701", "NON_BATCH,50,true,701",
+            "BATCH,50,false,702", "BATCH,70,false,701", "BATCH,50,true,701"})
+    @Timeout(15)
+    void decodeWakeDispatchesTheHighestRankedLiveWaiterOnTheSamePrefill(
+            DispatcherConfig.Type delivery, int earlierPriority, boolean cancelLater, long expectedFirst)
+            throws Exception {
+        FlexlbConfig config = config();
+        config.queueScheduler().setDecision(org.flexlb.config.DecisionPolicyConfig.single());
+        config.priorityOrdering().setPreemption(null);
+        config.getDispatcher().setType(delivery);
+        config.getDispatcher().setPrefillCostOrder(true);
+        try (Fixture fixture = new Fixture(null, config)) {
+            var scheduler = fixture.runtime.scheduler();
+            var noPrefillKv = statusResponse(RoleType.PREFILL, 2L, false);
+            noPrefillKv.setAvailableKvCacheTokens(0L);
+            fixture.runtime.applyStatus(fixture.prefillStatus, noPrefillKv);
+
+            var earlier = fixture.context(701L, earlierPriority, 400L);
+            var later = fixture.context(702L, 50, 400L);
+            earlier.getRequest().setBlockCacheKeys(List.of(1L, 2L, 3L, 4L));
+            later.getRequest().setBlockCacheKeys(List.of(5L, 6L, 7L, 8L));
+            earlier.getRequest().setCacheKeyBlockSize(100L);
+            later.getRequest().setCacheKeyBlockSize(100L);
+            when(fixture.cache.findMatchingEngines(any())).thenAnswer(call ->  {
+                List<Long> keys = call.<org.flexlb.cache.domain.CacheMatchQuery>getArgument(0).blockCacheKeys();
+                return localMatches(Map.of(Fixture.PREFILL_ADDRESS, earlier.getRequest().getBlockCacheKeys().equals(keys) ? 1 : 3));
+            });
+            var first = scheduler.submit(earlier);
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 1, 2_000L);
+            var second = scheduler.submit(later);
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 2, 2_000L);
+
+            // P can now serve either request, but D's only slot is occupied by an external stream.
+            fixture.runtime.applyStatus(fixture.decodeStatus, statusResponse(RoleType.DECODE, 2L, true));
+            fixture.runtime.applyStatus(fixture.prefillStatus, statusResponse(RoleType.PREFILL, 3L, false));
+            awaitCondition(() -> fixture.prefillEndpoint.captureRouteProjectionInputs()
+                    .queue().admissionBlock() != null, 2_000L);
+            assertFalse(first.isDone());
+            assertFalse(second.isDone());
+            assertTrue(fixture.submission.requestIds().isEmpty());
+
+            if (cancelLater) {
+                scheduler.cancelRequest("702", 0L, CancelReason.CLIENT_CANCELLED);
+                assertFalse(second.get(2, TimeUnit.SECONDS).isSuccess());
+            }
+            fixture.runtime.applyStatus(fixture.decodeStatus, statusResponse(RoleType.DECODE, 3L, false));
+            var nextDispatch = cancelLater ? first : CompletableFuture.anyOf(first, second);
+            nextDispatch.get(2, TimeUnit.SECONDS);
+            var winner = expectedFirst == 701L ? first : second;
+            var other = expectedFirst == 701L ? second : first;
+            assertTrue(winner.isDone(),
+                    "the one released Decode slot must go to the highest priority, then highest reuse fraction");
+            assertTrue(winner.join().isSuccess());
+            assertEquals(cancelLater, other.isDone());
+            assertEquals(1L, fixture.decodeEndpoint.routingView().engineCapacityUsed());
+            if (delivery == DispatcherConfig.Type.BATCH) {
+                assertEquals(List.of(expectedFirst), fixture.submission.requestIds());
+            }
+        }
+    }
+
+@ParameterizedTest
+    @CsvSource({"BATCH", "NON_BATCH"})
+    @Timeout(20)
+    void preemptiveQueueChecksDecodeWhenPrefillCanDispatch(DispatcherConfig.Type delivery) throws Exception {
+        FlexlbConfig config = config();
+        config.getDispatcher().setType(delivery);
+        PreemptionConfig preemption = new PreemptionConfig();
+        preemption.setAllowedVictimStages(EnumSet.of(VictimStage.DECODE_RESERVED));
+        config.queueScheduler().getOrdering().setPreemption(preemption);
+        try (Fixture fixture = new Fixture(RoleType.DECODE, config)) {
+            CompletableFuture<Response> waiting = fixture.runtime.scheduler().submit(
+                    fixture.context(302L, 50, 128_000L));
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 1, 2_000L);
+            assertTrue(fixture.metrics.totalPlacementAttempts() > 0);
+            assertFalse(waiting.isDone());
+            assertEquals(1, fixture.prefillEndpoint.queuedRequestCount());
+            assertEquals(0, fixture.decodeEndpoint.resourceSnapshot().queuedCount());
+            assertEquals(List.of(), fixture.submission.requestIds());
+            fixture.releaseCapacity();
+            Response response = waiting.get(2, TimeUnit.SECONDS);
+            assertTrue(response.isSuccess());
+            assertEquals("127.0.0.1:18081", decodeAddress(response));
+            assertEquals(1, fixture.decodeEndpoint.routingView().engineCapacityUsed());
+            assertEquals(delivery == DispatcherConfig.Type.BATCH ? List.of(302L) : List.of(),
+                    fixture.submission.requestIds());
+        }
+    }
+
+@ParameterizedTest
+    @CsvSource({"FIFO,BATCH", "FIFO,NON_BATCH", "PRIORITY,BATCH", "PRIORITY,NON_BATCH"})
+    @Timeout(20)
+    void nonPreemptiveQueueChecksDecodeWhenPrefillCanDispatch(String ordering, DispatcherConfig.Type delivery)
+            throws Exception {
+        FlexlbConfig config = config();
+        config.queueScheduler().setOrdering("FIFO".equals(ordering)
+                ? QueueOrderingConfig.fifo() : QueueOrderingConfig.priority());
+        config.queueScheduler().getOrdering().setPreemption(null);
+        config.getDispatcher().setType(delivery);
+        assertEquals(DecodeMode.WAIT_AT_PLACEMENT, DecodeMode.from(config));
+
+        try (Fixture fixture = new Fixture(RoleType.DECODE, config)) {
+            CompletableFuture<Response> waiting = fixture.runtime.scheduler().submit(
+                    fixture.context(301L, 50, 128_000L));
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 1, 2_000L);
+            assertFalse(waiting.isDone());
+            assertEquals(1, fixture.prefillEndpoint.queuedRequestCount());
+            assertEquals(0, fixture.decodeEndpoint.resourceSnapshot().queuedCount(),
+                    "a blocked placement must not create an unfunded reservation");
+            assertEquals(List.of(), fixture.submission.requestIds());
+
+            fixture.releaseCapacity();
+            Response response = waiting.get(2, TimeUnit.SECONDS);
+            assertTrue(response.isSuccess());
+            assertEquals("127.0.0.1:18081", decodeAddress(response));
+            assertEquals(1, fixture.decodeEndpoint.routingView().engineCapacityUsed());
+            assertEquals(delivery == DispatcherConfig.Type.BATCH ? List.of(301L) : List.of(),
+                    fixture.submission.requestIds());
+        }
+    }
+
+@Test
+    @Timeout(20)
+    void decodeWaitersUsePriorityOrderingBeforeArrivalOrder()
+            throws Exception {
+        try (Fixture fixture = new Fixture(RoleType.DECODE)) {
+            fixture.config.fixedWindowDecision().setMaxRequests(2);
+            fixture.config.fixedWindowDecision().setMaxCollectionWaitMs(50L);
+            fixture.submission.holdCompletions();
+            fixture.runtime.scheduler().submit(fixture.context(261L, 50));
+            fixture.runtime.scheduler().submit(fixture.context(262L, 80));
+
+            awaitCondition(() -> fixture.runtime.scheduler()
+                    .getQueuedRequestCount() >= 2, 2_000L);
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 2, 2_000L);
+            fixture.releaseCapacity();
+
+            assertTrue(fixture.submission.awaitCommands(
+                    1, 2, TimeUnit.SECONDS));
+            assertEquals(List.of(262L), fixture.submission.requestIds());
+            assertFalse(fixture.submission.awaitCommands(
+                    1, 200, TimeUnit.MILLISECONDS));
+        }
+    }
+
+@Test
+    @Timeout(20)
+    void decodeWaitersPreserveFifoAtTheSamePriority() throws Exception {
+        try (Fixture fixture = new Fixture(RoleType.DECODE)) {
+            fixture.config.fixedWindowDecision().setMaxRequests(2);
+            fixture.config.fixedWindowDecision().setMaxCollectionWaitMs(50L);
+            fixture.submission.holdCompletions();
+            var firstPlanning = new CompletableFuture<Void>();
+            var finishFirstPlan = new CompletableFuture<Void>();
+            var olderContext = fixture.context(251L, 50);
+            olderContext.getRequest().setCacheKeyBlockSize(128L);
+            olderContext.getRequest().setBlockCacheKeys(List.of(251L));
+            when(fixture.cache.findMatchingEngines(any())).thenAnswer(call ->  {
+                if (List.of(251L).equals(call.<org.flexlb.cache.domain.CacheMatchQuery>getArgument(0).blockCacheKeys())) {
+                    firstPlanning.complete(null);
+                    finishFirstPlan.get(2, TimeUnit.SECONDS);
+                }
+                return localMatches(Map.of());
+            });
+            var older = fixture.runtime.scheduler().submit(olderContext);
+            firstPlanning.get(2, TimeUnit.SECONDS);
+            var later = fixture.runtime.scheduler().submit(fixture.context(252L, 50));
+            try {
+                awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 1, 2_000L);
+                assertFalse(older.isDone());
+            } finally {
+                finishFirstPlan.complete(null);
+            }
+            assertFalse(older.isDone());
+            assertFalse(later.isDone());
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 2, 2_000L);
+            fixture.releaseCapacity();
+
+            assertTrue(fixture.submission.awaitCommands(
+                    1, 2, TimeUnit.SECONDS));
+            assertEquals(List.of(251L), fixture.submission.requestIds());
+            assertFalse(fixture.submission.awaitCommands(
+                    1, 200, TimeUnit.MILLISECONDS));
+        }
+    }
+
+@Test
+    @Timeout(20)
+    void bothPrioritiesWaitForCollectionWithoutTakingDecodeCapacity() throws Exception {
+        FlexlbConfig config = config();
+        config.queueScheduler().setOrdering(QueueOrderingConfig.priority());
+        PreemptionConfig preemption = new PreemptionConfig();
+        preemption.setAllowedVictimStages(EnumSet.of(VictimStage.DECODE_RESERVED));
+        config.queueScheduler().getOrdering().setPreemption(preemption);
+        config.getDispatcher().setType(DispatcherConfig.Type.BATCH);
+        config.fixedWindowDecision().setMaxRequests(64);
+        config.fixedWindowDecision().setMaxCollectionWaitMs(60_000L);
+        config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(1L);
+        try (Fixture fixture = new Fixture(null, config)) {
+            var low = fixture.runtime.scheduler().submit(fixture.context(990_001L, 20));
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 1, 2_000L);
+            assertNull(fixture.decodeEndpoint.reservationHandle("990001"));
+            var high = fixture.runtime.scheduler().submit(fixture.context(990_002L, 80));
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 2, 2_000L);
+            assertNull(fixture.decodeEndpoint.reservationHandle("990002"));
+            assertNull(fixture.decodeEndpoint.reservationHandle("990001"));
+            assertFalse(low.isDone());
+            assertFalse(high.isDone());
+            assertEquals(0, fixture.decodeEndpoint.routingView().totalLoad());
+            assertEquals(0, fixture.decodeEndpoint.routingView().engineCapacityUsed());
+            fixture.runtime.scheduler().cancelRequest("990002", 0L, CancelReason.CLIENT_CANCELLED);
+            assertFalse(high.get(2, TimeUnit.SECONDS).isSuccess());
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 1, 2_000L);
+            assertFalse(low.isDone());
+            assertNull(fixture.decodeEndpoint.reservationHandle("990001"));
+            assertEquals(List.of(), fixture.submission.requestIds(), "neither queued route was sent to the engine");
+            fixture.runtime.scheduler().cancelRequest("990001", 0L, CancelReason.CLIENT_CANCELLED);
+            assertFalse(low.get(2, TimeUnit.SECONDS).isSuccess());
+            assertEquals(0, fixture.decodeEndpoint.routingView().totalLoad());
+            assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
+        }
+    }
+
+@ParameterizedTest
+    @CsvSource({"50,false", "80,false", "80,true"})
+    @Timeout(15)
+    void fifoCancellationAndDecodeWakePreserveAllLivePositions(int middlePriority, boolean cancelMiddle) throws Exception {
+        FlexlbConfig config = config();
+        config.queueScheduler().setOrdering(QueueOrderingConfig.fifo());
+        try (Fixture fixture = new Fixture(RoleType.DECODE, config)) {
+            var noPrefillKv = statusResponse(RoleType.PREFILL, 2L, false);
+            noPrefillKv.setAvailableKvCacheTokens(0L);
+            fixture.runtime.applyStatus(fixture.prefillStatus, noPrefillKv);
+            var a = fixture.runtime.scheduler().submit(fixture.context(997_001L, 50));
+            var b = fixture.runtime.scheduler().submit(fixture.context(997_002L, middlePriority));
+            var c = fixture.runtime.scheduler().submit(fixture.context(997_003L, 60));
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 3, 2_000L);
+            if (cancelMiddle) {
+                fixture.runtime.scheduler().cancelRequest("997002", 0L, CancelReason.CLIENT_CANCELLED);
+                assertFalse(b.get(2, TimeUnit.SECONDS).isSuccess());
+            }
+            fixture.runtime.applyStatus(fixture.prefillStatus, statusResponse(RoleType.PREFILL, 3L, false));
+            awaitCondition(() -> fixture.prefillEndpoint.captureRouteProjectionInputs().queue().admissionBlock() != null,
+                    2_000L);
+            publishDecode(fixture, "127.0.0.2", 1_000L, false);
+            assertTrue(a.get(2, TimeUnit.SECONDS).isSuccess());
+            assertEquals(List.of(997_001L), fixture.submission.requestIds());
+            fixture.releaseCapacity();
+            if (!cancelMiddle) {
+                assertTrue(b.get(2, TimeUnit.SECONDS).isSuccess());
+                assertFalse(c.isDone());
+                // A and B occupy both Prefill batch slots. A third Decode cannot start C yet.
+                publishDecode(fixture, "127.0.0.3", 1_000L, false);
+                assertFalse(fixture.submission.awaitCommands(3, 100, TimeUnit.MILLISECONDS));
+                var finished = prefillStatusWithFinishedAndUnknownRunning(4L, List.of(997_001L), 0);
+                finished.getFinishedTaskInfo().get("997001").setBatchId(fixture.submission.batchIds.get("997001"));
+                fixture.runtime.applyStatus(fixture.prefillStatus, finished);
+            }
+            assertTrue(c.get(2, TimeUnit.SECONDS).isSuccess());
+            assertEquals(cancelMiddle ? List.of(997_001L, 997_003L) : List.of(997_001L, 997_002L, 997_003L),
+                    fixture.submission.requestIds());
+        }
+    }
+
+@Test
+    @Timeout(15)
+    void simultaneousDecodeRecoveryPreservesPrefillHeadOrder() throws Exception {
+        try (Fixture fixture = new Fixture(null, config())) {
+            fixture.submission.blockPreparation();
+            var a = fixture.runtime.scheduler().submit(fixture.context(998_001L, 50));
+            assertTrue(fixture.submission.awaitPreparation(2, TimeUnit.SECONDS));
+            fixture.runtime.applyStatus(fixture.decodeStatus, statusResponse(RoleType.DECODE, 2L, true));
+            fixture.submission.unblockPreparation();
+            awaitCondition(() -> fixture.prefillEndpoint.captureRouteProjectionInputs()
+                    .queue().admissionBlock() != null, 2_000L);
+            fixture.submission.blockPreparation();
+            var d2 = publishDecode(fixture, "127.0.0.2", 1_000L, false);
+            var b = fixture.runtime.scheduler().submit(fixture.context(998_002L, 50));
+            assertTrue(fixture.submission.awaitPreparation(2, TimeUnit.SECONDS));
+            fixture.runtime.applyStatus(fixture.decodeStatus, statusResponse(RoleType.DECODE, 3L, false));
+            fixture.submission.unblockPreparation();
+            assertTrue(a.get(2, TimeUnit.SECONDS).isSuccess());
+            assertTrue(b.get(2, TimeUnit.SECONDS).isSuccess());
+            assertEquals(List.of(998_001L, 998_002L), fixture.submission.requestIds());
+            assertEquals(1, d2.routingView().totalLoad());
+            assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
+            assertEquals(0, d2.resourceSnapshot().activeDispatchPermits());
+        }
+    }
+
+@ParameterizedTest
+    @CsvSource({"false,recover", "true,recover", "false,cancel_waiter", "true,cancel_waiter",
+            "false,stop", "true,stop"})
+    @Timeout(15)
+    void waitingForPrefillKvRemainsIndependentOfDecodeUpdates(boolean single, String recovery) throws Exception {
+        FlexlbConfig config = config();
+        config.queueScheduler().setOrdering(QueueOrderingConfig.fifo());
+        if (single) {
+            config.queueScheduler().setDecision(org.flexlb.config.DecisionPolicyConfig.single());
+        }
+        try (Fixture fixture = new Fixture(null, config)) {
+            fixture.submission.blockPreparation();
+            var a = fixture.runtime.scheduler().submit(fixture.context(993_101L, 50, 50L));
+            assertTrue(fixture.submission.awaitPreparation(2, TimeUnit.SECONDS));
+            fixture.runtime.applyStatus(fixture.decodeStatus, statusResponse(RoleType.DECODE, 2L, true));
+            var d2 = (DecodeEndpoint) publishEndpoint(fixture.runtime.endpointRegistry(), RoleType.DECODE,
+                    "127.0.0.2:18081", initializedStatus(RoleType.DECODE, "127.0.0.2", 18081));
+            var b = fixture.runtime.scheduler().submit(fixture.context(993_102L, 50, 500L));
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 2, 2_000L);
+            var lowKv = statusResponse(RoleType.PREFILL, 2L, false);
+            lowKv.setAvailableKvCacheTokens(100L);
+            fixture.runtime.applyStatus(fixture.prefillStatus, lowKv);
+            fixture.submission.unblockPreparation();
+            awaitCondition(() -> "Prefill KV capacity exhausted".equals(
+                    fixture.prefillEndpoint.queueWaitDiagnostics().get("cause")), 2_000L);
+            var before = fixture.prefillEndpoint.captureRouteProjectionInputs();
+            assertEquals(null, before.queue().admissionBlock(), "a KV wait is not a delivery admission block");
+            for (int version = 3; version <= 12; version++) {
+                fixture.runtime.applyStatus(fixture.decodeStatus,
+                        statusResponse(RoleType.DECODE, version, true));
+            }
+            org.junit.jupiter.api.Assertions.assertSame(before,
+                    fixture.prefillEndpoint.captureRouteProjectionInputs(),
+                    "unchanged Decode heartbeats must not invalidate Prefill work prediction");
+            Response first = a.get(2, TimeUnit.SECONDS);
+            assertTrue(first.isSuccess());
+            assertEquals("127.0.0.2:18081", decodeAddress(first));
+            assertFalse(b.isDone());
+            assertEquals(List.of(993_101L), fixture.submission.requestIds());
+
+            if (recovery.equals("stop")) {
+                fixture.runtime.close();
+                assertFalse(b.get(2, TimeUnit.SECONDS).isSuccess());
+                assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
+                assertEquals(0, fixture.decodeEndpoint.resourceSnapshot().reserved().size());
+                assertNull(d2.reservationHandle("993102"));
+                return;
+            }
+            if (recovery.equals("cancel_waiter")) {
+                fixture.runtime.scheduler().cancelRequest("993102", 0L, CancelReason.CLIENT_CANCELLED);
+                assertFalse(b.get(2, TimeUnit.SECONDS).isSuccess());
+                assertNull(d2.reservationHandle("993102"));
+            }
+            fixture.runtime.applyStatus(fixture.decodeStatus,
+                    statusResponse(RoleType.DECODE, 13L, false));
+            assertEquals("127.0.0.2:18081", decodeAddress(first));
+            assertEquals(List.of(993_101L), fixture.submission.requestIds());
+            if (recovery.equals("recover")) {
+                assertFalse(b.isDone());
+                fixture.runtime.applyStatus(fixture.prefillStatus,
+                        statusResponse(RoleType.PREFILL, 3L, false));
+                assertTrue(b.get(2, TimeUnit.SECONDS).isSuccess());
+                assertEquals(List.of(993_101L, 993_102L), fixture.submission.requestIds());
+            }
+            assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
+        }
+    }
+
+@ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    @Timeout(15)
+    void fifoRetainsMiddleRequestWhenOnlySuccessorFitsTheNewDecode(
+            boolean middleDecodeFull, boolean single) throws Exception {
+        FlexlbConfig config = config();
+        config.queueScheduler().setOrdering(QueueOrderingConfig.fifo());
+        if (single) {
+            config.queueScheduler().setDecision(org.flexlb.config.DecisionPolicyConfig.single());
+        }
+        try (Fixture fixture = new Fixture(RoleType.DECODE, config)) {
+            var a = fixture.runtime.scheduler().submit(fixture.context(999_001L, 50, 512L));
+            var b = fixture.runtime.scheduler().submit(fixture.context(999_002L, 40, 512L));
+            var c = fixture.runtime.scheduler().submit(fixture.context(999_003L, 80, 128L));
+            awaitCondition(() -> fixture.runtime.scheduler().getQueuedRequestCount() == 3
+                    && fixture.prefillEndpoint.captureRouteProjectionInputs().queue().admissionBlock() != null, 2_000L);
+            var d2 = publishDecode(fixture, "127.0.0.2", 256L, middleDecodeFull);
+            assertFalse(fixture.submission.awaitCommands(1, 100, TimeUnit.MILLISECONDS));
+            fixture.runtime.scheduler().cancelRequest("999001", 0L, CancelReason.CLIENT_CANCELLED);
+            assertFalse(a.get(2, TimeUnit.SECONDS).isSuccess());
+            assertFalse(fixture.submission.awaitCommands(1, 100, TimeUnit.MILLISECONDS));
+            fixture.runtime.scheduler().cancelRequest("999002", 0L, CancelReason.CLIENT_CANCELLED);
+            assertFalse(b.get(2, TimeUnit.SECONDS).isSuccess());
+            if (middleDecodeFull) {
+                assertFalse(c.isDone());
+                fixture.runtime.applyStatus(d2.getStatus(), statusResponse(RoleType.DECODE, 2L, false));
+            }
+            Response response = c.get(2, TimeUnit.SECONDS);
+            assertTrue(response.isSuccess());
+            assertEquals("127.0.0.2:18081", decodeAddress(response));
+            assertEquals(List.of(999_003L), fixture.submission.requestIds());
+            assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
+        }
+    }
+
+@ParameterizedTest
+    @CsvSource({"false,false,50,false", "false,true,50,false", "true,false,50,false",
+            "true,true,50,false", "false,false,80,false", "true,true,80,false",
+            "false,false,40,false", "true,true,40,false", "false,false,50,true", "true,true,50,true"})
+    @Timeout(15)
+    void newDecodeOnlyRunsTheRankedHeadWhenItFits(
+            boolean priorityOrdering, boolean single, int priority, boolean decodeRecovers) throws Exception {
+        FlexlbConfig config = config();
+        config.queueScheduler().setOrdering(priorityOrdering
+                ? QueueOrderingConfig.priority() : QueueOrderingConfig.fifo());
+        if (single) {
+            config.queueScheduler().setDecision(org.flexlb.config.DecisionPolicyConfig.single());
+        }
+        try (Fixture fixture = new Fixture(RoleType.DECODE, config)) {
+            var a = fixture.runtime.scheduler().submit(fixture.context(996_001L, 50, 512L));
+            awaitCondition(() -> fixture.prefillEndpoint.captureRouteProjectionInputs()
+                    .queue().admissionBlock() != null, 2_000L);
+            var d2 = publishDecode(fixture, "127.0.0.2", 256L, decodeRecovers);
+            var b = fixture.runtime.scheduler().submit(fixture.context(996_002L, priority));
+            if (decodeRecovers) {
+                var recovered = statusResponse(RoleType.DECODE, 2L, false);
+                recovered.setAvailableKvCacheTokens(256L);
+                fixture.runtime.applyStatus(d2.getStatus(), recovered);
+            }
+            if (priorityOrdering && priority > 50) {
+                Response response = b.get(2, TimeUnit.SECONDS);
+                assertTrue(response.isSuccess());
+                assertEquals("127.0.0.2:18081", decodeAddress(response));
+                assertFalse(a.isDone());
+                fixture.releaseCapacity();
+                assertTrue(a.get(2, TimeUnit.SECONDS).isSuccess());
+                assertEquals(List.of(996_002L, 996_001L), fixture.submission.requestIds());
+            } else {
+                assertFalse(fixture.submission.awaitCommands(1, 100, TimeUnit.MILLISECONDS),
+                        "the spare Decode fits B but may not reorder the Prefill queue");
+                assertEquals(0, d2.routingView().engineCapacityUsed());
+                if (priority < 50) {
+                    fixture.runtime.scheduler().cancelRequest("996001", 0L, CancelReason.CLIENT_CANCELLED);
+                    assertFalse(a.get(2, TimeUnit.SECONDS).isSuccess());
+                } else {
+                    fixture.releaseCapacity();
+                    assertTrue(a.get(2, TimeUnit.SECONDS).isSuccess());
+                }
+                Response response = b.get(2, TimeUnit.SECONDS);
+                assertTrue(response.isSuccess());
+                assertEquals("127.0.0.2:18081", decodeAddress(response));
+                assertEquals(priority < 50 ? List.of(996_002L) : List.of(996_001L, 996_002L),
+                        fixture.submission.requestIds());
+            }
+            assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
+        }
+    }
+
+    private static org.flexlb.cache.domain.CacheMatchResult localMatches(java.util.Map<String, Integer> matches) {
+        var logical = new java.util.HashMap<String, org.flexlb.dao.cache.HostCacheMatch>();
+        matches.forEach((key, count) -> logical.put(key.contains("@") ? key : key + "@0", org.flexlb.dao.cache.HostCacheMatch.local(count)));
+        return new org.flexlb.cache.domain.CacheMatchResult(logical, org.flexlb.cache.domain.CacheMatchSource.LOCAL_SYNC, 0, 0);
+    }
+
+private static String prefillAddress(Response response) {
+        return response.getServerStatus().stream()
+                .filter(status -> status.getRole().supportsPrefill())
+                .map(status -> status.getServerIp() + ":" + status.getHttpPort())
+                .findFirst().orElseThrow();
     }
 }

@@ -148,7 +148,7 @@ class CacheHitFeedbackFlowTest {
                         failover,
                         comparison,
                         cacheMetrics,
-                        cacheConfig);
+                        cacheConfig, mock(org.flexlb.cache.match.theory.TheoryCacheKeyHistory.class), mock(org.flexlb.dao.master.WorkerStatusProvider.class));
         cache =
                 new CacheAwareService(
                         cacheMetrics,

@@ -27,6 +27,7 @@ import org.flexlb.dao.loadbalance.ServerStatus;
 import org.flexlb.dao.loadbalance.StrategyErrorType;
 import org.flexlb.dao.route.RequestPhase;
 import org.flexlb.dao.route.RoleType;
+import org.flexlb.service.VitCacheSelector;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -52,12 +53,19 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.times;
+
+import static org.mockito.ArgumentMatchers.isNull;
+
+import org.flexlb.balance.strategy.HotspotRedirect;
+
 
 /**
  * Final selector/pin ownership contracts for {@link DefaultRouter}.
@@ -214,6 +222,8 @@ class DefaultRouterTest {
         context.getConfig().setScheduler(org.flexlb.config.SchedulerConfig.direct());
         SchedulingTestConfig.useNonBatchDispatcher(context.getConfig());
         SelectionFixture prefill = selection(RoleType.PREFILL, 7L, "p", 8001, "g1");
+        var ticket = mock(HotspotRedirect.class);
+        when(prefill.selection().takeHotspotRedirect()).thenReturn(ticket );
         SelectionFixture decode = selection(RoleType.DECODE, 7L, "d", 8002, "g1");
         PrefillState.RouteReservation registration = mock(PrefillState.RouteReservation.class);
         DecodeEndpoint.ReservationHandle reservation =
@@ -229,7 +239,7 @@ class DefaultRouterTest {
                         new PrefillState.ReservationResult<>(
                                 PrefillState.CapacityStatus.ACQUIRED, registration));
         when(((DecodeEndpoint) decode.endpoint)
-                        .reserve(eq(decode.pin), eq("7"), eq(32L), eq(48L), eq(50)))
+                        .reserve(eq(decode.pin), eq("7"), eq(32L), eq(48L), eq(50), isNull(), anyLong() ))
                 .thenReturn(reservation);
         var permit = stubDecodePermit((DecodeEndpoint) decode.endpoint, reservation);
 
@@ -238,15 +248,18 @@ class DefaultRouterTest {
         assertTrue(response.isSuccess());
         assertEquals(List.of(prefill.status, decode.status), response.getServerStatus());
         verify(registration).close();
-        verify(permit).dispatch();
+        verify(ticket).commit();
+        verify(ticket).close();
+        verify( permit).dispatch();
         verify((DecodeEndpoint) decode.endpoint, never())
                 .release(reservation, DecodeEndpoint.ReleaseReason.LOCAL_ROLLBACK);
         verify(prefill.pin).close();
         verify(decode.pin).close();
     }
 
-    @Test
-    void directRouteRollsBackDecodeWhenPrefillAdmissionIsFull() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void directRouteRollsBackDecodeWhenPrefillIsFullOrStale(boolean stale) {
         when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.PREFILL, RoleType.DECODE));
         DefaultRouter router = router();
         BalanceContext context = context(8L);
@@ -260,16 +273,24 @@ class DefaultRouterTest {
                 .thenReturn(PlacementResult.success(prefill.selection));
         when(decodeSelector.select(context, DecodeBinding.capture(context), "g1"))
                 .thenReturn(PlacementResult.success(decode.selection));
-        stubPrefillCommit((PrefillEndpoint) prefill.endpoint);
         when(((DecodeEndpoint) decode.endpoint)
                         .reserve(eq(decode.pin), eq("8"), eq(32L), eq(48L), eq(50)))
                 .thenReturn(reservation);
         stubDecodePermit((DecodeEndpoint) decode.endpoint, reservation);
-        when(((PrefillEndpoint) prefill.endpoint)
-                        .reserveUnqueuedRoute(eq(prefill.pin), any(ScheduledRequest.class), eq(1L)))
-                .thenReturn(
-                        new PrefillState.ReservationResult<>(
-                                PrefillState.CapacityStatus.CAPACITY_FULL, null));
+        if (stale) {
+            when(((PrefillEndpoint) prefill.endpoint).tryBeginRouteCommitAdmission())
+                    .thenReturn(
+                            new PrefillState.ReservationResult<>(
+                                    PrefillState.CapacityStatus.STATUS_STALE, null));
+        } else {
+            stubPrefillCommit((PrefillEndpoint) prefill.endpoint);
+            when(((PrefillEndpoint) prefill.endpoint)
+                            .reserveUnqueuedRoute(
+                                    eq(prefill.pin), any(ScheduledRequest.class), eq(1L)))
+                    .thenReturn(
+                            new PrefillState.ReservationResult<>(
+                                    PrefillState.CapacityStatus.CAPACITY_FULL, null));
+        }
 
         assertEquals(
                 StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
@@ -346,7 +367,7 @@ class DefaultRouterTest {
                                     PrefillState.CapacityStatus.ACQUIRED,
                                     mock(PrefillState.RouteReservation.class)));
             when(((DecodeEndpoint) decode.endpoint)
-                            .reserve(eq(decode.pin), eq("9"), eq(32L), eq(48L), eq(50)))
+                            .reserve(eq(decode.pin), eq("9"), eq(32L), eq(48L), eq(50), isNull(), anyLong() ))
                     .thenReturn(reservation);
             stubDecodePermit((DecodeEndpoint) decode.endpoint, reservation);
             when(((DecodeEndpoint) decode.endpoint).isAcceptedByEngine(reservation))
@@ -456,7 +477,7 @@ class DefaultRouterTest {
         var decode = (DecodeEndpoint) selectedDecode.endpoint();
         var reservation = new DecodeEndpoint.ReservationHandle(1L, "701", 1L);
         when(decode.reserve(
-                        any(), anyString(), anyLong(), anyLong(), anyInt(), eq(frozen.capacity())))
+                        any(), anyString(), anyLong(), anyLong(), anyInt(), eq(frozen.capacity()), anyLong( )))
                 .thenReturn(reservation);
         when(decode.acquireDispatchPermit(reservation, frozen.capacity()))
                 .thenReturn(
@@ -509,7 +530,7 @@ class DefaultRouterTest {
                             eq(requiredKv),
                             eq(kvBudget),
                             eq(73),
-                            eq(frozen.capacity()));
+                            eq(frozen.capacity()), anyLong() );
             verify(decode, never()).reserve(any(), anyString(), anyLong(), anyLong(), anyInt());
         }
         verify(decode).release(reservation, DecodeEndpoint.ReleaseReason.LOCAL_ROLLBACK);
@@ -537,7 +558,7 @@ class DefaultRouterTest {
         DefaultRouter router = router();
         BalanceContext context = context(111L);
         when(prefillSelector.select(context, RoleType.PREFILL, null))
-                .thenReturn(PlacementResult.blocked(RoleType.DECODE));
+                .thenReturn(PlacementResult.blocked(PlacementKey.anyGroup(RoleType.DECODE)));
 
         PlacementResult<RouteAdmission, PlacementKey> blocked = router.select(context);
         assertEquals(PlacementResult.Status.BLOCKED, blocked.status());
@@ -553,17 +574,17 @@ class DefaultRouterTest {
         SelectionFixture prefill = selection(RoleType.PREFILL, 12L, "p", 8001, "g1");
         when(prefillSelector.select(context, RoleType.PREFILL, null))
                 .thenReturn(PlacementResult.success(prefill.selection));
-        when(decodeSelector.select(context, DecodeBinding.capture(context), "g1"))
+        when(decodeSelector.validateDemand(DecodeBinding.capture(context), "g1"))
                 .thenReturn(
-                        PlacementResult.rejected(
-                                Response.error(StrategyErrorType.RESOURCE_EXHAUSTED)));
+                        
+                                Response.error(StrategyErrorType.RESOURCE_EXHAUSTED));
 
         PlacementResult<RouteAdmission, PlacementKey> rejected = router.select(context);
         assertEquals(PlacementResult.Status.REJECTED, rejected.status());
 
         assertEquals(
                 StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(), rejected.failure().getCode());
-        verify(prefill.selection).close();
+        assertEquals(RoleType.DECODE, rejected.failure().getExhaustedRole()); verify(prefill.selection).close();
     }
 
     @Test
@@ -702,6 +723,26 @@ class DefaultRouterTest {
         verify(prefillSelector).select(context, RoleType.PREFILL, null);
     }
 
+    @Test
+    void countsVitOnlyInputsEvenWhenNoVitWorkerIsSelected() {
+        when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.VIT));
+        var router = router();
+        var selector = mock(VitCacheSelector.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                router, "vitCacheSelector", selector);
+        var context = context(151L);
+        context.getRequest().setVitRouteOnly(true);
+        var keys = List.of("image", "image", "other");
+        context.getRequest().setCacheAffinityKeys(keys);
+        ServerStatus unavailable = new ServerStatus();
+        unavailable.setCode(StrategyErrorType.NO_VIT_WORKER.getErrorCode());
+        when(selector.select(eq(context), nullable(String.class))).thenReturn(unavailable);
+
+        assertEquals(
+                StrategyErrorType.NO_VIT_WORKER.getErrorCode(), router.routeVit(context).getCode());
+        verify(selector).recordVitOnlyInputs(keys);
+    }
+
     private static void stubPrefillCommit(PrefillEndpoint prefill) {
         stubRouteCommit(
                 prefill,
@@ -714,7 +755,10 @@ class DefaultRouterTest {
         var commit = mock(PrefillEndpoint.RouteCommitAdmission.class);
         var handoff = mock(PrefillState.CommittedHandoff.class);
         when(handoff.precedingWork()).thenReturn(precedingWork);
-        when(endpoint.tryBeginRouteCommitAdmission()).thenReturn(commit);
+        when(endpoint.tryBeginRouteCommitAdmission())
+                .thenReturn(
+                        new PrefillState.ReservationResult<>(
+                                PrefillState.CapacityStatus.ACQUIRED, commit));
         when(commit.commit(any(), any())).thenReturn(handoff);
     }
 
@@ -759,7 +803,16 @@ class DefaultRouterTest {
             PlacementResult<SelectedRole, RoleType> result) {
         switch (role) {
             case PREFILL, PDFUSION ->
-                    when(prefillSelector.select(context, role, group)).thenReturn(result);
+                    when(prefillSelector.select(context, role, group))
+                            .thenReturn(
+                                    new PlacementResult<>(
+                                            result.status(),
+                                            result.value(),
+                                            result.failure(),
+                                            result.blocker() == null
+                                                    ? null
+                                                    : new PlacementKey(result.blocker(), group),
+                                            result.diagnostics()));
             case DECODE ->
                     when(decodeSelector.select(context, DecodeBinding.capture(context), group))
                             .thenReturn(result);
@@ -818,4 +871,50 @@ class DefaultRouterTest {
             WorkerEndpoint.GenerationPin pin,
             WorkerEndpoint endpoint,
             ServerStatus status) {}
+
+@Test
+    void queuePlacementFreezesPrefillGroupAndOnlyValidatesDecodeDemand() {
+        when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.DECODE, RoleType.PREFILL));
+        DefaultRouter router = router();
+        BalanceContext context = context(52L);
+        SelectionFixture prefill = selection(RoleType.PREFILL, 52L, "p", 8001, "g1");
+        when(prefillSelector.select(context, RoleType.PREFILL, null))
+                .thenReturn(PlacementResult.success(prefill.selection));
+
+        var placement = router.select(context);
+        assertEquals(PlacementResult.Status.SUCCESS, placement.status());
+        try (var admission = placement.value()) {
+            assertTrue(admission.decodeBinding().isDeferred());
+            assertEquals("g1", admission.decodeBinding().decodeGroup());
+            assertEquals(List.of(prefill.status), admission.response().getServerStatus());
+            verify(decodeSelector).validateDemand(DecodeBinding.capture(context), "g1");
+            verify(decodeSelector, never()).select(any(), any());
+        }
+        verify(prefill.pin).close();
+    }
+
+@ParameterizedTest
+    @CsvSource({"true,false", "false,false", "true,true", "false,true"})
+    void queuedMigrationChargeIsCommittedOnlyIfTheTargetAcceptedTheRequest(boolean accepted, boolean preempted) {
+        var config = SchedulingTestConfig.newConfig();
+        var context = RequestLifecycleTestSupport.context(config, 700L);
+        var prefill = selection(RoleType.PREFILL, 700L, "10.0.0.1", 8080, "g1");
+        when(prefill.endpoint().ipPort()).thenReturn("10.0.0.1:8080");
+        var ticket = mock(HotspotRedirect.class);
+        when(prefill.selection().takeHotspotRedirect()).thenReturn(ticket);
+        when(((PrefillEndpoint) prefill.endpoint()).offerPinned(eq(prefill.pin()), any())).thenReturn(accepted);
+
+        try (var route = RouteAdmission.prepare(context, List.of(prefill.selection()), new Response())) {
+            var future = new CompletableFuture<Response>();
+            if (preempted) {
+                var item = route.createScheduledRequest(context, future, context.getEnqueueTime());
+                assertEquals(accepted, route.commitQueuedRequest(requests, item));
+            } else {
+                var result = route.tryEnqueue(context, future, requests);
+                assertEquals(accepted ? PlacementResult.Status.SUCCESS : PlacementResult.Status.BLOCKED, result.status());
+            }
+        }
+        verify(ticket, times(accepted ? 1 : 0)).commit();
+        verify(ticket).close();
+    }
 }

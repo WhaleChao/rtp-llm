@@ -4,12 +4,15 @@ import lombok.Getter;
 import lombok.Setter;
 
 /**
- * Scheduler mode and QUEUE-owned settings.
+ * Scheduler mode, diagnostics and QUEUE-owned settings.
  */
 @Getter
 @Setter
 public final class SchedulerConfig {
     private Type type = Type.QUEUE;
+
+    /** Allocator sampling configuration for both scheduler modes. */
+    private NettyMemoryReporterConfig nettyMemoryReporter = new NettyMemoryReporterConfig();
 
     /** Maximum time a request may remain owned by the QUEUE scheduler. */
     private long queueTimeoutMs = 3_600_000L;
@@ -29,13 +32,20 @@ public final class SchedulerConfig {
     }
 
     public long resolveExpiresAtMs(long admissionTimeMs) {
-        return admissionTimeMs > Long.MAX_VALUE - queueTimeoutMs
+        // Shedding never extends the queue deadline: its hard wait cap also
+        // tightens the absolute scheduling deadline for queued requests.
+        long timeoutMs = prefillQueueShedding == null
+                ? queueTimeoutMs
+                : Math.min(queueTimeoutMs, prefillQueueShedding.getMaxWaitMs());
+        return admissionTimeMs > Long.MAX_VALUE - timeoutMs
                 ? Long.MAX_VALUE
-                : admissionTimeMs + queueTimeoutMs;
+                : admissionTimeMs + timeoutMs;
     }
 
     public enum Type {
         DIRECT,
         QUEUE
     }
+
+private PrefillQueueSheddingConfig prefillQueueShedding;
 }

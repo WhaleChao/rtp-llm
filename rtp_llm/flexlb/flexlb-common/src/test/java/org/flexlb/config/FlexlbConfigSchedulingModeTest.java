@@ -80,35 +80,27 @@ class FlexlbConfigSchedulingModeTest {
 
     @Test
     void omitted_queue_fields_use_canonical_scheduler_defaults() {
-        FlexlbConfig batch =
-                ConfigTestFixtures.parse(
-                        """
+        FlexlbConfig batch = ConfigTestFixtures.parse("""
                 {
                   "scheduler":{"type":"QUEUE","ordering":{"type":"FIFO"}},
                   "dispatcher":{"type":"BATCH"}
                 }
                 """);
-        assertTrue(batch.isFixedWindowDecision());
-        assertEquals(8, batch.fixedWindowDecision().getMaxRequests());
-        assertEquals(300L, batch.fixedWindowDecision().getMaxCollectionWaitMs());
-        assertNull(batch.fixedWindowDecision().getMaxPredictedExecutionMs());
+        assertTrue(batch.isSingleDecision());
+        assertFalse(batch.getDispatcher().isPrefillCostOrder());
+        assertFalse(batch.getDispatcher().isSmoothPrefillDispatch());
         assertEquals(2, batch.getDispatcher().getMaxInflightPerPrefillWorker());
 
-        FlexlbConfig nonBatchDefault =
-                ConfigTestFixtures.parse(
-                        """
+        FlexlbConfig nonBatchDefault = ConfigTestFixtures.parse("""
                 {
                   "scheduler":{"type":"QUEUE","ordering":{"type":"FIFO"}},
                   "dispatcher":{"type":"NON_BATCH"}
                 }
                 """);
-        assertTrue(
-                nonBatchDefault.isFixedWindowDecision(),
+        assertTrue(nonBatchDefault.isSingleDecision(),
                 "dispatcher type must not choose the decision policy");
 
-        FlexlbConfig nonBatchSingle =
-                ConfigTestFixtures.parse(
-                        """
+        FlexlbConfig nonBatchSingle = ConfigTestFixtures.parse("""
                 {
                   "scheduler":{"type":"QUEUE","ordering":{"type":"FIFO"},
                     "decision":{"type":"SINGLE"}},
@@ -116,7 +108,8 @@ class FlexlbConfigSchedulingModeTest {
                 }
                 """);
         assertTrue(nonBatchSingle.isSingleDecision());
-        assertEquals(DecisionPolicyConfig.Type.SINGLE, nonBatchSingle.decisionPolicy().getType());
+        assertEquals(DecisionPolicyConfig.Type.SINGLE,
+                nonBatchSingle.decisionPolicy().getType());
         DispatcherConfig dispatcher = nonBatchSingle.getDispatcher();
         assertEquals(2, dispatcher.getMaxInflightPerPrefillWorker());
     }
@@ -423,5 +416,24 @@ class FlexlbConfigSchedulingModeTest {
                 {"scheduler":{"type":"%s"},"dispatcher":{"type":"%s"%s}}
                 """
                         .formatted(scheduler, dispatcher, fields));
+    }
+
+@Test
+    void waitingLimitIsOptionalAndIndependentOfInflightLimit() {
+        assertEquals(-1, parse("QUEUE", "NON_BATCH", "").getDispatcher().getMaxWaitingSizePrefillWorker());
+        var dispatcher = parse("QUEUE", "NON_BATCH",
+                ",\"maxInflightPerPrefillWorker\":128,\"maxWaitingSizePrefillWorker\":16").getDispatcher();
+        assertEquals(128, dispatcher.getMaxInflightPerPrefillWorker());
+        assertEquals(16, dispatcher.getMaxWaitingSizePrefillWorker());
+        assertEquals(80, parse("QUEUE", "NON_BATCH", ",\"maxRunningSizePrefillWorker\":80")
+                .getDispatcher().getMaxWaitingSizePrefillWorker());
+        assertThrows(ConfigValidationException.class, () -> parse("QUEUE", "NON_BATCH",
+                ",\"maxRunningSizePrefillWorker\":80,\"maxWaitingSizePrefillWorker\":10"));
+        assertEquals(-1, parse("QUEUE", "NON_BATCH",
+                ",\"maxWaitingSizePrefillWorker\":-1").getDispatcher().getMaxWaitingSizePrefillWorker());
+        for (String value : new String[]{"0", "-2", "1.5", "\"2\"", "null", "2147483648"}) {
+            assertThrows(ConfigValidationException.class,
+                    () -> parse("QUEUE", "NON_BATCH", ",\"maxWaitingSizePrefillWorker\":" + value), value);
+        }
     }
 }

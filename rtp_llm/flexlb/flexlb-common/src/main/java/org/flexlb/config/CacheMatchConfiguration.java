@@ -40,7 +40,10 @@ public class CacheMatchConfiguration {
         this.serviceRoutes = List.copyOf(modelMetaConfig.getServiceRoutes());
         this.kvcmServiceRoute = resolveKvcmServiceRoute(serviceRoutes);
         this.kvcmConfig = kvcmServiceRoute == null ? null : kvcmServiceRoute.getKvcm();
-        this.kvcmEnabled = flexlbConfig.isKvcmCacheMatching();
+        CacheMatchingConfig matching = flexlbConfig.getCacheMatching();
+        this.configuredMode = matching.mode(); this.kvcmEnabled = configuredMode == CacheMatchMode.KVCM;
+        this.remoteKvsEnabled = matching instanceof LocalGlobalCacheMatchingConfig local
+                && local.isRemoteKvsEnabled();
         if (kvcmEnabled && kvcmConfig == null) {
             throw new IllegalStateException(
                     "FLEXLB_CONFIG cacheMatching.type=KVCM requires MODEL_SERVICE_CONFIG kvcm topology");
@@ -50,7 +53,7 @@ public class CacheMatchConfiguration {
         this.localStandbyEnabled = kvcmEnabled;
         this.localStandbyConfig = kvcmEnabled ? kvcmRuntimeConfig.getLocalStandby() : null;
         this.autoSwitchEnabled = localStandbyEnabled && localStandbyConfig.isAutoSwitch();
-        this.configuredMode = kvcmEnabled ? CacheMatchMode.KVCM : CacheMatchMode.LOCAL_SYNC;
+        
         logInitialization();
     }
 
@@ -103,7 +106,7 @@ public class CacheMatchConfiguration {
                     "KVCM cache matching configuration: serviceId={}, address={}, namespace={}, "
                             + "requestTimeoutMs={}, leaderRefreshIntervalMs={}, "
                             + "heartbeatFailureThreshold={}, queryFailureThreshold={}, maxQueryRetryCount={}, "
-                            + "recoverySuccessThreshold={}, globalKvsHostCount={}, enableP2p={}, medium={}",
+                            + "recoverySuccessThreshold={}, topKHostCount={}, backendTypes={}, medium={}",
                     kvcmServiceRoute.getServiceId(),
                     kvcmConfig.getAddress(),
                     kvcmConfig.getNamespace(),
@@ -113,8 +116,8 @@ public class CacheMatchConfiguration {
                     kvcmRuntimeConfig.getQueryFailureThreshold(),
                     kvcmRuntimeConfig.getMaxQueryRetryCount(),
                     kvcmRuntimeConfig.getRecoverySuccessThreshold(),
-                    kvcmRuntimeConfig.getGlobalKvsHostCount(),
-                    kvcmRuntimeConfig.isEnableP2p(),
+                    kvcmRuntimeConfig.getTopKHostCount(),
+                    kvcmRuntimeConfig.getBackendTypes(),
                     kvcmRuntimeConfig.getMedium());
         }
         if (localStandbyEnabled) {
@@ -131,4 +134,6 @@ public class CacheMatchConfiguration {
                     localStandbyConfig.getAsyncQueueCapacity());
         }
     }
+
+private final boolean remoteKvsEnabled;
 }

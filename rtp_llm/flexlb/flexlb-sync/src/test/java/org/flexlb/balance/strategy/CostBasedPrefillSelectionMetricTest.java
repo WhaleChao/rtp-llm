@@ -3,7 +3,9 @@ package org.flexlb.balance.strategy;
 import org.flexlb.balance.PlacementResult;
 import org.flexlb.balance.endpoint.EndpointRegistry;
 import org.flexlb.balance.endpoint.PrefillEndpoint;
+import org.flexlb.balance.endpoint.PrefillState;
 import org.flexlb.balance.projection.RouteProjection;
+import org.flexlb.balance.scheduler.PlacementKey;
 import org.flexlb.balance.scheduler.ScheduledRequest;
 import org.flexlb.cache.domain.CacheMatchResult;
 import org.flexlb.cache.domain.CacheMatchSource;
@@ -14,11 +16,12 @@ import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.PreemptionConfig;
 import org.flexlb.config.QueueOrderingConfig;
 import org.flexlb.config.RoutingConfig;
-import org.flexlb.config.VictimStage;
+import org.flexlb.config.SchedulerConfig;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.SchedulingMetadata;
 import org.flexlb.dao.cache.HostCacheMatch;
 import org.flexlb.dao.loadbalance.Request;
+import org.flexlb.dao.loadbalance.StrategyErrorType;
 import org.flexlb.dao.master.TaskInfo;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RoleType;
@@ -39,8 +42,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
@@ -48,6 +54,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import org.flexlb.balance.prediction.FormulaPredictor;
+
 
 /**
  * Checks Prefill selection observations and metric failures without changing valid selection
@@ -81,7 +89,7 @@ class CostBasedPrefillSelectionMetricTest {
         when(cache.findMatchingEngines(any()))
                 .thenReturn(CacheMatchResult.empty(CacheMatchSource.KVCM));
         reporter = mock(EngineHealthReporter.class);
-        strategy = new CostBasedPrefillStrategy(new WorkerDirectory(registry), cache, reporter);
+        ranking = new PrefillCandidateRanking(reporter); strategy = new CostBasedPrefillStrategy(new WorkerDirectory(registry), cache, reporter);
 
         Request request = new Request();
         request.setRequestId("10001");
@@ -164,28 +172,18 @@ class CostBasedPrefillSelectionMetricTest {
     }
 
     @ParameterizedTest
-    @CsvSource({
-        "5,1,false,BLOCKED",
-        "50,1,false,BLOCKED",
-        "5,2,false,SUCCESS",
-        "50,1,true,SUCCESS",
-        "10,1,true,BLOCKED",
-        "5,1,true,BLOCKED"
-    })
-    void fullRequestCapacityIsSelectableOnlyWithEligibleQueuedPreemption(
-            int incomingPriority,
-            int requestLimit,
-            boolean preemptQueued,
-            PlacementResult.Status expectedStatus) {
+    @CsvSource({"5,1,false", "50,1,false", "5,2,false", "50,1,true", "10,1,true", "5,1,true"})
+    void queuedNonBatchRequestsRemainSelectableAndKeepTheirQueuePosition(
+            int incomingPriority, int requestLimit, boolean preemptionConfigured) {
         registry.close();
         config.queueScheduler().getDecision().setMaxRequests(2);
         config.getDispatcher().setMaxInflightPerPrefillWorker(requestLimit);
         config.queueScheduler().getDecision().setMaxCollectionWaitMs(60_000L);
         QueueOrderingConfig ordering = QueueOrderingConfig.priority();
         ordering.setPreemption(null);
-        if (preemptQueued) {
+        if (preemptionConfigured) {
             PreemptionConfig preemption = new PreemptionConfig();
-            preemption.setAllowedVictimStages(Set.of(VictimStage.PREFILL_QUEUED));
+            preemption.setAllowedVictimStages(Set.of());
             ordering.setPreemption(preemption);
         }
         config.queueScheduler().setOrdering(ordering);
@@ -220,18 +218,13 @@ class CostBasedPrefillSelectionMetricTest {
                 SchedulingMetadata.explicit(
                         incomingPriority, System.currentTimeMillis() + 120_000L));
 
-        PlacementResult<SelectedRole, RoleType> result =
+        PlacementResult<SelectedRole, PlacementKey> result =
                 strategy.select(context, RoleType.PREFILL, null);
 
-        assertEquals(expectedStatus, result.status());
-        if (expectedStatus == PlacementResult.Status.BLOCKED) {
-            verify(cache, Mockito.never()).findMatchingEngines(any());
-        }
-        if (result.status() == PlacementResult.Status.SUCCESS) {
-            try (SelectedRole selected = result.value()) {
-                assertEquals("10.0.0.1", selected.serverStatus().getServerIp());
-                assertTrue(selected.prefillWorkMs() > 0L);
-            }
+        try (SelectedRole selected = result.value()) {
+            assertEquals(PlacementResult.Status.SUCCESS, result.status());
+            assertEquals("10.0.0.1", selected.serverStatus().getServerIp());
+            assertTrue(selected.prefillWorkMs() > 0L);
         }
         assertEquals(
                 1,
@@ -242,7 +235,7 @@ class CostBasedPrefillSelectionMetricTest {
     @ParameterizedTest
     @CsvSource({"false,NON_BATCH", "true,BATCH"})
     void everyDeliveryModeReportsItsSelectionEstimates(boolean batchDelivery, String deliveryMode) {
-        config.setDispatcher(batchDelivery ? new DispatcherConfig() : DispatcherConfig.nonBatch());
+        config.setDispatcher(batchDelivery ?  DispatcherConfig.batch () : DispatcherConfig.nonBatch());
 
         try (SelectedRole selected = select()) {
             ArgumentCaptor<Long> ttft = ArgumentCaptor.forClass(Long.class);
@@ -257,6 +250,48 @@ class CostBasedPrefillSelectionMetricTest {
             assertEquals(selected.serverStatus().getPrefillTime(), ttft.getValue());
             assertEquals(selected.prefillWorkMs(), execution.getValue());
         }
+    }
+
+    @Test
+    void batchWaitsForSelectedGenerationToRefresh() {
+        config.setScheduler(new SchedulerConfig());
+        config.setDispatcher(DispatcherConfig.batch());
+        String address = "10.0.0.1:8080@0";
+        var status = registry.get(RoleType.PREFILL, address).getStatus();
+        long freshnessUs = TimeUnit.MINUTES.toMicros(1);
+        status.configureStatusFreshness(freshnessUs);
+        status.lock.lock();
+        try {
+            status.recordStatusApplied(System.nanoTime() / 1000 - 2 * freshnessUs);
+        } finally {
+            status.lock.unlock();
+        }
+
+        var blocked = strategy.select(context, RoleType.PREFILL, null);
+        assertEquals(PlacementResult.Status.BLOCKED, blocked.status());
+        assertEquals(PlacementKey.exact(RoleType.PREFILL, null, address), blocked.blocker());
+        assertEquals("STATUS_STALE", context.selectionReason(RoleType.PREFILL));
+
+        status.lock.lock();
+        try {
+            status.recordStatusApplied(System.nanoTime() / 1000);
+        } finally {
+            status.lock.unlock();
+        }
+        try (SelectedRole selected = select()) {
+            assertEquals("10.0.0.1", selected.serverStatus().getServerIp());
+        }
+
+        status.lock.lock();
+        try {
+            assertTrue(status.tryClaimHealthRetirement(System.nanoTime() / 1000, 0));
+        } finally {
+            status.lock.unlock();
+        }
+        var retiring = strategy.select(context, RoleType.PREFILL, null);
+        assertEquals(PlacementResult.Status.BLOCKED, retiring.status());
+        assertEquals(new PlacementKey(RoleType.PREFILL, null), retiring.blocker());
+        assertEquals("ENDPOINT_GENERATION_CHANGED", context.selectionReason(RoleType.PREFILL));
     }
 
     @Test
@@ -319,6 +354,47 @@ class CostBasedPrefillSelectionMetricTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void fullCacheLeaderIsSkippedByDirectAndStillEligibleForQueue(boolean direct) {
+        registry.close();
+        if (direct) {
+            config.setScheduler(SchedulerConfig.direct());
+        }
+        config.getDispatcher().setMaxInflightPerPrefillWorker(1);
+        ConfigService service = mock(ConfigService.class);
+        when(service.loadBalanceConfig()).thenReturn(config);
+        registry = StrategyTestSupport.endpointRegistry(service);
+        strategy = new CostBasedPrefillStrategy(new WorkerDirectory(registry), cache, reporter);
+        publish("10.0.0.1", 8080);
+        configureAffinity(1_000L, 30.0);
+        var hot = (PrefillEndpoint) registry.get(RoleType.PREFILL, "10.0.0.2:8080@0");
+        var cold = (PrefillEndpoint) registry.get(RoleType.PREFILL, "10.0.0.1:8080@0");
+
+        try (var hotReservation = occupyRouteSlot(hot, "10002")) {
+            assertFalse(hot.canAcceptRequest());
+            try (var selected = select()) {
+                assertEquals(
+                        direct ? "10.0.0.1" : "10.0.0.2", selected.serverStatus().getServerIp());
+            }
+            if (direct) {
+                try (var coldReservation = occupyRouteSlot(cold, "10003")) {
+                    var result = strategy.select(context, RoleType.PREFILL, null);
+                    assertEquals(PlacementResult.Status.BLOCKED, result.status());
+                    assertEquals(
+                            StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
+                            result.failure().getCode());
+                }
+            } else {
+                assertFalse(hot.routeAdmissionAvailability().isAvailable());
+            }
+        }
+        assertTrue(hot.routeAdmissionAvailability().isAvailable());
+        try (var selected = select()) {
+            assertEquals("10.0.0.2", selected.serverStatus().getServerIp());
+        }
+    }
+
     @Test
     void exactCostTiesRotateWithoutShrinkingTheCandidateFleet() {
         publish("10.0.0.2", 8080);
@@ -339,11 +415,23 @@ class CostBasedPrefillSelectionMetricTest {
     @CsvSource({"400,5.0,OVER_CAP", "600,60.0,LOW_CACHE_HIT"})
     void cacheAffinityGateUsesTheConfiguredBaselineCandidate(
             long maxExtraTtftMs, double minPrefixHitPercent, String reason) {
-        configureAffinity(maxExtraTtftMs, minPrefixHitPercent);
+        config.getRouter().getRoles().getPrefill().getHotspotRelease().setEnabled(false); configureAffinity(maxExtraTtftMs, minPrefixHitPercent);
 
         try (SelectedRole selected = select()) {
             assertEquals("10.0.0.1", selected.serverStatus().getServerIp());
             verify(reporter).reportCacheAffinityDecision(RoleType.PREFILL, "10.0.0.1:8080", reason);
+        }
+    }
+
+    @Test
+    void nonBatchEqualTtftFavorsHigherCacheHit() {
+        configureFocusedAffinity();
+        PrefillCandidateSet candidates = candidates(new long[] {100L, 100L}, new long[] {0L, 500L});
+
+        for (int attempt = 0; attempt < 3; attempt++) {
+            assertEquals(
+                    1,
+                    rank(candidates));
         }
     }
 
@@ -354,8 +442,7 @@ class CostBasedPrefillSelectionMetricTest {
                 candidates(new long[] {100L, 105L, 1_000L}, new long[] {500L, 500L, 0L});
 
         int selectedIndex =
-                strategy.selectBestCandidate(
-                        candidates, 100L, RoleType.PREFILL, null, 1_000L, config);
+                rank(candidates);
 
         assertEquals(0, selectedIndex, "equal cache hit must preserve the minimum-TTFT baseline");
         verify(reporter)
@@ -372,8 +459,7 @@ class CostBasedPrefillSelectionMetricTest {
                 candidates(new long[] {100L, 105L, 1_000L}, new long[] {500L, 600L, 0L});
 
         int selectedIndex =
-                strategy.selectBestCandidate(
-                        candidates, 100L, RoleType.PREFILL, null, 1_000L, config);
+                rank(candidates);
 
         assertEquals(1, selectedIndex);
         verify(reporter)
@@ -432,15 +518,43 @@ class CostBasedPrefillSelectionMetricTest {
         }
     }
 
+    private PrefillState.RouteReservation occupyRouteSlot(PrefillEndpoint endpoint, String id) {
+        BalanceContext occupiedContext = new BalanceContext(config);
+        Request occupied = new Request();
+        occupied.setRequestId(id);
+        occupied.setSeqLen(100);
+        occupiedContext.setRequest(occupied);
+        occupiedContext.setSchedulingMetadata(
+                SchedulingMetadata.explicit(50, System.currentTimeMillis() + 60_000L));
+        ScheduledRequest incumbent =
+                new ScheduledRequest(
+                        occupiedContext,
+                        new CompletableFuture<>(),
+                        null,
+                        null,
+                        null,
+                        endpoint,
+                        null,
+                        null,
+                        System.currentTimeMillis());
+        try (var pin = endpoint.tryPinGeneration()) {
+            var reservation = endpoint.reserveUnqueuedRoute(pin, incumbent, 1L).reservation();
+            assertNotNull(reservation);
+            return reservation;
+        }
+    }
+
     private SelectedRole select() {
-        PlacementResult<SelectedRole, RoleType> result =
+        PlacementResult<SelectedRole, PlacementKey> result =
                 strategy.select(context, RoleType.PREFILL, null);
         assertEquals(PlacementResult.Status.SUCCESS, result.status());
         return result.value();
     }
 
     private void configureFocusedAffinity() {
-        RoutingConfig.CacheAffinityConfig affinity = new RoutingConfig.CacheAffinityConfig();
+        config.getRouter().getRoles().getPrefill().getHotspotRelease().setEnabled(false);
+        RoutingConfig.CacheAffinityConfig affinity =
+                new RoutingConfig.CacheAffinityConfig();
         affinity.setMaxExtraTtftMs(10L);
         affinity.setMinPrefixHitPercent(0.0);
         config.getRouter().getRoles().getPrefill().setCacheAffinity(affinity);
@@ -504,5 +618,57 @@ class CostBasedPrefillSelectionMetricTest {
                         RoleType.PREFILL, null, ip, port, port + 1, true, 1_000_000L, 1_000_000L);
         StrategyTestSupport.publishEndpoint(
                 registry, RoleType.PREFILL, status.getLogicalIpPort(), status);
+    }
+
+@Test
+    void forecastsRoundedToZeroFavorLessOutstandingWorkAmongEqualTtftAndCacheHits() {
+        var formula = new FormulaPredictor("sum(computeTokens) / 20000000");
+        long estimate = formula.estimateMs(53_880L, 0L);
+        assertEquals(0L, estimate);
+        config.getRouter().getRoles().getPrefill().setCacheAffinity(null);
+        var candidates = new PrefillCandidateSet();
+        candidates.reset(3);
+        var prediction = new RouteProjection.Candidate(RouteProjection.Candidate.State.MODELED, estimate, estimate, RouteProjection.Candidate.InitialHeadDisposition.NONE, "", null, 0L, 0L);
+        // The first worker has 50 accepted tokens, the second has a zero-token plan, and the third is idle.
+        candidates.addCandidate("a", mock(PrefillEndpoint.class), prediction, null, 0,
+                new PrefillTokenWorkload.Snapshot(50, 0, 0, 0, 1));
+        candidates.addCandidate("b", mock(PrefillEndpoint.class), prediction, null, 0,
+                new PrefillTokenWorkload.Snapshot(0, 0, 1, 0, 0));
+        candidates.addCandidate("c", mock(PrefillEndpoint.class), prediction, null, 0,
+                new PrefillTokenWorkload.Snapshot(0));
+
+        var choice = ranking.select(candidates, RoleType.PREFILL, null, context);
+        assertEquals(2, choice.index());
+    }
+
+@ParameterizedTest
+    @CsvSource({"0,1", "11,0"})
+    void queueSheddingCountsAcceptingEnginesIndependentlyOfFullDispatchSlots(
+            int waiting, int expectedAccepting) {
+        config.getDispatcher().setMaxInflightPerPrefillWorker(1);
+        var balance = new RoutingConfig.TokenBalanceConfig();
+        balance.setEngineQueueAdmissionThreshold(10L);
+        config.getRouter().getRoles().getPrefill().setTokenBalance(balance);
+        var source = WorkerStatus.createDiscovered(RoleType.PREFILL, "target", "10.0.0.2", 8080, 8081, "test");
+        var response = StrategyTestSupport.response(RoleType.PREFILL, true, 1_000_000L, 1_000_000L, 1L);
+        response.setRunningQueryLen(1);
+        response.setWaitingQueryLen(waiting);
+        StrategyTestSupport.publish(source, response);
+        var endpoint = (PrefillEndpoint) StrategyTestSupport.publishEndpoint(
+                registry, RoleType.PREFILL, "10.0.0.2:8080", source);
+
+        assertFalse(endpoint.canAcceptRequest(), "the running request occupies the only dispatch slot");
+        var snapshot = strategy.prefillPoolSnapshot(RoleType.PREFILL, "target");
+        assertEquals(1, snapshot.workers());
+        assertEquals(expectedAccepting, snapshot.accepting());
+    }
+
+private PrefillCandidateRanking ranking;
+
+    private int rank(PrefillCandidateSet candidates) {
+        var ranking = new PrefillCandidateRanking(reporter);
+        var choice = ranking.select(candidates, RoleType.PREFILL, null, context);
+        ranking.report(candidates, RoleType.PREFILL, null, choice.index(), choice.reason());
+        return choice.index();
     }
 }

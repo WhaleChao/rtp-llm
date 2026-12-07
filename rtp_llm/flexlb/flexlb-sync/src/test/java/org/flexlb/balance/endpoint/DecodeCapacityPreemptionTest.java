@@ -148,7 +148,7 @@ class DecodeCapacityPreemptionTest {
         EngineCancelChannel channel = mock(EngineCancelChannel.class);
         when(channel.isSupported(endpoint)).thenReturn(true);
         var failures = new HashMap<String, String>();
-        DecodeEvictionProposal proposal =
+        return
                 EvictionPlanner.planDecode(
                         70,
                         requiredKvTokens,
@@ -157,8 +157,7 @@ class DecodeCapacityPreemptionTest {
                         preemption,
                         channel,
                         failures);
-        assertNotNull(proposal, failures.toString());
-        return proposal;
+        
     }
 
     private static DecodeEndpoint endpoint(long availableKv) {
@@ -175,5 +174,46 @@ class DecodeCapacityPreemptionTest {
         status.setTotalKvCacheTokens(1000L);
         status.setAvailableKvCacheTokens(availableKv);
         EndpointTestSupport.applyStatus(endpoint, status).run();
+    }
+
+@Test
+    void queuedOutputReservationAffectsCostWithoutExhaustingTheKvBudget() {
+        DecodeEndpoint endpoint = endpoint(1000L);
+        DecodeEndpoint.AdmissionCapacity policy = new DecodeEndpoint.AdmissionCapacity(0L, 90L);
+        long hardKvTokens = 100L;
+        long expectedKvTokens = 200L;
+        try (var pin = endpoint.tryPinGeneration()) {
+            assertNotNull(endpoint.reserve(pin, "1", 0L, 900L, 30));
+            assertNotNull(endpoint.reserve(pin, "9", hardKvTokens, expectedKvTokens, 70, policy));
+        }
+        assertNull(plan(endpoint, hardKvTokens, expectedKvTokens, policy, VictimStage.DECODE_RESERVED));
+        assertEquals(1_100L, endpoint.routingView().inputAndMaxOutputKvReserved());
+        assertEquals(0L, endpoint.routingView().dispatchUsage().kvBudgetUsedTokens());
+    }
+
+@Test
+    void queuedRequestsShareOneDispatchSlotWithoutPreemption() {
+        DecodeEndpoint endpoint = endpoint(1000L);
+        DecodeEndpoint.AdmissionCapacity policy = new DecodeEndpoint.AdmissionCapacity(1L, 90L);
+        long hardKvTokens = 100L;
+        long expectedKvTokens = 100L;
+        DecodeEndpoint.ReservationHandle victim;
+        try (var pin = endpoint.tryPinGeneration()) {
+            victim = endpoint.reserve(pin, "1", 100L, 200L, 30);
+            assertNotNull(endpoint.reserve(pin, "9", hardKvTokens, expectedKvTokens, 70, policy));
+        }
+        assertNull(plan(endpoint, hardKvTokens, expectedKvTokens, policy, VictimStage.DECODE_RESERVED));
+        var permit = endpoint.acquireDispatchPermit(victim, policy);
+        assertEquals(DecodeEndpoint.EngineDispatchPermitAcquireStatus.ACQUIRED, permit.status());
+        assertEquals(DecodeEndpoint.EngineDispatchPermitAcquireStatus.CAPACITY_FULL,
+                endpoint.acquireDispatchPermit(endpoint.reservationHandle("9"), policy).status());
+        try (var pin = endpoint.tryPinGeneration()) {
+            assertNull(endpoint.reserve(pin, "10", hardKvTokens, expectedKvTokens, 70, policy));
+        }
+        assertNull(plan(endpoint, hardKvTokens, expectedKvTokens, policy, VictimStage.DECODE_RESERVED));
+        assertTrue(permit.permit().release());
+        var next = endpoint.acquireDispatchPermit(endpoint.reservationHandle("9"), policy);
+        assertEquals(DecodeEndpoint.EngineDispatchPermitAcquireStatus.ACQUIRED, next.status());
+        assertTrue(next.permit().release());
     }
 }

@@ -104,6 +104,16 @@ import static org.flexlb.constant.MetricConstant.REQUEST_NETWORK_DELAY_MS;
 import static org.flexlb.constant.MetricConstant.REQUEST_SEQ_LEN;
 import static org.flexlb.constant.MetricConstant.ZK_MASTER_EVENT;
 import static org.flexlb.constant.MetricConstant.ZK_MASTER_NODE;
+import static org.flexlb.constant.MetricConstant.PREFILL_HOTSPOT_DECISION;
+
+import static org.flexlb.constant.MetricConstant.KVCM_SELECTED_INPUT_TOKENS;
+
+import static org.flexlb.constant.MetricConstant.KVCM_SELECTED_GLOBAL_TOKENS;
+
+import static org.flexlb.constant.MetricConstant.KVCM_SELECTED_LOCAL_TOKENS;
+
+import static org.flexlb.constant.MetricConstant.CACHE_MATCH_SELECTED_SOURCE_QPS;
+
 
 /**
  * Engine health reporter for monitoring engine status and metrics
@@ -918,5 +928,48 @@ public class EngineHealthReporter {
                 org.flexlb.constant.MetricConstant.ENGINE_BALANCING_EVENT_LOOP_GROUP_INFO,
                 FlexMetricTags.of(metricMap),
                 totalPendingTask);
+    }
+
+public void reportPrefillHotspotDecision(String sourceIp, String status, String reason) {
+        try {
+            monitor.report(PREFILL_HOTSPOT_DECISION, FlexMetricTags.ofEngine(sourceIp,
+                    "status", status, "reason", reason), 1.0);
+        } catch (RuntimeException failure) {
+            logger.debug("Hotspot decision metric failed for source {} and status {}", sourceIp, status, failure);
+        }
+    }
+
+public void reportKvcmSelectedTokens(RoleType role, String address, long local, long global, long input) {
+        var tags = FlexMetricTags.ofEngine(address, "role", role.name());
+        monitor.report(KVCM_SELECTED_LOCAL_TOKENS, tags, local);
+        monitor.report(KVCM_SELECTED_GLOBAL_TOKENS, tags, global);
+        monitor.report(KVCM_SELECTED_INPUT_TOKENS, tags, input);
+    }
+
+public void reportSelectedCacheSource(RoleType role, String source) {
+        monitor.report(CACHE_MATCH_SELECTED_SOURCE_QPS, FlexMetricTags.of("role", role.name(), "source", source), 1);
+    }
+
+private void reportKvCapacity(String modelName,
+                                  WorkerStatus.TopologySnapshot topology,
+                                  WorkerStatus.EngineObservation status) {
+        long totalKvCacheTokens = status.totalKvCacheTokens();
+        long availableKvCacheTokens = status.availableKvCacheTokens();
+        long usedKvCacheTokens = totalKvCacheTokens - availableKvCacheTokens;
+
+        FlexMetricTags kvCacheMetricTags = FlexMetricTags.of(
+                "model", modelName,
+                "engineIp", topology.ip(),
+                "role", status.role().name());
+
+        monitor.report(CACHE_USED_KV_CACHE_TOKENS, kvCacheMetricTags, usedKvCacheTokens);
+        monitor.report(CACHE_AVAILABLE_KV_CACHE_TOKENS, kvCacheMetricTags, availableKvCacheTokens);
+        monitor.report(CACHE_TOTAL_KV_CACHE_TOKENS,
+                FlexMetricTags.of("model", modelName, "role", status.role().name()),
+                totalKvCacheTokens);
+        if (totalKvCacheTokens > 0) {
+            double usedRatio = (usedKvCacheTokens * 1.0 / totalKvCacheTokens) * 100;
+            monitor.report(CACHE_USED_KV_CACHE_RATIO, kvCacheMetricTags, usedRatio);
+        }
     }
 }
