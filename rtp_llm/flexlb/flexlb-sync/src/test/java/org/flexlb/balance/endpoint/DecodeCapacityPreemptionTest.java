@@ -76,67 +76,6 @@ class DecodeCapacityPreemptionTest {
         }
     }
 
-    @Test
-    void queuedReservationReleasesThePlacementRequestCharge() {
-        DecodeEndpoint endpoint = endpoint(1000L);
-        DecodeEndpoint.AdmissionCapacity policy = new DecodeEndpoint.AdmissionCapacity(1L, 90L);
-        long requiredKvTokens = 100L;
-        long kvBudgetTokens = 100L;
-        DecodeEndpoint.ReservationHandle victim;
-        try (var pin = endpoint.tryPinGeneration()) {
-            victim = endpoint.reserve(pin, "1", 100L, 200L, 30);
-            assertNull(endpoint.reserve(pin, "9", requiredKvTokens, kvBudgetTokens, 70, policy));
-        }
-        // The same queued reservation remains soft for ordinary Engine dispatch.
-        assertTrue(
-                policy.evaluate(
-                                endpoint.routingView().dispatchUsage(),
-                                requiredKvTokens,
-                                kvBudgetTokens)
-                        .fits());
-        DecodeEvictionProposal proposal =
-                plan(
-                        endpoint,
-                        requiredKvTokens,
-                        kvBudgetTokens,
-                        policy,
-                        VictimStage.DECODE_RESERVED);
-        assertEquals(DecodeEvictionProposal.CASE_SLOT, proposal.evictionCase());
-        assertTrue(
-                endpoint.replaceQueuedRequests(
-                        List.of(victim), "9", requiredKvTokens, kvBudgetTokens, 70, policy));
-        assertNull(endpoint.reservationHandle("1"));
-        assertNotNull(endpoint.reservationHandle("9"));
-    }
-
-    @Test
-    void zeroPromptVictimCanReleaseItsFullOutputReservation() {
-        DecodeEndpoint endpoint = endpoint(1000L);
-        DecodeEndpoint.AdmissionCapacity policy = new DecodeEndpoint.AdmissionCapacity(0L, 90L);
-        long requiredKvTokens = 100L;
-        long kvBudgetTokens = 200L;
-        DecodeEndpoint.ReservationHandle victim;
-        try (var pin = endpoint.tryPinGeneration()) {
-            victim = endpoint.reserve(pin, "1", 0L, 900L, 30);
-        }
-        DecodeEvictionProposal proposal =
-                plan(
-                        endpoint,
-                        requiredKvTokens,
-                        kvBudgetTokens,
-                        policy,
-                        VictimStage.DECODE_RESERVED);
-        assertEquals(
-                List.of("1"),
-                proposal.victims().stream()
-                        .map(DecodeEndpoint.DecodeRequestView::requestId)
-                        .toList());
-        assertTrue(
-                endpoint.replaceQueuedRequests(
-                        List.of(victim), "9", requiredKvTokens, kvBudgetTokens, 70, policy));
-        assertEquals(200L, endpoint.routingView().inputAndMaxOutputKvReserved());
-    }
-
     private static DecodeEvictionProposal plan(
             DecodeEndpoint endpoint,
             long requiredKvTokens,

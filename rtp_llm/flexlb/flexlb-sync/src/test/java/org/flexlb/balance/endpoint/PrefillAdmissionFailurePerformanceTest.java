@@ -37,8 +37,7 @@ class PrefillAdmissionFailurePerformanceTest {
         var newDiscovery =
                 lookup.findConstructor(
                         discoveryType,
-                        MethodType.methodType(
-                                void.class, List.class, List.class, int.class, boolean.class));
+                        MethodType.methodType(void.class, List.class, List.class, int.class));
         var classify =
                 lookup.findStatic(
                         CostBasedPrefillStrategy.class,
@@ -77,8 +76,7 @@ class PrefillAdmissionFailurePerformanceTest {
             // loop.
             var classifyFleet =
                     classify.bindTo(
-                            newDiscovery.invoke(
-                                    List.copyOf(directory), List.of(), workerCount, false));
+                            newDiscovery.invoke(List.copyOf(directory), List.of(), workerCount));
             PlacementResult<?, ?> result = null;
             for (int i = 0; i < 10_000; i++) {
                 result =

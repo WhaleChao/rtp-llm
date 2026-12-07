@@ -2,6 +2,7 @@ package org.flexlb.service;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import io.opentelemetry.api.trace.Span;
 import org.flexlb.balance.strategy.SelectedRole;
 import org.flexlb.config.RoutingConfig.VitConfig;
 import org.flexlb.constant.MetricConstant;
@@ -24,6 +25,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
@@ -36,7 +38,7 @@ public class VitCacheSelector {
     private static final long MIN_PENDING_TTL_MS = 120_000;
     private static final long MAX_PENDING_TTL_MS = 600_000;
     private static final int MAX_PENDING = 100_000;
-    private static final long MAX_LOAD_AGE_NANOS = TimeUnit.SECONDS.toNanos(1);
+    private static final VitConfig DEFAULT_CONFIG = new VitConfig();
 
     private static final FlexMetricTags TOTAL_IMAGES = FlexMetricTags.of("kind", "total");
     private static final FlexMetricTags HIT_IMAGES = FlexMetricTags.of("kind", "hit");
@@ -67,34 +69,87 @@ public class VitCacheSelector {
 
     /** Holds the selected endpoint generation through the admission handoff. */
     public SelectedRole selectPinned(BalanceContext ctx, String group) {
-        if (ctx.getRequest().getSelectedVit() != null) {
-            return pinSelectedWorker(ctx, group);
-        }
-        var keys = ctx.getRequest().getCacheAffinityKeys();
-        return validKeys(ctx, keys) ? selectNewWorker(ctx, group, keys) : null;
+        VitOperation operation = ctx.getRequest().getSelectedVit() != null
+                ? VitOperation.VALIDATE : selectionOperation(ctx);
+        return routePinned(ctx, group, operation);
     }
 
     public ServerStatus select(BalanceContext ctx, String group) {
-        var keys = ctx.getRequest().getCacheAffinityKeys();
-        if (!validKeys(ctx, keys)) {
-            return errorStatus(StrategyErrorType.INVALID_REQUEST);
-        }
-        try (var selected = selectNewWorker(ctx, group, keys)) {
+        VitOperation operation = selectionOperation(ctx);
+        try (var selected = routePinned(ctx, group, operation)) {
             return selected == null
-                    ? errorStatus(StrategyErrorType.NO_VIT_WORKER)
+                    ? errorStatus(operation.failure)
                     : selected.serverStatus();
         }
     }
 
-    /**
-     * Revalidate the earlier route against its exact endpoint generation and the full route's group.
-     */
+    /** Revalidate the exact generation selected during the earlier ViT route. */
     public ServerStatus validate(BalanceContext ctx, String group) {
-        try (var selected = pinSelectedWorker(ctx, group)) {
-            return selected == null
-                    ? errorStatus(StrategyErrorType.NO_VIT_WORKER)
-                    : selected.serverStatus();
+        try (var selected = routePinned(ctx, group, VitOperation.VALIDATE)) {
+            return selected == null ? errorStatus(StrategyErrorType.NO_VIT_WORKER) : selected.serverStatus();
         }
+    }
+
+    private enum VitOperation {
+        SELECT(StrategyErrorType.NO_VIT_WORKER), VALIDATE(StrategyErrorType.NO_VIT_WORKER),
+        INVALID_KEYS(StrategyErrorType.INVALID_REQUEST);
+
+        private final StrategyErrorType failure;
+
+        VitOperation(StrategyErrorType failure) {
+            this.failure = failure;
+        }
+    }
+
+    private static VitOperation selectionOperation(BalanceContext ctx) {
+        return validKeys(ctx, ctx.getRequest().getCacheAffinityKeys())
+                ? VitOperation.SELECT : VitOperation.INVALID_KEYS;
+    }
+
+    private SelectedRole routePinned(BalanceContext ctx, String group, VitOperation operation) {
+        boolean validate = operation == VitOperation.VALIDATE;
+        Span span = FlexlbTrace.startInternal(
+                validate ? "rtp_llm.flexlb.vit.validate" : "rtp_llm.flexlb.vit.select", ctx.getTraceContext());
+        var request = ctx.getRequest();
+        try {
+            if (span != null) {
+                FlexlbTrace.setRequestAttributes(span, ctx.getRequestId());
+                FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_ROUTE_ONLY, request.isVitRouteOnly());
+                var keys = request.getCacheAffinityKeys();
+                FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_KEY_COUNT, keys == null ? 0L : (long) keys.size());
+                FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_CACHE_AFFINITY, vitConfig(ctx).isCacheAffinityEnabled());
+            }
+            SelectedRole selected = switch (operation) {
+                case VALIDATE -> pinSelectedWorker(ctx, group, span);
+                case SELECT -> selectNewWorker(ctx, group, request.getCacheAffinityKeys(), span);
+                case INVALID_KEYS -> null;
+            };
+            if (span != null) {
+                if (selected == null) {
+                    FlexlbTrace.markBusinessError(FlexlbTrace.withSpan(span, ctx.getTraceContext()),
+                            operation.failure.getErrorCode(), validate ? "VIT_ROUTE_STALE" : "VIT_SELECTION_REJECTED");
+                } else {
+                    ServerStatus status = selected.serverStatus();
+                    FlexlbTrace.setAttribute(span, FlexlbTrace.SCHEDULE_CODE, (long) status.getCode());
+                    FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_ADDRESS, status.getServerIp() + ":" + status.getGrpcPort());
+                    FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_WORKER_GENERATION, status.getWorkerGeneration());
+                }
+            }
+            return selected;
+        } catch (RuntimeException | Error failure) {
+            if (span != null) {
+                FlexlbTrace.markBusinessError(FlexlbTrace.withSpan(span, ctx.getTraceContext()), -1L, "VIT_ROUTING_ERROR");
+            }
+            throw failure;
+        } finally {
+            FlexlbTrace.finish(span);
+        }
+    }
+
+    private static VitConfig vitConfig(BalanceContext ctx) {
+        var config = ctx.getConfig();
+        VitConfig vit = config == null ? null : config.getRouter().getRoles().getVit();
+        return vit == null ? DEFAULT_CONFIG : vit;
     }
 
     @PostConstruct
@@ -110,30 +165,27 @@ public class VitCacheSelector {
     }
 
     private SelectedRole selectNewWorker(
-            BalanceContext ctx, String group, List<String> requestKeys) {
+            BalanceContext ctx, String group, List<String> requestKeys, Span span) {
         int mediaCount = ctx.getRequest().isVitRouteOnly() ? requestKeys.size() : 0;
-        var config = ctx.getConfig();
-        VitConfig vit = config == null ? null : config.getRouter().getRoles().getVit();
-        if (requestKeys.isEmpty() || (vit != null && !vit.isCacheAffinityEnabled())) {
-            return selectByLoad(ctx, group, mediaCount);
+        VitConfig vit = vitConfig(ctx);
+        long maxLoadAgeNanos = TimeUnit.MILLISECONDS.toNanos(vit.getLoadMaxAgeMs());
+        if (requestKeys.isEmpty() || !vit.isCacheAffinityEnabled()) {
+            return selectByLoad(ctx, group, mediaCount, maxLoadAgeNanos, span);
         }
-        long maxExtraInflightInputs =
-                vit == null
-                        ? VitConfig.DEFAULT_MAX_EXTRA_INFLIGHT_INPUTS
-                        : vit.getMaxExtraInflightInputs();
         var keys = List.copyOf(new LinkedHashSet<>(requestKeys));
         var candidates = directory.candidates(group, keys);
         // Rank and record cold-key placements together so concurrent requests share a placement.
         synchronized (pending) {
-            return rankAndPin(ctx, group, keys, candidates, mediaCount, maxExtraInflightInputs);
+            return rankAndPin(ctx, group, keys, candidates, mediaCount, vit.getMaxExtraInflightInputs(), maxLoadAgeNanos, span);
         }
     }
 
-    private SelectedRole selectByLoad(BalanceContext ctx, String group, int mediaCount) {
+    private SelectedRole selectByLoad(BalanceContext ctx, String group, int mediaCount, long maxLoadAgeNanos, Span span) {
         while (true) {
             long nowNanos = System.nanoTime();
             long nowUs = TimeUnit.NANOSECONDS.toMicros(nowNanos);
             WorkerStatus selected = null;
+            WorkerStatus.VitLoad selectedSample = null;
             long selectedRoutedInputs = 0;
             long bestLoad = Long.MAX_VALUE;
             int ties = 0;
@@ -142,13 +194,15 @@ public class VitCacheSelector {
                     continue;
                 }
                 long routedInputs = worker.vitRoutedInputs();
-                long load = worker.vitLoadEstimate(nowNanos, MAX_LOAD_AGE_NANOS, routedInputs);
+                var sample = worker.vitLoad();
+                long load = WorkerStatus.estimateVitLoad(sample, nowNanos, maxLoadAgeNanos, routedInputs);
                 if (load < bestLoad) {
                     bestLoad = load;
                     ties = 0;
                 }
                 if (load == bestLoad && ThreadLocalRandom.current().nextInt(++ties) == 0) {
                     selected = worker;
+                    selectedSample = sample;
                     selectedRoutedInputs = routedInputs;
                 }
             }
@@ -156,10 +210,27 @@ public class VitCacheSelector {
                 return null;
             }
             var result = pinRouteWorker(ctx, group, selected);
-            if (result == null
-                    || mediaCount == 0
-                    || selected.tryRecordVitRoute(selectedRoutedInputs, mediaCount)) {
+            if (result == null) {
+                return null;
+            }
+            if (mediaCount == 0) {
+                recordLoad(span, selectedSample, nowNanos, maxLoadAgeNanos);
                 return result;
+            }
+            if (selected.tryRecordVitRoute(selectedRoutedInputs, mediaCount)) {
+                try {
+                    synchronized (pending) {
+                        var snapshot = directory.snapshotFor(selected);
+                        rememberPlacement(selected, snapshot == null ? null : snapshot.instance(),
+                                snapshot == null ? Set.of() : snapshot.keys(), ctx.getRequest().getCacheAffinityKeys(),
+                                ctx.getRequest().getGenerateTimeout());
+                    }
+                    recordLoad(span, selectedSample, nowNanos, maxLoadAgeNanos);
+                    return result;
+                } catch (RuntimeException | Error failure) {
+                    result.close();
+                    throw failure;
+                }
             }
             // Another route changed the selected worker's load. Release its pin and rank again.
             result.close();
@@ -204,7 +275,8 @@ public class VitCacheSelector {
             List<String> keys,
             Map<String, Candidate> candidates,
             int mediaCount,
-            long maxExtraInflightInputs) {
+            long maxExtraInflightInputs,
+            long maxLoadAgeNanos, Span span) {
         long now = System.currentTimeMillis();
         long nowNanos = System.nanoTime();
         RankedCandidate bestCache = null;
@@ -225,10 +297,11 @@ public class VitCacheSelector {
                             candidate.embeddingHits(),
                             candidate.gpuHits(),
                             pendingHits);
-            long load = candidate.worker().vitLoadEstimate(nowNanos, MAX_LOAD_AGE_NANOS);
+            var sample = candidate.worker().vitLoad();
+            long load = WorkerStatus.estimateVitLoad(sample, nowNanos, maxLoadAgeNanos, candidate.worker().vitRoutedInputs());
             var ranked =
                     new RankedCandidate(
-                            candidate, score, load, ThreadLocalRandom.current().nextLong());
+                            candidate, score, sample, load, ThreadLocalRandom.current().nextLong());
             if (bestCache == null || RankedCandidate.CACHE_FIRST.compare(ranked, bestCache) < 0) {
                 bestCache = ranked;
             }
@@ -239,10 +312,10 @@ public class VitCacheSelector {
         if (bestCache == null) {
             return null;
         }
-        Candidate selected =
+        RankedCandidate choice =
                 bestCache.load() - lowestLoad.load() > maxExtraInflightInputs
-                        ? lowestLoad.candidate()
-                        : bestCache.candidate();
+                        ? lowestLoad : bestCache;
+        Candidate selected = choice.candidate();
         var worker = selected.worker();
         var result = pinRouteWorker(ctx, group, worker);
         if (result == null) {
@@ -252,23 +325,26 @@ public class VitCacheSelector {
             if (mediaCount > 0) {
                 reportTheoreticalHits(ctx.getRequest().getCacheAffinityKeys(), selected, now);
             }
-            long timeout = ctx.getRequest().getGenerateTimeout();
-            long ttl =
-                    timeout <= 0
-                            ? MIN_PENDING_TTL_MS
-                            : Math.min(MAX_PENDING_TTL_MS, Math.max(MIN_PENDING_TTL_MS, timeout));
-            for (String key : keys) {
-                if (!selected.hashKeys().contains(key)) {
-                    pending.put(key, new Placement(worker, selected.instance(), now + ttl));
-                }
-            }
+            rememberPlacement(worker, selected.instance(), selected.hashKeys(), keys, ctx.getRequest().getGenerateTimeout());
             if (mediaCount > 0) {
                 worker.recordVitRoute(mediaCount);
             }
+            recordLoad(span, choice.sample(), nowNanos, maxLoadAgeNanos);
             return result;
         } catch (RuntimeException | Error failure) {
             result.close();
             throw failure;
+        }
+    }
+
+    private void rememberPlacement(WorkerStatus worker, String instance, Set<String> residentKeys,
+                                   List<String> keys, long timeout) {
+        long ttl = Math.min(MAX_PENDING_TTL_MS, Math.max(MIN_PENDING_TTL_MS, timeout));
+        Placement placement = new Placement(worker, instance, System.currentTimeMillis() + ttl);
+        for (String key : keys) {
+            if (!residentKeys.contains(key)) {
+                pending.put(key, placement);
+            }
         }
     }
 
@@ -290,38 +366,42 @@ public class VitCacheSelector {
         }
     }
 
-    private SelectedRole pinSelectedWorker(BalanceContext ctx, String group) {
+    private SelectedRole pinSelectedWorker(BalanceContext ctx, String group, Span span) {
         ServerStatus selected = ctx.getRequest().getSelectedVit();
         if (selected == null) {
-            return rejectSelectedWorker(ctx, "missing_selection");
+            return rejectSelectedWorker(ctx, span, "missing_selection");
         }
         if (selected.getRole() != RoleType.VIT) {
-            return rejectSelectedWorker(ctx, "role_mismatch");
+            return rejectSelectedWorker(ctx, span, "role_mismatch");
         }
         if (selected.getServerIp() == null || selected.getHttpPort() <= 0) {
-            return rejectSelectedWorker(ctx, "missing_address");
+            return rejectSelectedWorker(ctx, span, "missing_address");
         }
         var pin = workers.captureEndpoint(RoleType.VIT, selected.getPhysicalIpPort());
         if (pin == null) {
-            return rejectSelectedWorker(ctx, "endpoint_unavailable");
+            return rejectSelectedWorker(ctx, span, "endpoint_unavailable");
         }
         WorkerStatus worker = pin.endpoint().getStatus();
-        String rejection = selectedWorkerRejection(selected, worker, group, pin.generationId());
+        String rejection = selectedWorkerRejection(selected, worker, group, pin.generationId(), span);
         if (rejection != null) {
             pin.close();
-            return rejectSelectedWorker(ctx, rejection);
+            return rejectSelectedWorker(ctx, span, rejection);
+        }
+        if (span != null) {
+            recordLoad(span, worker.vitLoad(), System.nanoTime(), TimeUnit.MILLISECONDS.toNanos(vitConfig(ctx).getLoadMaxAgeMs()));
         }
         return SelectedRole.stateless(pin, status(worker, ctx.getRequestId()));
     }
 
-    private static SelectedRole rejectSelectedWorker(BalanceContext ctx, String reason) {
+    private static SelectedRole rejectSelectedWorker(BalanceContext ctx, Span span, String reason) {
+        FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_VALIDATION_REASON, reason);
         FlexlbTrace.setScheduleAttribute(
                 ctx.getTraceContext(), FlexlbTrace.VIT_VALIDATION_REASON, reason);
         return null;
     }
 
     private static String selectedWorkerRejection(
-            ServerStatus selected, WorkerStatus worker, String group, long generation) {
+            ServerStatus selected, WorkerStatus worker, String group, long generation, Span span) {
         if (worker == null) {
             return "endpoint_unavailable";
         }
@@ -329,15 +409,44 @@ public class VitCacheSelector {
             return "engine_index_mismatch";
         }
         if (group != null && !Objects.equals(group, worker.getGroup())) {
+            if (span != null) {
+                FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_POLICY_GROUP, group);
+                FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_CURRENT_GROUP, worker.getGroup());
+            }
             return "policy_group_mismatch";
         }
         if (!Objects.equals(selected.getGrpcPort(), worker.getGrpcPort())) {
+            if (span != null) {
+                FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_ADDRESS, selected.getServerIp() + ":" + selected.getGrpcPort());
+                FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_CURRENT_GRPC_PORT, (long) worker.getGrpcPort());
+            }
             return "grpc_port_mismatch";
         }
         if (!Objects.equals(selected.getGroup(), worker.getGroup())) {
+            if (span != null) {
+                FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_SELECTED_GROUP, selected.getGroup());
+                FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_CURRENT_GROUP, worker.getGroup());
+            }
             return "selected_group_mismatch";
         }
-        return selected.getWorkerGeneration() == generation ? null : "generation_mismatch";
+        if (selected.getWorkerGeneration() != generation) {
+            FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_WORKER_GENERATION, selected.getWorkerGeneration());
+            FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_CURRENT_GENERATION, generation);
+            return "generation_mismatch";
+        }
+        return null;
+    }
+
+    private static void recordLoad(Span span, WorkerStatus.VitLoad sample, long nowNanos, long maxAgeNanos) {
+        if (span == null) { return; }
+        if (sample == null) {
+            FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_LOAD_STATE, "missing");
+            return;
+        }
+        long age = Math.max(0L, nowNanos - sample.receivedNanos());
+        FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_MM_INFLIGHT_INPUTS, sample.reportedInputs());
+        FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_LOAD_SAMPLE_AGE_MS, TimeUnit.NANOSECONDS.toMillis(age));
+        FlexlbTrace.setAttribute(span, FlexlbTrace.VIT_LOAD_STATE, age <= maxAgeNanos ? "fresh" : "stale");
     }
 
     private static ServerStatus errorStatus(StrategyErrorType error) {
@@ -364,7 +473,7 @@ public class VitCacheSelector {
      * Keeps each candidate's cache score and load together for both rankings.
      */
     private record RankedCandidate(
-            Candidate candidate, MatchScore score, long load, long tieBreaker) {
+            Candidate candidate, MatchScore score, WorkerStatus.VitLoad sample, long load, long tieBreaker) {
         private static final Comparator<RankedCandidate> CACHE_FIRST =
                 Comparator.comparing(RankedCandidate::score, Comparator.reverseOrder())
                         .thenComparingLong(RankedCandidate::load)

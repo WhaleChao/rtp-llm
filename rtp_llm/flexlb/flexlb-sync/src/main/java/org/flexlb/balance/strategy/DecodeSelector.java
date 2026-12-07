@@ -284,12 +284,13 @@ public class DecodeSelector {
 
     private static Response oversizedRequestFailure(long required, long maximum) {
         return Response.error(
-                StrategyErrorType.RESOURCE_EXHAUSTED,
-                AdmissionRejectReason.RESOURCE_EXHAUSTED,
-                "Decode prompt plus output demand="
-                        + required
-                        + " exceeds every worker KV admission budget; maximum="
-                        + maximum);
+                        StrategyErrorType.RESOURCE_EXHAUSTED,
+                        AdmissionRejectReason.RESOURCE_EXHAUSTED,
+                        "Decode prompt plus output demand="
+                                + required
+                                + " exceeds every worker KV admission budget; maximum="
+                                + maximum)
+                .withExhaustedRole(RoleType.DECODE);
     }
 
     private SelectedRole buildSelectedRole(
@@ -429,7 +430,9 @@ private CapacityBoundary.Attempt<Dispatch> tryDispatchOnce(
     }
 
 public CapacityBoundary.Attempt<Dispatch> tryDispatch(DecodeBinding request, String group, boolean allowsEnginePreemption) {
-        return AdmissionVersion.retryConflicts(() -> tryDispatchOnce(request, group, allowsEnginePreemption),
+        return AdmissionVersion.retryConflicts(
+                64,
+                () -> tryDispatchOnce(request, group, allowsEnginePreemption),
                 attempt -> attempt.boundary() == CapacityBoundary.RETRY_PLACEMENT);
     }
 

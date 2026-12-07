@@ -429,6 +429,7 @@ public final class FlexlbConfigValidator {
 
         var vit = routing.getRoles().getVit();
         require(vit != null, "router.roles.vit", "is required");
+        positive(vit.getLoadMaxAgeMs(), "router.roles.vit.loadMaxAgeMs");
         nonNegative(vit.getMaxExtraInflightInputs(), "router.roles.vit.maxExtraInflightInputs");
         require(routing.getRoles().getDecode() != null, "router.roles.decode", "is required");
         DecodeCostEstimatorConfig costEstimator = routing.getRoles().getDecode().getCostEstimator();

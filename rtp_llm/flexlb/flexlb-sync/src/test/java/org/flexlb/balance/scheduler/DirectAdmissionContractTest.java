@@ -67,58 +67,6 @@ import static org.mockito.ArgumentMatchers.anyLong;
  */
 class DirectAdmissionContractTest {
 
-    @ParameterizedTest
-    @ValueSource(ints = {1, 2})
-    void concurrentDirectAdmissionsUseCurrentCapacityWithoutRetryingSelection(int prefillCapacity)
-            throws Exception {
-        try (Fixture fixture = new Fixture(prefillCapacity, 2);
-                var executor = Executors.newFixedThreadPool(2)) {
-            var readyToPublish = new CyclicBarrier(2);
-            doAnswer(
-                            call -> {
-                                // Both requests have selected this generation and acquired Decode
-                                // capacity.
-                                // Their Prefill publications must arbitrate against current
-                                // ownership.
-                                readyToPublish.await(2L, TimeUnit.SECONDS);
-                                return call.callRealMethod();
-                            })
-                    .when(fixture.requests)
-                    .commitRoute(any(), any());
-            var first =
-                    executor.submit(
-                            () ->
-                                    fixture.scheduler
-                                            .submit(fixture.context(201L))
-                                            .get(2L, TimeUnit.SECONDS));
-            var second =
-                    executor.submit(
-                            () ->
-                                    fixture.scheduler
-                                            .submit(fixture.context(202L))
-                                            .get(2L, TimeUnit.SECONDS));
-            var responses =
-                    List.of(first.get(3L, TimeUnit.SECONDS), second.get(3L, TimeUnit.SECONDS));
-
-            assertEquals(prefillCapacity, responses.stream().filter(Response::isSuccess).count());
-            responses.stream()
-                    .filter(response -> !response.isSuccess())
-                    .forEach(
-                            response ->
-                                    assertEquals(
-                                            StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
-                                            response.getCode()));
-            assertEquals(prefillCapacity, fixture.prefill.observedRequestCount());
-            assertEquals(prefillCapacity, fixture.decode.routingView().engineCapacityUsed());
-            assertEquals(
-                    48L * prefillCapacity,
-                    fixture.decode.routingView().inputAndMaxOutputKvReserved());
-            fixture.assertNoWaitingQueue();
-            verify(fixture.requests, times(2)).commitRoute(any(), any());
-            verify(fixture.prefillSelector, times(2)).select(any(), eq(RoleType.PREFILL), any());
-        }
-    }
-
     @Test
     void directRouteOwnsPrefillAndDecodeUntilEngineTerminalWithoutEnteringWaitingQueues()
             throws Exception {

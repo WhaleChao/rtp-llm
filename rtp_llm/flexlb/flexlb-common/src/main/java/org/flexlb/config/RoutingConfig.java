@@ -40,6 +40,8 @@ public final class RoutingConfig {
 
         private boolean cacheAffinityEnabled = true;
 
+        private long loadMaxAgeMs = 5_000L;
+
         /** How many more in-flight media inputs the best cache match may have. */
         private long maxExtraInflightInputs = DEFAULT_MAX_EXTRA_INFLIGHT_INPUTS;
     }

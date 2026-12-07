@@ -181,7 +181,7 @@ public final class WorkerBatcher {
     private final Runnable capacityAvailableSignal = this::signalCapacityAvailable;
 
     /** Exact active head for which this worker is waiting on a capacity event. */
-    private BatcherCycleResult capacityBlockedHead;
+    private volatile BatcherCycleResult capacityBlockedHead;
 
     /** Last waiting decision; timeout readers never acquire queueLock. */
     private volatile QueueWaitSnapshot waitSnapshot;
@@ -237,7 +237,7 @@ public final class WorkerBatcher {
         }
         this.activeIndex =
                 queueScheduling
-                        ? PrefillActiveIndex.ordered(INITIAL_QUEUE_ALLOCATION, queueOrder)
+                        ? PrefillActiveIndex.ordered(INITIAL_QUEUE_ALLOCATION, queueOrder, this::signalQueuedDecodeCapacityAvailable)
                         : PrefillActiveIndex.disabled();
         this.prefillState = new PrefillState(queueLock, activeIndex, System::currentTimeMillis, capacityAvailableSignal, dispatcher.getMaxWaitingSizePrefillWorker(), directPrefill);
         this.normalStopFailure =
@@ -400,10 +400,35 @@ public final class WorkerBatcher {
     public void signalDeliveryCapacityAvailable() {
         queueLock.lock();
         try {
-            if (capacityBlockedHead != null || smoothDispatchWaiting) {
+            if (capacityBlockedHead != null && capacityBlockedHead.capacityBlocked()) {
+                RouteDispatchTiming timing = capacityBlockedHead.request().dispatchTiming();
+                if (timing != null && capacityBlockedHead.unavailable().availability().isAvailable()) {
+                    timing.enter(Stage.REOPEN_TO_RESUME, System.nanoTime());
+                }
+            }
+            if ((capacityBlockedHead != null && capacityBlockedHead.capacityBlocked()) || smoothDispatchWaiting) {
                 schedulingInputsChangedUnderLock();
                 stateChanged.signal();
             }
+        } finally {
+            queueLock.unlock();
+        }
+    }
+
+    /** Decode readiness can change a strategy wait or an independent Decode-capacity wait. */
+    private static boolean decodeCanChangeWait(BatcherCycleResult waiting) {
+        if (waiting == null) { return false; }
+        if (!waiting.capacityBlocked()) { return true; }
+        var semantics = waiting.unavailable().projectionSemantics();
+        return semantics != null
+                && semantics.afterProbe() == RouteProjection.AfterProbeAdmission.INDEPENDENT;
+    }
+
+    private void signalQueuedDecodeCapacityAvailable() {
+        if (!decodeCanChangeWait(capacityBlockedHead)) { return; }
+        queueLock.lock();
+        try {
+            if (decodeCanChangeWait(capacityBlockedHead)) { stateChanged.signal(); }
         } finally {
             queueLock.unlock();
         }
@@ -487,7 +512,7 @@ public final class WorkerBatcher {
                         capacity.batchKvCapacity(),
                         predictedExecutionBudgetMs(),
                         fixedWaitMs),
-                ownership.activeItems().isEmpty() ? null : admissionBlockUnderLock());
+                ownership.active().isEmpty() ? null : admissionBlockUnderLock());
     }
 
     private BatchCapacitySnapshot batchCapacitySnapshot() {
@@ -543,14 +568,14 @@ public final class WorkerBatcher {
         }
         BatcherCycleResult blocked = capacityBlockedHead;
         if (blocked == null || !blocked.capacityBlocked()
-                || activeIndex.peek() != blocked.request()
+                || dispatchHeadUnderLock() != blocked.request()
                 || blocked.request().requestExpired(now())
                 || blocked.unavailable().availability().isAvailable()) {
             return null;
         }
         return new AdmissionBlock(
-                blocked.request().requestId(),
-                blocked.request().enqueueSeq(),
+                activeIndex.peek().requestId(),
+                activeIndex.peek().enqueueSeq(),
                 blocked.unavailable().projectionSemantics(), blocked.capacityWaitRole() );
     }
 
@@ -788,19 +813,14 @@ public final class WorkerBatcher {
     /** Caller holds {@link #queueLock}. */
     private BatcherCycleResult resolveEmptyCapacityUnderLock(
             ScheduledRequest item, CapacityBoundary unavailable, long nowMs) {
-        if (activeIndex.peek() != item || item.requestExpired(nowMs) || !containsIdentity(item)) {
+        if (dispatchHeadUnderLock() != item || item.requestExpired(nowMs) || !containsIdentity(item)) {
             return BatcherCycleResult.NO_ACTION;
         }
         return BatcherCycleResult.capacityBlocked(item, unavailable);
     }
 
     private boolean containsIdentity(ScheduledRequest expected) {
-        for (ScheduledRequest item : activeIndex) {
-            if (item == expected) {
-                return true;
-            }
-        }
-        return false;
+        return activeIndex.contains(expected);
     }
 
     /** Caller holds {@link #queueLock}. */
@@ -883,7 +903,7 @@ public final class WorkerBatcher {
         WorkSnapshot precedingWork;
         queueLock.lock();
         try {
-            if (stopped) {
+            if (stopped || !isDispatchPrefixUnderLock(items)) {
                 return null;
             }
             long nowMs = now();
@@ -1038,7 +1058,7 @@ public final class WorkerBatcher {
             if (activeIndex.isEmpty()) {
                 return new ActiveQueueSnapshot(version, inputVersion, List.of());
             }
-            items = activeIndex.capture().items();
+            items = dispatchItemsUnderLock();
         } finally {
             queueLock.unlock();
         }
@@ -1119,6 +1139,16 @@ public final class WorkerBatcher {
      * the release-before-await race without polling.
      */
     private void awaitBlockedHeadCapacity(BatcherCycleResult blocked) throws InterruptedException {
+        ScheduledRequest item = blocked.request();
+        if (blocked.unavailable().projectionSemantics() == PrefillAdmissionResources.DECODE_BLOCK
+                && item.decodeBinding().isDeferred()
+                && item.allowsDecodeEnginePreemption()
+                && item.pendingDecodePreemption() == null
+                && !blocked.unavailable().availability().isAvailable()) {
+            // Cross-endpoint victim control runs only after the failed transaction
+            // surrendered every Prefill lease and outside the endpoint queue lock.
+            endpointEvents.tryPreemptForDispatch(item);
+        }
         queueLock.lockInterruptibly();
         try {
             if (stopped) {
@@ -1126,13 +1156,20 @@ public final class WorkerBatcher {
             }
             setWaitingDecisionUnderLock(blocked);
             while (!stopped
-                    && activeIndex.peek() == blocked.request()
+                    && dispatchHeadUnderLock() == blocked.request()
                     && !blocked.request().requestExpired(System.currentTimeMillis())
                     && !blocked.unavailable().availability().isAvailable()) {
                 long expiresAtMs = blocked.request().expiresAtMs();
                 long nowMs = System.currentTimeMillis();
                 if (expiresAtMs <= nowMs) {
                     return;
+                }
+                RouteDispatchTiming timing = item.dispatchTiming();
+                if (timing != null) {
+                    Stage stage = blocked.unavailable().projectionSemantics() == PrefillAdmissionResources.DECODE_BLOCK
+                            ? Stage.DECODE_CAPACITY
+                            : prefillState.routeCapacityBlockUnderLock(config.getDispatcher().getMaxInflightPerPrefillWorker());
+                    timing.enter(stage == null ? Stage.PREFILL_OTHER : stage, System.nanoTime());
                 }
                 if (expiresAtMs == Long.MAX_VALUE) {
                     awaitStateChange();
@@ -1142,6 +1179,9 @@ public final class WorkerBatcher {
             }
         } finally {
             try {
+                if (item.dispatchTiming() != null) {
+                    item.dispatchTiming().enter(Stage.QUEUE_OR_RESELECTION, System.nanoTime());
+                }
                 setWaitingDecisionUnderLock(null);
             } finally {
                 queueLock.unlock();
@@ -1157,16 +1197,25 @@ public final class WorkerBatcher {
      * Wait for the exact queue/input generation captured by the policy or
      * for its deadline. Every predicate and signal is serialized by queueLock.
      */
-    private void awaitSchedulingChange(BatcherCycleResult waiting) throws InterruptedException {
+    private void awaitSchedulingChange(
+            BatcherCycleResult waiting)
+            throws InterruptedException {
         queueLock.lockInterruptibly();
         try {
+            if (stopped) { return; }
+            setWaitingDecisionUnderLock(waiting);
             while (!stopped
-                    && activeIndex.peek() == waiting.request()
                     && queueVersion.get() == waiting.queueVersion()
-                    && schedulingInputVersion == waiting.schedulingInputVersion()) {
+                    && schedulingInputVersion == waiting.schedulingInputVersion()
+                    && waitingSelectionUnchangedUnderLock(waiting)) {
                 long nowMs = System.currentTimeMillis();
                 if (waiting.wakeAtMs() <= nowMs) {
                     return;
+                }
+                RouteDispatchTiming timing = waiting.request().dispatchTiming();
+                if (timing != null) {
+                    // Timing is enabled only for SINGLE NON_BATCH. Its strategy wait is for Prefill KV.
+                    timing.enter(Stage.PREFILL_KV, System.nanoTime());
                 }
                 if (waiting.wakeAtMs() == Long.MAX_VALUE) {
                     awaitStateChange();
@@ -1175,7 +1224,14 @@ public final class WorkerBatcher {
                 }
             }
         } finally {
-            queueLock.unlock();
+            try {
+                if (waiting.request().dispatchTiming() != null) {
+                    waiting.request().dispatchTiming().enter(Stage.QUEUE_OR_RESELECTION, System.nanoTime());
+                }
+                if (capacityBlockedHead == waiting) { setWaitingDecisionUnderLock(null); }
+            } finally {
+                queueLock.unlock();
+            }
         }
     }
 
@@ -1768,9 +1824,11 @@ private BatcherCycleResult processFixedWindow(int batchMaxCount) {
             observedSize = eligible == null ? activeIndex.size() : eligible.size();
             observedQueueVersion = queueVersion.get();
             observedSchedulingInputVersion = schedulingInputVersion;
-            for (ScheduledRequest item : eligible == null ? activeIndex : eligible) {
-                observedOldestEnqueuedAtMs = Math.min(
-                        observedOldestEnqueuedAtMs, item.enqueuedAtMs());
+            if (observedSize < batchMaxCount) {
+                for (ScheduledRequest item : eligible == null ? activeIndex : eligible) {
+                    observedOldestEnqueuedAtMs = Math.min(
+                            observedOldestEnqueuedAtMs, item.enqueuedAtMs());
+                }
             }
         } finally {
             queueLock.unlock();
@@ -2084,6 +2142,29 @@ private final PrefillQueueFlow queueFlow = new PrefillQueueFlow();
 
 public record QueueMetrics(PrefillState.QueuedComputeSnapshot compute,
             int waitingRequests, PrefillQueueFlow.Snapshot flow) { }
+
+    private boolean isDispatchPrefixUnderLock(List<ScheduledRequest> selected) {
+        ScheduledRequest first = selected.getFirst();
+        if (activeIndex.peek() != first && dispatchHeadUnderLock() != first) {
+            return false;
+        }
+        if (selected.size() == 1) {
+            return true;
+        }
+
+        // Prepare may accept fewer items than the planner proposed. Compare only
+        // those exact identities, in their current order, before transferring ownership.
+        Iterator<ScheduledRequest> queued = activeIndex.iterator();
+        while (queued.hasNext() && queued.next() != first) {
+            // An independently blocked predecessor may precede the eligible prefix.
+        }
+        for (int i = 1; i < selected.size(); i++) {
+            if (!queued.hasNext() || queued.next() != selected.get(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
 
 private List<ScheduledRequest> dispatchItemsUnderLock() {
         List<ScheduledRequest> items = activeIndex.capture().items();

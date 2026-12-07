@@ -40,6 +40,7 @@ public class WorkerStatus {
 
     private volatile boolean healthRetirementClaimed;
     private volatile boolean reportedDead;
+    private volatile long lastSuccessfulPollResponseUs;
     private volatile long lastStatusAppliedUs;
     private volatile long statusFreshnessUs;
     private volatile int discoveredStatusPort;
@@ -175,6 +176,11 @@ public class WorkerStatus {
                 reportedInputs.isEmpty() || reportedInputs.getAsLong() < 0
                         ? null
                         : new VitLoad(reportedInputs.getAsLong(), routedAtPollStart, receivedNanos);
+    }
+
+    /** Latest raw ViT poll sample, shared by ranking and its trace. */
+    public VitLoad vitLoad() {
+        return vitLoad;
     }
 
     /** Estimate inflight media from a recent sample and the subsequent assignments. */
@@ -379,9 +385,14 @@ public class WorkerStatus {
         statusFreshnessUs = maximumAgeUs;
     }
 
+    /** Returns the monotonic microsecond timestamp of the latest validated status RPC, or zero before any response. */
+    public long lastSuccessfulPollResponseUs() {
+        return lastSuccessfulPollResponseUs;
+    }
+
     /** Check whether this generation can accept new work with its current applied status. */
     public boolean hasFreshSchedulingStatus(long nowUs) {
-        return !healthRetirementClaimed && !reportedDead && hasRecentAppliedStatus(nowUs);
+        return !retiring && !healthRetirementClaimed && !reportedDead && hasRecentAppliedStatus(nowUs);
     }
 
     /** Distinguish an active generation awaiting a fresh status from a worker going away. */
@@ -687,10 +698,10 @@ public class WorkerStatus {
         return maximumAgeUs == 0L || (appliedUs != 0L && nowUs - appliedUs <= maximumAgeUs);
     }
 
-    private static long estimateVitLoad(
+    public static long estimateVitLoad(
             VitLoad sample, long nowNanos, long maxAgeNanos, long observedRoutedInputs) {
         if (sample == null || nowNanos - sample.receivedNanos() > maxAgeNanos) {
-            return 0L;
+            return Long.MAX_VALUE;
         }
         // A poll published after the counter read may already cover more assignments.
         long unreported = Math.max(0L, observedRoutedInputs - sample.routedAtPollStart());
@@ -698,6 +709,7 @@ public class WorkerStatus {
     }
 
     private PollHealth recordSuccessfulPoll(boolean reportedAlive, long nowUs) {
+        lastSuccessfulPollResponseUs = nowUs;
         return pollHealth.updateAndGet(
                 current ->
                         new PollHealth(
@@ -1158,7 +1170,7 @@ public class WorkerStatus {
             long finishedUs,
             PollOutcome outcome) {}
 
-    private record VitLoad(long reportedInputs, long routedAtPollStart, long receivedNanos) {}
+    public record VitLoad(long reportedInputs, long routedAtPollStart, long receivedNanos) {}
 
     /**
      * Exact ownership of one generation-local poll slot. Closing is

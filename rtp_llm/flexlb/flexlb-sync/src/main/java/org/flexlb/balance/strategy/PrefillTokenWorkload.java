@@ -31,8 +31,8 @@ public final class PrefillTokenWorkload {
     private long plannedDurationMs;
     // Predictors may return Long.MAX_VALUE; keep exact excess so a later release restores the score.
     private BigInteger overflowedDuration;
-    private Snapshot lastSnapshot;
     private final AdmissionVersion admissionVersion = new AdmissionVersion();
+    private volatile Snapshot snapshot = new Snapshot(0L, 0L, 0L, 0L, 0L, 0L);
 
     /** A provisional placement owns workload until admission accepts it or the attempt closes. */
     public final class Reservation implements AutoCloseable {
@@ -51,10 +51,16 @@ public final class PrefillTokenWorkload {
 
         private void removePlan() {
             if (open) {
+                clearPlan();
+                changed();
+            }
+        }
+
+        private void clearPlan() {
+            if (open) {
                 plannedTokens -= tokens;
                 changePlannedDuration(-durationMs);
                 plannedRequests--;
-                changed();
                 open = false;
             }
         }
@@ -116,10 +122,10 @@ public final class PrefillTokenWorkload {
             throw new IllegalArgumentException("Prefill plan belongs to another worker");
         }
         pendingTokens = Math.addExact(pendingTokens, tokens);
-        changed();
         if (plan != null) {
-            plan.removePlan();
+            plan.clearPlan();
         }
+        changed();
     }
 
     /** Completion, cancellation or failed admission releases the original accepted work. */
@@ -140,15 +146,23 @@ public final class PrefillTokenWorkload {
         changed();
     }
 
-    private void changed() {
-        admissionVersion.advance();
-        lastSnapshot = null;
+    public boolean acceptsVersion(long expectedVersion) {
+        return admissionVersion.accepts(expectedVersion);
     }
 
-    public synchronized Snapshot snapshot() {
-        if (lastSnapshot == null) {
-            lastSnapshot = new Snapshot(pendingTokens, plannedTokens, plannedRequests, plannedDurationMs, observedRequests, admissionVersion.current());
-        }
-        return lastSnapshot;
+    private void changed() {
+        admissionVersion.advance();
+        snapshot =
+                new Snapshot(
+                        pendingTokens,
+                        plannedTokens,
+                        plannedRequests,
+                        plannedDurationMs,
+                        observedRequests,
+                        admissionVersion.current());
+    }
+
+    public Snapshot snapshot() {
+        return snapshot;
     }
 }

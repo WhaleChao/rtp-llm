@@ -16,8 +16,15 @@ public final class AdmissionVersion {
 
     /** Retry the whole decision on a conflict. A capacity block is returned to its normal waiter. */
     public static <T> T retryConflicts(Supplier<T> decision, Predicate<T> conflicted) {
+        return retryConflicts(8, decision, conflicted);
+    }
+
+    /** Retry the whole decision on a conflict up to {@code maxAttempts} times. */
+    public static <T> T retryConflicts(
+            int maxAttempts, Supplier<T> decision, Predicate<T> conflicted) {
+        int limit = Math.max(1, maxAttempts);
         T result = decision.get();
-        for (int attempt = 1; attempt < 8 && conflicted.test(result); attempt++) {
+        for (int attempt = 1; attempt < limit && conflicted.test(result); attempt++) {
             result = decision.get();
         }
         return result;

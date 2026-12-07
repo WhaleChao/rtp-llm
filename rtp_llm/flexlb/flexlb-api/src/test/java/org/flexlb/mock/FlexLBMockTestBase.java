@@ -131,9 +131,15 @@ public abstract class FlexLBMockTestBase {
 
         // 2. Create config
         config = createConfig();
-        // These tests need config values, not an ever-growing history of config reads.
-        configService = mock(ConfigService.class, withSettings().stubOnly());
-        when(configService.loadBalanceConfig()).thenReturn(config);
+        // Keep config reads lock-free under high planner concurrency.
+        configService =
+                new ConfigService(
+                        "{\"schemaVersion\":3,\"requestLifecycle\":{\"request\":{\"timeoutMs\":60000}}}") {
+                    @Override
+                    public FlexlbConfig loadBalanceConfig() {
+                        return config;
+                    }
+                };
 
         // 3. Create gRPC infrastructure
         var engineGrpc = config.getEngineGrpc();

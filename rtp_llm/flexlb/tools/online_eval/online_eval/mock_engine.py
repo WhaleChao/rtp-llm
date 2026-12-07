@@ -1232,6 +1232,18 @@ class MockRpcServicer:
     async def StartLoad(self, request, context):
         return self.pb2.P2PConnectorStartLoadResponsePB()
 
+    async def StartWriteBack(self, request, context):
+        return self.pb2.P2PConnectorStartWriteBackResponsePB()
+
+    async def CancelWriteBack(self, request, context):
+        return self.pb2.P2PConnectorStartWriteBackResponsePB()
+
+    async def RunStartupPrefillWarmup(self, request, context):
+        return self.pb2.EmptyPB()
+
+    async def InsertKVCache(self, request, context):
+        return self.pb2.InsertKVCacheResponsePB()
+
     async def GetPeerInfo(self, request, context):
         return self.pb2.GetPeerInfoResponsePB()
 

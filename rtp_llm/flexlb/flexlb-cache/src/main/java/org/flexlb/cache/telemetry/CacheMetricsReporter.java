@@ -296,6 +296,9 @@ public class CacheMetricsReporter {
 
     public void reportActiveCacheMatchSource(CacheMatchSource source) {
         for (CacheMatchSource candidate : CacheMatchSource.values()) {
+            if (candidate == CacheMatchSource.NONE) {
+                continue;
+            }
             monitor.report(
                     CACHE_MATCH_ACTIVE_SOURCE,
                     FlexMetricTags.of("source", candidate.name()),

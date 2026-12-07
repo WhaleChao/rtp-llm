@@ -247,10 +247,15 @@ public class VitCacheDirectory {
                 && worker.hasFreshSchedulingStatus(nowUs);
     }
 
+    Snapshot snapshotFor(WorkerStatus worker) {
+        Snapshot snapshot = snapshots.get(worker.routingAddress());
+        return snapshot != null && snapshot.isCurrent(worker, System.currentTimeMillis()) ? snapshot : null;
+    }
+
     /**
      * Cache residency reported by one worker generation and valid for two refresh intervals.
      */
-    private record Snapshot(
+    record Snapshot(
             WorkerStatus worker,
             String instance,
             Set<String> keys,

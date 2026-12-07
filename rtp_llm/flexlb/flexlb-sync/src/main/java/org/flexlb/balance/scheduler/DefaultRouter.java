@@ -94,7 +94,9 @@ public class DefaultRouter {
                         .map(SelectedRole::serverStatus).filter(status -> status.getRole().supportsPrefill())
                         .map(ServerStatus::getGroup).filter(Objects::nonNull).findFirst().orElse(null);
                 Response impossible = decodeSelector.validateDemand(decodeAdmission, decodeGroup);
-                if (impossible != null) { return PlacementResult.rejected(impossible); }
+                if (impossible != null) {
+                    return PlacementResult.rejected(impossible.withExhaustedRole(RoleType.DECODE));
+                }
                 decodeAdmission = decodeAdmission.defer(decodeSelector, decodeGroup);
             }
             return PlacementResult.success(

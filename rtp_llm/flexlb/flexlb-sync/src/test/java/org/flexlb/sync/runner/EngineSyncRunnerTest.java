@@ -861,17 +861,18 @@ private static void publishCacheMetadata(WorkerStatus status, CacheStatus cacheS
     }
 
 private void runDecodeCycle(
-            ExecutorService statusExecutor, ExecutorService cacheExecutor, long cycleId) {
+            ExecutorService statusExecutor, ExecutorService cacheExecutor, long cycleId, boolean kvcmEnabled) {
         new EngineSyncRunner(
                 modelName, workerDirectory, workerAddressService,
                 statusExecutor, cacheExecutor, statusExecutor,
                 engineHealthReporter, engineGrpcService, RoleType.DECODE,
                 cacheAwareService, cacheIntervalService,
-                syncRequestTimeoutMs, cycleId, 200L, false, false, Long.MAX_VALUE).run();
+                syncRequestTimeoutMs, cycleId, 200L, kvcmEnabled, false, Long.MAX_VALUE).run();
     }
 
-@Test
-    void decodeCacheMetadataInitializesBeforeFirstSuccessfulPoll() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void decodeCacheMetadataInitializesBeforeFirstSuccessfulPoll(boolean kvcmEnabled) {
         ExecutorService statusExecutor = Mockito.mock(ExecutorService.class);
         ExecutorService cacheExecutor = Mockito.mock(ExecutorService.class);
         when(workerAddressService.getEngineWorkerList(modelName, RoleType.DECODE))
@@ -888,15 +889,16 @@ private void runDecodeCycle(
 
         // A fresh decode worker has no cache metadata; a non-due cycle must
         // still fetch it immediately instead of waiting for the next tick.
-        runDecodeCycle(statusExecutor, cacheExecutor, 4L);
+        runDecodeCycle(statusExecutor, cacheExecutor, 4L, kvcmEnabled);
 
         assertEquals(2, submitted.size());
         assertTrue(submitted.getFirst() instanceof GrpcWorkerStatusRunner);
         assertTrue(submitted.get(1) instanceof GrpcCacheStatusCheckRunner);
     }
 
-@Test
-    void decodeCacheMetadataFollowsOneSecondCadence() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void decodeCacheMetadataFollowsOneSecondCadence(boolean kvcmEnabled) {
         ExecutorService statusExecutor = Mockito.mock(ExecutorService.class);
         ExecutorService cacheExecutor = Mockito.mock(ExecutorService.class);
         WorkerHost host = WorkerHost.of("127.0.0.1", 8080);
@@ -919,12 +921,12 @@ private void runDecodeCycle(
                 .version(1L).blockSize(128L).build());
 
         // 200ms status ticks give a 5-cycle one-second decode cadence.
-        runDecodeCycle(statusExecutor, cacheExecutor, 4L);
+        runDecodeCycle(statusExecutor, cacheExecutor, 4L, kvcmEnabled);
         assertEquals(1, submitted.size());
         assertTrue(submitted.getFirst() instanceof GrpcWorkerStatusRunner,
                 "status polls keep the status cadence");
 
-        runDecodeCycle(statusExecutor, cacheExecutor, 5L);
+        runDecodeCycle(statusExecutor, cacheExecutor, 5L, kvcmEnabled);
         assertEquals(2, submitted.size());
         assertTrue(submitted.get(1) instanceof GrpcCacheStatusCheckRunner,
                 "decode cache metadata is polled on the one-second tick");

@@ -1,5 +1,7 @@
 package org.flexlb.balance.strategy;
 
+import org.flexlb.cache.domain.CacheMatchQuery;
+import org.flexlb.config.KvcmCacheMatchingConfig;
 import org.flexlb.balance.PlacementResult;
 import org.flexlb.balance.endpoint.EndpointRegistry;
 import org.flexlb.balance.endpoint.PrefillEndpoint;
@@ -100,6 +102,28 @@ class CostBasedPrefillSelectionMetricTest {
         context.setRequest(request);
         context.setSchedulingMetadata(
                 SchedulingMetadata.explicit(50, System.currentTimeMillis() + 60_000L));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {16L, 32L})
+    void kvcmUsesOnlyACommonCandidateBlockSize(long secondBlockSize) {
+        config.setCacheMatching(new KvcmCacheMatchingConfig());
+        context.getRequest().setBlockCacheKeys(List.of(101L));
+        publish("10.0.0.2", 8080);
+        var first = registry.get(RoleType.PREFILL, "10.0.0.1:8080@0");
+        var second = registry.get(RoleType.PREFILL, "10.0.0.2:8080@0");
+        StrategyTestSupport.setCacheStatus(first.getStatus(), 16L, 1_000_000L);
+        StrategyTestSupport.setCacheStatus(second.getStatus(), secondBlockSize, 1_000_000L);
+        try (var selected = select()) {
+            assertNotNull(selected);
+        }
+        if (secondBlockSize == 16L) {
+            var query = ArgumentCaptor.forClass(CacheMatchQuery.class);
+            verify(cache).findMatchingEngines(query.capture());
+            assertEquals(16L, query.getValue().blockSize());
+        } else {
+            verify(cache, org.mockito.Mockito.never()).findMatchingEngines(any());
+        }
     }
 
     @AfterEach
@@ -382,7 +406,7 @@ class CostBasedPrefillSelectionMetricTest {
                     var result = strategy.select(context, RoleType.PREFILL, null);
                     assertEquals(PlacementResult.Status.BLOCKED, result.status());
                     assertEquals(
-                            StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
+                            StrategyErrorType.PRIORITY_ADMISSION_REJECTED.getErrorCode(),
                             result.failure().getCode());
                 }
             } else {

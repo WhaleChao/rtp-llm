@@ -217,6 +217,9 @@ public class EngineHealthReporter {
                 PREFILL_SELECTED_ESTIMATED_TTFT_MS, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
         this.monitor.register(
                 PREFILL_SELECTED_EXECUTION_TIME_MS, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
+        this.monitor.register(
+                PREFILL_HOTSPOT_DECISION, FlexMetricType.QPS, FlexPriorityType.PRECISE);
+        monitor.register(CACHE_MATCH_SELECTED_SOURCE_QPS, FlexMetricType.QPS);
 
         this.monitor.register(ZK_MASTER_NODE, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
         this.monitor.register(ZK_MASTER_EVENT, FlexMetricType.GAUGE, FlexPriorityType.PRECISE);
@@ -795,6 +798,36 @@ public class EngineHealthReporter {
                 FORWARD_TO_MASTER_RESULT, FlexMetricTags.of("type", type, "code", code), 1.0);
     }
 
+    public void reportPrefillHotspotDecision(String sourceIp, String status, String reason) {
+        try {
+            monitor.report(
+                    PREFILL_HOTSPOT_DECISION,
+                    FlexMetricTags.ofEngine(sourceIp, "status", status, "reason", reason),
+                    1.0);
+        } catch (RuntimeException failure) {
+            logger.debug(
+                    "Hotspot decision metric failed for source {} and status {}",
+                    sourceIp,
+                    status,
+                    failure);
+        }
+    }
+
+    public void reportKvcmSelectedTokens(
+            RoleType role, String address, long local, long global, long input) {
+        var tags = FlexMetricTags.ofEngine(address, "role", role.name());
+        monitor.report(KVCM_SELECTED_LOCAL_TOKENS, tags, local);
+        monitor.report(KVCM_SELECTED_GLOBAL_TOKENS, tags, global);
+        monitor.report(KVCM_SELECTED_INPUT_TOKENS, tags, input);
+    }
+
+    public void reportSelectedCacheSource(RoleType role, String source) {
+        monitor.report(
+                CACHE_MATCH_SELECTED_SOURCE_QPS,
+                FlexMetricTags.of("role", role.name(), "source", source),
+                1);
+    }
+
     @Scheduled(fixedRate = 2000)
     private void reportEngineMetric() {
         FlexMetricTags tags = FlexMetricTags.of();
@@ -928,48 +961,5 @@ public class EngineHealthReporter {
                 org.flexlb.constant.MetricConstant.ENGINE_BALANCING_EVENT_LOOP_GROUP_INFO,
                 FlexMetricTags.of(metricMap),
                 totalPendingTask);
-    }
-
-public void reportPrefillHotspotDecision(String sourceIp, String status, String reason) {
-        try {
-            monitor.report(PREFILL_HOTSPOT_DECISION, FlexMetricTags.ofEngine(sourceIp,
-                    "status", status, "reason", reason), 1.0);
-        } catch (RuntimeException failure) {
-            logger.debug("Hotspot decision metric failed for source {} and status {}", sourceIp, status, failure);
-        }
-    }
-
-public void reportKvcmSelectedTokens(RoleType role, String address, long local, long global, long input) {
-        var tags = FlexMetricTags.ofEngine(address, "role", role.name());
-        monitor.report(KVCM_SELECTED_LOCAL_TOKENS, tags, local);
-        monitor.report(KVCM_SELECTED_GLOBAL_TOKENS, tags, global);
-        monitor.report(KVCM_SELECTED_INPUT_TOKENS, tags, input);
-    }
-
-public void reportSelectedCacheSource(RoleType role, String source) {
-        monitor.report(CACHE_MATCH_SELECTED_SOURCE_QPS, FlexMetricTags.of("role", role.name(), "source", source), 1);
-    }
-
-private void reportKvCapacity(String modelName,
-                                  WorkerStatus.TopologySnapshot topology,
-                                  WorkerStatus.EngineObservation status) {
-        long totalKvCacheTokens = status.totalKvCacheTokens();
-        long availableKvCacheTokens = status.availableKvCacheTokens();
-        long usedKvCacheTokens = totalKvCacheTokens - availableKvCacheTokens;
-
-        FlexMetricTags kvCacheMetricTags = FlexMetricTags.of(
-                "model", modelName,
-                "engineIp", topology.ip(),
-                "role", status.role().name());
-
-        monitor.report(CACHE_USED_KV_CACHE_TOKENS, kvCacheMetricTags, usedKvCacheTokens);
-        monitor.report(CACHE_AVAILABLE_KV_CACHE_TOKENS, kvCacheMetricTags, availableKvCacheTokens);
-        monitor.report(CACHE_TOTAL_KV_CACHE_TOKENS,
-                FlexMetricTags.of("model", modelName, "role", status.role().name()),
-                totalKvCacheTokens);
-        if (totalKvCacheTokens > 0) {
-            double usedRatio = (usedKvCacheTokens * 1.0 / totalKvCacheTokens) * 100;
-            monitor.report(CACHE_USED_KV_CACHE_RATIO, kvCacheMetricTags, usedRatio);
-        }
     }
 }

@@ -35,6 +35,9 @@ public class EngineSyncRunner implements Runnable {
 
     private static final Logger logger = LoggerFactory.getLogger("syncLogger");
 
+    /** Decode engines only need cache metadata once per second. */
+    private static final long DECODE_CACHE_METADATA_INTERVAL_MS = 1_000L;
+
     private final String modelName;
 
     private final WorkerDirectory workerDirectory;
@@ -194,7 +197,7 @@ public class EngineSyncRunner implements Runnable {
                 WorkerStatus workerStatus = entry.getValue();
                 String ipPort = entry.getKey();
                 if (!latestValidIpPorts.contains(ipPort)) {
-                    retireMissingGenerationIfExpired(ipPort, workerStatus);
+                    retireMissingGeneration(ipPort, workerStatus);
                 }
             }
             if (latestEngineWorkerList.isEmpty()) {
@@ -346,6 +349,14 @@ public class EngineSyncRunner implements Runnable {
     }
 
     private boolean shouldPollCache() {
+        if (roleType == RoleType.DECODE) {
+            long intervalCycles =
+                    Math.max(
+                            1L + (DECODE_CACHE_METADATA_INTERVAL_MS - 1L)
+                                    / syncEngineStatusInterval,
+                            1L);
+            return syncCycleId % intervalCycles == 0L;
+        }
         if (kvcmEnabled) {
             return false;
         }
@@ -405,7 +416,11 @@ public class EngineSyncRunner implements Runnable {
                     "Skip status check for worker: {}, previous request in progress", workerIpPort);
         }
 
-        WorkerStatus.PollLease cachePollLease = pollCache ? workerStatus.tryBeginCachePoll() : null;
+        boolean cacheMetadataMissing =
+                roleType == RoleType.DECODE && workerStatus.getCacheStatus() == null;
+        boolean pollWorkerCache = pollCache || cacheMetadataMissing;
+        WorkerStatus.PollLease cachePollLease =
+                pollWorkerCache ? workerStatus.tryBeginCachePoll() : null;
         if (cachePollLease != null) {
             boolean handedOff = false;
             try {
@@ -568,7 +583,7 @@ public class EngineSyncRunner implements Runnable {
         return discovered;
     }
 
-    private void retireMissingGenerationIfExpired(String workerIpPort, WorkerStatus workerStatus) {
+    private void retireMissingGeneration(String workerIpPort, WorkerStatus workerStatus) {
         EndpointRegistry.DetachedGeneration endpointToRetire = null;
         RoleType generationRole = null;
         boolean retirementStarted = false;
@@ -580,10 +595,6 @@ public class EngineSyncRunner implements Runnable {
                 return;
             }
             if (!workerStatus.isActiveGeneration()) {
-                return;
-            }
-            if (!workerStatus.tryClaimHealthRetirement(
-                    System.nanoTime() / 1000, statusStaleAfterUs)) {
                 return;
             }
 
@@ -611,6 +622,4 @@ public class EngineSyncRunner implements Runnable {
                     workerStatus.getGenerationId());
         }
     }
-
-private static final long DECODE_CACHE_METADATA_INTERVAL_MS = 1_000L;
 }

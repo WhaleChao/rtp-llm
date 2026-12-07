@@ -239,17 +239,32 @@ class VitCacheDirectoryTest {
     }
 
     @Test
-    void cacheAffinityUsesZeroLoadForMissingAndStaleSamples() {
+    void cacheAffinityPrefersKnownLoadAndHonorsSampleAge() {
         snapshot(a, "a1", "x");
         var route = context("x");
-        long staleNanos = System.nanoTime() - TimeUnit.SECONDS.toNanos(2);
-        a.recordVitLoad(OptionalLong.of(100), a.vitRoutedInputs(), staleNanos);
         assertEquals(a.getIp(), selector.select(route, null).getServerIp());
-
-        recordLoad(b, 0);
-        assertEquals(a.getIp(), selector.select(route, null).getServerIp());
-
         recordLoad(b, 100);
+        assertEquals(b.getIp(), selector.select(route, null).getServerIp());
+
+        a.recordVitLoad(OptionalLong.of(100), a.vitRoutedInputs(), System.nanoTime() - TimeUnit.SECONDS.toNanos(2));
+        assertEquals(a.getIp(), selector.select(route, null).getServerIp());
+        route.getConfig().getRouter().getRoles().getVit().setLoadMaxAgeMs(1_000L);
+        assertEquals(b.getIp(), selector.select(route, null).getServerIp());
+    }
+
+    @Test
+    void loadOnlyRouteRetainsColdPlacementForLaterAffinity() {
+        recordLoad(a, 0);
+        recordLoad(b, 2);
+        var route = context("cold");
+        var vit = route.getConfig().getRouter().getRoles().getVit();
+        vit.setCacheAffinityEnabled(false);
+        route.getRequest().setVitRouteOnly(true);
+        assertEquals(a.getIp(), selector.select(route, null).getServerIp());
+
+        recordLoad(a, 30);
+        recordLoad(b, 0);
+        vit.setCacheAffinityEnabled(true);
         assertEquals(a.getIp(), selector.select(route, null).getServerIp());
     }
 

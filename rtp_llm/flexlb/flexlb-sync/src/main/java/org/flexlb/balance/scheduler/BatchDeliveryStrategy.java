@@ -17,7 +17,6 @@ import org.flexlb.balance.projection.WorkSnapshot;
 import org.flexlb.balance.scheduler.RequestSlot.DeliveryClaim;
 import org.flexlb.constant.GrpcConstants;
 import org.flexlb.dao.BalanceContext;
-import org.flexlb.engine.grpc.EngineRpcService;
 
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
@@ -162,7 +161,7 @@ public final class BatchDeliveryStrategy implements DeliveryStrategy {
             return true;
         }
         try {
-            var input = EngineRpcService.GenerateInputPB.parseFrom(generateInput);
+            var input = GenerateInputPayload.parseMetadata(generateInput);
             var generation = input.getGenerateConfig();
             return input.getMultimodalInputsCount() > 0
                     || input.hasV41Inputs()
@@ -199,7 +198,7 @@ public final class BatchDeliveryStrategy implements DeliveryStrategy {
         try {
             for (int index = 0; index < candidates.size(); index++) {
                 ScheduledRequest item = candidates.get(index);
-                if (requiresClientRoute(item.ctx())) {
+                if (index > 0 && requiresClientRoute(item.ctx())) {
                     break;
                 }
                 long itemBytes = item.batchPayloadSizeUpperBound();

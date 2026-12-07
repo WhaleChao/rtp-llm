@@ -1,5 +1,7 @@
 package org.flexlb.engine.grpc.client;
 
+import org.flexlb.kvcm.grpc.StorageType;
+import org.junit.jupiter.params.provider.CsvSource;
 import com.google.protobuf.UnknownFieldSet;
 import io.grpc.Deadline;
 import org.flexlb.config.CacheMatchConfiguration;
@@ -53,7 +55,6 @@ import static org.flexlb.kvcm.grpc.StorageType.ST_TAIRMEMPOOL;
 
 import static org.flexlb.kvcm.grpc.StorageType.ST_EVENT_REPORT_L2;
 
-import org.junit.jupiter.params.provider.ValueSource;
 
 import org.junit.jupiter.params.ParameterizedTest;
 
@@ -767,10 +768,11 @@ class KvcmGrpcClientTest {
     }
 
 @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void selectsRemoteBackendsForDefaultAndLocalOnlyQueries(boolean localOnly) throws Exception {
+    @CsvSource({"false,false", "true,false", "false,true"})
+    void selectsWireFormatForRemoteLocalOnlyAndLegacyP2p(boolean localOnly, boolean legacyP2p) throws Exception {
         CacheMatchConfiguration configuration = mock(CacheMatchConfiguration.class);
         KvcmCacheMatchingConfig runtimeConfig = new KvcmCacheMatchingConfig();
+        runtimeConfig.setEnableP2p(legacyP2p);
         if (localOnly) {
             runtimeConfig.setTopKHostCount(0);
             runtimeConfig.setBackendTypes(List.of(BackendType.ST_EVENT_REPORT_L2));
@@ -806,7 +808,10 @@ class KvcmGrpcClientTest {
         verify(metaServiceClient)
                 .getHostCacheState(any(), sentRequest.capture(), any(Deadline.class));
         assertEquals(localOnly ? 0 : 3, sentRequest.getValue().getGlobalKvsHostCount());
-        assertEquals(localOnly ? List.of() : List.of(ST_TAIRMEMPOOL),
+        assertEquals(legacyP2p, sentRequest.getValue().getEnableP2P());
+        // The legacy bool occupies tag 8. New masters decode that varint as enum value 1.
+        assertEquals(legacyP2p ? List.of(StorageType.ST_3FS)
+                        : localOnly ? List.of() : List.of(ST_TAIRMEMPOOL),
                 org.flexlb.kvcm.grpc.BackendFilters.parseFrom(sentRequest.getValue().toByteArray()).getBackendTypesList());
         assertTrue(sentRequest.getValue().getMediumList().isEmpty());
     }

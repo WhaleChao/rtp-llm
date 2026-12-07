@@ -102,7 +102,11 @@ class RequestSchedulerTest {
         context.getRequest().setNumBeams(generation.getNumBeams());
         var future = new CompletableFuture<Response>();
         when(lifecycle.register(context)).thenReturn(future);
+        when(lifecycle.claimAdmissionHandle(context.getRequestId(), future))
+                .thenReturn(mock(RequestSlot.AdmissionHandle.class));
         when(router.select(context))
+                .thenReturn(PlacementResult.blocked(new PlacementKey(RoleType.PREFILL, null)));
+        when(router.select(context, null))
                 .thenReturn(PlacementResult.blocked(new PlacementKey(RoleType.PREFILL, null)));
         var scheduler =
                 new RequestScheduler(

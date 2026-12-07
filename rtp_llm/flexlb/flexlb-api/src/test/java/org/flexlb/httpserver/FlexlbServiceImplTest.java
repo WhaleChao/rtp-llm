@@ -1,5 +1,6 @@
 package org.flexlb.httpserver;
 
+import org.flexlb.config.KvcmCacheMatchingConfig;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.google.protobuf.ByteString;
@@ -2373,6 +2374,34 @@ class FlexlbServiceImplTest {
         assertEquals(
                 StrategyErrorType.INVALID_REQUEST.getErrorCode(), response.getValue().getCode());
         verify(routeService, never()).route(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0L, -4L})
+    void kvcmScheduleAllowsOmittedBlockSizeAndRejectsNegativeSize(long size) {
+        var config = routingConfig();
+        config.setCacheMatching(new KvcmCacheMatchingConfig());
+        when(configService.loadBalanceConfig()).thenReturn(config);
+        when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(false);
+        if (size == 0L) {
+            when(routeService.route(any())).thenReturn(CompletableFuture.completedFuture(
+                    Response.buildErrorResponse(StrategyErrorType.RESOURCE_EXHAUSTED, "test")));
+        }
+        var request = FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
+                .setRequestIdStr("kvcm-keys").addBlockCacheKeys(101L);
+        if (size != 0L) { request.setCacheKeyBlockSize(size); }
+        StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer = mock(StreamObserver.class);
+        service.schedule(request.build(), observer);
+        if (size == 0L) {
+            ArgumentCaptor<BalanceContext> context = ArgumentCaptor.forClass(BalanceContext.class);
+            verify(routeService).route(context.capture());
+            assertEquals(List.of(101L), context.getValue().getRequest().getBlockCacheKeys());
+        } else {
+            verify(routeService, never()).route(any());
+            var response = ArgumentCaptor.forClass(FlexlbScheduleProtocol.FlexlbScheduleResponsePB.class);
+            verify(observer).onNext(response.capture());
+            assertEquals(StrategyErrorType.INVALID_REQUEST.getErrorCode(), response.getValue().getCode());
+        }
     }
 
     @Test

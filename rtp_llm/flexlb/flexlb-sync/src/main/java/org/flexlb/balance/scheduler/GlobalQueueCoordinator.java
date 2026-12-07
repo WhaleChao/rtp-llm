@@ -55,6 +55,7 @@ import org.flexlb.balance.endpoint.PrefillEndpoint;
  */
 final class GlobalQueueCoordinator implements AutoCloseable {
     private static final int MIN_PLANNER_THREADS = 1;
+    private static final int INITIAL_PLANNER_WINDOW = 8;
 
     private final DefaultRouter router;
     private final BatchSchedulerReporter reporter;
@@ -80,6 +81,11 @@ final class GlobalQueueCoordinator implements AutoCloseable {
     private final Set<GlobalQueueEntry> inFlight =
             Collections.newSetFromMap(new IdentityHashMap<>());
     private final ArrayDeque<Plan> completedPlans = new ArrayDeque<>();
+    // Decision-thread adaptive concurrency window: halves on AdmissionVersion REPLAN
+    // conflicts and recovers additively (or doubles during slow-start) up to plannerCount.
+    private int activePlannerLimit;
+    private int conflictFreeCommits;
+    private boolean conflictObserved;
 
     /** Published by the decision thread; timeout readers never acquire the queue lock. */
     private volatile Map<String, Object> waitDiagnostics = Map.of("cause", "waiting for placement");
@@ -124,6 +130,7 @@ final class GlobalQueueCoordinator implements AutoCloseable {
         this.plannerCount = Math.max(MIN_PLANNER_THREADS,
                 checkedConfig.loadBalanceConfig().getInternalRuntime()
                         .getQueuePlannerThreads());
+        this.activePlannerLimit = Math.min(this.plannerCount, INITIAL_PLANNER_WINDOW);
         this.planners = Executors.newFixedThreadPool(this.plannerCount, plannerFactory);
         this.decisionThread = new Thread(this::runDecisionLoop,
                 "flexlb-global-decision");
@@ -169,8 +176,12 @@ final class GlobalQueueCoordinator implements AutoCloseable {
                 Thread.currentThread().interrupt();
             }
         }
+        if (shedding != null) {
+            shedding.close();
+        }
         awaitPlannerTermination();
         if (queuedMigration != null) {
+            queuedMigration.shutdown();
             try {
                 queuedMigration.awaitTermination(decisionThreadJoinTimeoutMs(), TimeUnit.MILLISECONDS);
             } catch (InterruptedException interruption) {
@@ -259,9 +270,12 @@ final class GlobalQueueCoordinator implements AutoCloseable {
     }
 
     private void completeRequest(GlobalQueueEntry entry) {
+        registered.remove(entry.future, entry);
+        if (entry.removed) {
+            return;
+        }
         lock.lock();
         try {
-            registered.remove(entry.future, entry);
             removeRequestUnderLock(entry);
         } finally {
             lock.unlock();
@@ -290,7 +304,15 @@ final class GlobalQueueCoordinator implements AutoCloseable {
                 for (Plan completed : drainCompletedPlans()) {
                     processCompletedPlan(completed);
                 }
-                claimPlanningSlots().forEach(this::submitPlan);
+                if (activePlannerLimit == 1) {
+                    GlobalQueueEntry inline = claimSingleInlineSlot();
+                    if (inline != null) {
+                        processCompletedPlan(planInline(inline));
+                        continue;
+                    }
+                } else {
+                    claimPlanningSlots().forEach(this::submitPlan);
+                }
                 awaitIfNoWork();
             }
         } finally {
@@ -310,6 +332,23 @@ final class GlobalQueueCoordinator implements AutoCloseable {
         try {
             if (!closed.get()) {
                 Outcome outcome = commit(plan);
+                if (outcome == Outcome.REPLAN) {
+                    conflictObserved = true;
+                    activePlannerLimit = Math.max(MIN_PLANNER_THREADS, activePlannerLimit / 2);
+                    conflictFreeCommits = 0;
+                } else if (outcome == Outcome.DONE && activePlannerLimit < plannerCount) {
+                    int recoveryThreshold =
+                            conflictObserved
+                                    ? Math.max(32, activePlannerLimit * 8)
+                                    : activePlannerLimit;
+                    if (++conflictFreeCommits >= recoveryThreshold) {
+                        activePlannerLimit =
+                                conflictObserved
+                                        ? activePlannerLimit + 1
+                                        : Math.min(plannerCount, activePlannerLimit * 2);
+                        conflictFreeCommits = 0;
+                    }
+                }
                 retry = outcome == Outcome.REPLAN || (outcome == Outcome.BLOCKED && !park(plan));
             }
         } catch (Throwable failure) {
@@ -503,11 +542,37 @@ final class GlobalQueueCoordinator implements AutoCloseable {
         }
     }
 
+    private GlobalQueueEntry claimSingleInlineSlot() {
+        lock.lock();
+        try {
+            if (closed.get() || !inFlight.isEmpty() || !completedPlans.isEmpty()) {
+                return null;
+            }
+            List<GlobalQueueEntry> candidates = planningCandidates(1);
+            if (candidates.isEmpty()) {
+                return null;
+            }
+            GlobalQueueEntry entry = candidates.get(0);
+            inFlight.add(entry);
+            return entry;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private Plan planInline(GlobalQueueEntry entry) {
+        try {
+            return plan(entry);
+        } catch (Throwable failure) {
+            return Plan.failure(entry, failure, availability.sequence());
+        }
+    }
+
     private List<GlobalQueueEntry> claimPlanningSlots() {
         lock.lock();
         try {
-            int slots = plannerCount - inFlight.size();
-            if (closed.get() || slots == 0) {
+            int slots = activePlannerLimit - inFlight.size();
+            if (closed.get() || slots <= 0) {
                 return List.of();
             }
             List<GlobalQueueEntry> candidates = planningCandidates(slots);
@@ -545,7 +610,7 @@ final class GlobalQueueCoordinator implements AutoCloseable {
             // Check under the same lock as arrivals and result publication: a signal
             // between processing and this check must not leave completed work asleep.
             if (closed.get() || !completedPlans.isEmpty()) { return; }
-            if (inFlight.size() < plannerCount && (orderedQueue.hasUnscannedRequests()
+            if (inFlight.size() < activePlannerLimit && (orderedQueue.hasUnscannedRequests()
                     || waitingRequests.hasReadyRequests())) { return; }
             changed.await();
         } catch (InterruptedException interruption) {

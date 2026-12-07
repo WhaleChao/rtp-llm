@@ -264,6 +264,28 @@ class GenerateInputPayloadTest {
                 GenerateInputPB.parseFrom(prepared.toWireBuilder().build().toByteString()));
     }
 
+    @Test
+    void parseMetadataPreservesRoutingFlagsWithoutDecodingTokens() throws Exception {
+        var original =
+                GenerateInputPB.newBuilder()
+                        .setRequestId(88L)
+                        .addAllTokenIds(Arrays.asList(1, 2, 3, 4, 5, 6, 7, 8))
+                        .setGenerateConfig(
+                                EngineRpcService.GenerateConfigPB.newBuilder()
+                                        .setCanUsePdSeparation(false)
+                                        .setMaxNewTokens(64))
+                        .addMultimodalInputs(
+                                EngineRpcService.MultimodalInputPB.newBuilder()
+                                        .setMultimodalUrl("http://example/img.png"))
+                        .build();
+        var metadata = GenerateInputPayload.parseMetadata(original.toByteString());
+        assertEquals(0, metadata.getTokenIdsCount());
+        assertEquals(88L, metadata.getRequestId());
+        assertEquals(1, metadata.getMultimodalInputsCount());
+        assertEquals(64, metadata.getGenerateConfig().getMaxNewTokens());
+        assertEquals(false, metadata.getGenerateConfig().getCanUsePdSeparation());
+    }
+
     private static ByteString packed(int... tokens) throws IOException {
         var bytes = ByteString.newOutput();
         var output = CodedOutputStream.newInstance(bytes);

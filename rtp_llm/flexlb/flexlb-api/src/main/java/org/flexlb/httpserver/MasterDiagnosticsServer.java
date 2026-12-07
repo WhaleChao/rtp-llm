@@ -204,10 +204,11 @@ public class MasterDiagnosticsServer {
         row.put("running_query_len", engine.runningQueryLen());
         row.put("available_kv_cache_tokens", engine.availableKvCacheTokens());
         row.put("total_kv_cache_tokens", engine.totalKvCacheTokens());
-        row.put("last_reported_alive", poll.lastSuccessfulPollUs() == 0L ? null : poll.reportedAlive());
-        row.put("poll_response_age_ms", age(nowUs, poll.lastSuccessfulPollUs()));
+        long lastPollResponseUs = status.lastSuccessfulPollResponseUs();
+        row.put("last_reported_alive", lastPollResponseUs == 0L ? null : poll.reportedAlive());
+        row.put("poll_response_age_ms", age(nowUs, lastPollResponseUs));
         row.put("consecutive_transport_failures", poll.consecutiveTransportFailures());
-        row.put("healthy", status.hasFreshSchedulingStatus(nowUs));
+        row.put("healthy", lastPollResponseUs > 0L && poll.reportedAlive() && status.hasFreshSchedulingStatus(nowUs));
         row.put("applied_status_version", cursor.statusVersion() < 0L
                 ? null : Long.toString(cursor.statusVersion()));
         row.put("applied_latest_finished_task_version", cursor.latestFinishedTaskVersion() < 0L

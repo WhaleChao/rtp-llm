@@ -163,10 +163,7 @@ public class CostBasedPrefillStrategy {
             }
             workerCount++;
             observedRequestCount += endpoint.observedRequestCount();
-            AdmissionRejectReason workerReason =
-                    discovery.directCapacityBlocked()
-                            ? AdmissionRejectReason.RESOURCE_EXHAUSTED
-                            : endpoint.admissionRejectReason(priority);
+            AdmissionRejectReason workerReason = endpoint.admissionRejectReason(priority);
             if (reason == null) {
                 reason = workerReason;
             } else if (reason == AdmissionRejectReason.UNSPECIFIED
@@ -261,8 +258,9 @@ public class CostBasedPrefillStrategy {
                             delivery,
                             planningAtMs);
             String admissionBlock = null;
-            if (!balanceContext.getConfig().isBatchDispatch()
+            if (balanceContext.getConfig().isQueue()
                     && (projection.state() == RouteProjection.Candidate.State.BLOCKED
+                            || projection.state() == RouteProjection.Candidate.State.UNAVAILABLE
                             || projection.blockerRole() != null)) {
                 long totalKv = ep.getStatus().getTotalKvCacheTokens();
                 if (totalKv <= 0L || request.getSeqLen() <= totalKv) {
@@ -401,8 +399,6 @@ public class CostBasedPrefillStrategy {
         var config = context.getConfig();
         boolean nonBatch = !config.isBatchDispatch();
         boolean canWaitForCapacity = nonBatch && config.isQueue();
-        boolean directNonBatch = nonBatch && config.isDirect();
-        boolean directCapacityBlocked = false;
         long nowUs = System.nanoTime() / 1000;
         for (EndpointRegistry.PrefillRoutingEntry entry : directory) {
             PrefillEndpoint endpoint = entry.endpoint();
@@ -416,20 +412,27 @@ public class CostBasedPrefillStrategy {
             fleet.add(entry);
             if (canWaitForCapacity || endpoint.canAcceptRequest()) {
                 matching.add(entry);
-            } else if (directNonBatch) {
-                directCapacityBlocked = true;
             }
         }
-        return new EndpointDiscovery(fleet, matching, registered, directCapacityBlocked);
+        return new EndpointDiscovery(fleet, matching, registered);
     }
 
     private CacheMatchResult getCacheMatchResult(
-            BalanceContext balanceContext, RoleType roleType, String group) {
+            BalanceContext balanceContext, RoleType roleType, String group,
+            List<EndpointRegistry.PrefillRoutingEntry> candidates) {
         Request request = balanceContext.getRequest();
         long blockSize =
                 request.getBlockSize() > 0L
                         ? request.getBlockSize()
                         : request.getCacheKeyBlockSize();
+        if (blockSize == 0 && balanceContext.getConfig().isKvcmCacheMatching()
+                && request.getBlockCacheKeys() != null && !request.getBlockCacheKeys().isEmpty()) {
+            blockSize = commonWorkerBlockSize(candidates);
+            if (blockSize == 0) {
+                balanceContext.recordCacheQuery(CacheMatchSource.NONE.name(), 0L);
+                return CacheMatchResult.empty(CacheMatchSource.NONE);
+            }
+        }
         CacheMatchResult result =
                 cacheAwareService.findMatchingEngines(
                         new CacheMatchQuery(
@@ -446,6 +449,20 @@ public class CostBasedPrefillStrategy {
                 result == null ? CacheMatchResult.empty(CacheMatchSource.LOCAL_SYNC) : result;
         balanceContext.recordCacheQuery(observed.source().name(), observed.queryTimeUs());
         return observed;
+    }
+
+    private static long commonWorkerBlockSize(List<EndpointRegistry.PrefillRoutingEntry> candidates) {
+        long blockSize = 0L;
+        for (var candidate : candidates) {
+            long observed = candidate.endpoint().getStatus().committedEngineObservation().blockSize();
+            if (observed > 0L) {
+                if (blockSize != 0L && blockSize != observed) {
+                    return 0L;
+                }
+                blockSize = observed;
+            }
+        }
+        return blockSize;
     }
 
     private void reportCacheHitMetrics(
@@ -544,8 +561,7 @@ public class CostBasedPrefillStrategy {
     private record EndpointDiscovery(
             List<EndpointRegistry.PrefillRoutingEntry> directory,
             List<EndpointRegistry.PrefillRoutingEntry> candidates,
-            int registeredCount,
-            boolean directCapacityBlocked) {
+            int registeredCount) {
 
         private EndpointDiscovery {
             candidates = java.util.Objects.requireNonNull(candidates, "candidates");
@@ -607,7 +623,7 @@ public PrefillQueueShedding.Estimate estimateQueuedWork(
         }
         Request request = balanceContext.getRequest();
         long seqLen = Math.max(0L, request.getSeqLen());
-        CacheMatchResult cacheMatchResults = getCacheMatchResult(balanceContext, roleType, group);
+        CacheMatchResult cacheMatchResults = getCacheMatchResult(balanceContext, roleType, group, discovery.candidates());
         long bestHit = 0L;
         long bestWorkMs = -1L;
         for (EndpointRegistry.PrefillRoutingEntry routingEntry : discovery.candidates()) {
@@ -642,7 +658,7 @@ public boolean hasBetterResidentPrefix(BalanceContext context, RoleType role, St
         if (request.getBlockCacheKeys() == null || request.getBlockCacheKeys().isEmpty()) { return false; }
         EndpointDiscovery discovery = discoverEndpoints(role, group);
         if (discovery.candidates().size() < 2 || discovery.directory().isEmpty()) { return false; }
-        var matches = getCacheMatchResult(context, role, group);
+        var matches = getCacheMatchResult(context, role, group, discovery.candidates());
         long current = calculateCacheMatch(provisional, matches, request, context.getConfig()).routingHitTokens();
         for (var candidate : discovery.candidates()) {
             if (candidate.endpoint() != provisional && calculateCacheMatch(candidate.endpoint(), matches, request, context.getConfig()).routingHitTokens() > current) {
@@ -708,8 +724,10 @@ private PlacementResult<SelectedRole, PlacementKey> registerChoice(
                     if (pin == null && config.isQueue() && config.isBatchDispatch()
                             && status.isSchedulingStatusStale(System.nanoTime() / 1000)
                             && workerDirectory.exactEndpoint(role, address, status) == endpoint) {
+                        context.recordSelectionReason(role, "STATUS_STALE");
                         return PlacementResult.blocked(PlacementKey.exact(role, status.getGroup(), address));
                     }
+                    context.recordSelectionReason(role, "ENDPOINT_GENERATION_CHANGED");
                     return PlacementResult.blocked(new PlacementKey(role, group));
                 }
                 if (migrationSource != null && (endpoint.engineQueueAdmissionBlocked()
@@ -767,8 +785,18 @@ private PlacementResult<SelectedRole, PlacementKey> registerChoice(
                                         selectedMatch == null ? 0 : CacheMatchResult.matchedTokens(selectedMatch.globalMatchBlocks(), matches.blockSize(), seqLen), seqLen);
                             }
                             context.recordCacheSelection(role, endpoint.getIp(), hit);
-                            context.recordSelectionReason(role, choice.reason());
-                            recordDecision(context, role, group, pool.size(), candidates, index, choice.reason(), Map.of());
+                            String selectionReason =
+                                    choice.reason() == null ? "COST_BASED" : choice.reason();
+                            context.recordSelectionReason(role, selectionReason);
+                            recordDecision(
+                                    context,
+                                    role,
+                                    group,
+                                    pool.size(),
+                                    candidates,
+                                    index,
+                                    selectionReason,
+                                    Map.of());
                         } catch (RuntimeException metricFailure) {
                             Logger.debug("Failed to report selected cache source for {}", address, metricFailure);
                         }
@@ -802,10 +830,10 @@ private PlacementResult<SelectedRole, PlacementKey> select(BalanceContext balanc
                 discovery.candidates(), release).hasQueuedMigrationReceiver(migrationSource, discovery.candidates()))) {
             return PlacementResult.blocked(new PlacementKey(roleType, group));
         }
-        CacheMatchResult cacheMatchResults = getCacheMatchResult(balanceContext, roleType, group);
         if (discovery.candidates().isEmpty()) {
             return classifyAdmissionFailure(discovery, balanceContext.getPriority(), roleType, group);
         }
+        CacheMatchResult cacheMatchResults = getCacheMatchResult(balanceContext, roleType, group, discovery.candidates());
         return AdmissionVersion.retryConflicts(() -> {
             Map<String, Integer> rejections = new java.util.HashMap<>();
             Map<RoleType, Integer> blockers = new EnumMap<>(RoleType.class);
@@ -903,7 +931,7 @@ private EndpointDiscovery discoverEndpoints(
             }
             matching.add(entry);
         }
-        return new EndpointDiscovery(directory, matching, matching.size(), false);
+        return new EndpointDiscovery(directory, matching, matching.size());
     }
 
 private static Response admissionFailure(PrefillEndpoint endpoint, int priority) {

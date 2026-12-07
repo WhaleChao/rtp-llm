@@ -2771,6 +2771,12 @@ public long pendingTokenWork() {
 
 public PrefillTokenWorkload.Reservation tryPlanTokenWork(
             long expectedVersion, long tokens, long durationMs) {
+        if (tokens < 0 || durationMs < 0) {
+            throw new IllegalArgumentException("negative planned work");
+        }
+        if (!tokenWorkload.acceptsVersion(expectedVersion)) {
+            return null;
+        }
         lock.lock();
         try {
             return tokenWorkload.tryPlan(expectedVersion, tokens, durationMs);
@@ -2780,12 +2786,7 @@ public PrefillTokenWorkload.Reservation tryPlanTokenWork(
     }
 
 public PrefillTokenWorkload.Snapshot tokenWorkloadSnapshot() {
-        lock.lock();
-        try {
-            return tokenWorkload.snapshot();
-        } finally {
-            lock.unlock();
-        }
+        return tokenWorkload.snapshot();
     }
 
 private void observeRoutePhaseUnderLock(RequestEntry entry, Phase phase, long nowMs) {

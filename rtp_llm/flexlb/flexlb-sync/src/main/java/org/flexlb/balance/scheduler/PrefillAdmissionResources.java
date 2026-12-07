@@ -20,11 +20,11 @@ import java.util.Objects;
  * post-commit cleanup state machine.</p>
  */
 final class PrefillAdmissionResources {
-     static final RouteProjection.AdmissionBlockSemantics DECODE_BLOCK =
+    static final RouteProjection.AdmissionBlockSemantics DECODE_BLOCK =
             new RouteProjection.AdmissionBlockSemantics(
                     "DELIVERY_CAPACITY_DECODE_ENGINE",
-                    RouteProjection.AfterProbeAdmission.UNAVAILABLE,
-                    "DECODE_CAPACITY_SCOPE_UNKNOWN",
+                    RouteProjection.AfterProbeAdmission.INDEPENDENT,
+                    "",
                     RoleType.DECODE);
 
     private PrefillAdmissionResources() {}
@@ -40,6 +40,9 @@ final class PrefillAdmissionResources {
             var attempt = binding.decodeSelector().tryDispatch(binding, binding.decodeGroup(), item.allowsDecodeEnginePreemption());
             if (!attempt.accepted()) {
                 CapacityBoundary boundary = attempt.boundary();
+                if (boundary == CapacityBoundary.RETRY_PLACEMENT) {
+                    return rejected(boundary);
+                }
                 return rejected(boundary.unavailable()
                         ? CapacityBoundary.unavailable(boundary.availability(), DECODE_BLOCK) : boundary);
             }

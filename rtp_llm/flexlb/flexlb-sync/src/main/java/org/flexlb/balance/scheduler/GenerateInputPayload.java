@@ -7,6 +7,7 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.UnknownFieldSet;
 import com.google.protobuf.WireFormat;
 import org.flexlb.engine.grpc.EngineRpcService.GenerateInputPB;
+import org.flexlb.engine.grpc.RequestId;
 
 import java.io.IOException;
 
@@ -80,6 +81,36 @@ final class GenerateInputPayload {
     }
 
     /**
+     * Parses non-token metadata fields without decoding {@code token_ids}. Callers that only
+     * inspect routing flags avoid scanning token varints on the single-threaded batcher loop; full
+     * token validation still runs in {@link #parse(ByteString)} before dispatch.
+     */
+    static GenerateInputPB parseMetadata(ByteString bytes) throws InvalidProtocolBufferException {
+        try {
+            CodedInputStream input = bytes.newCodedInput();
+            var metadata = GenerateInputPB.newBuilder();
+            int retainedStart = 0;
+            int tagStart = 0;
+            for (int tag; (tag = input.readTag()) != 0; tagStart = input.getTotalBytesRead()) {
+                if (tag == SINGLE_TOKEN || tag == PACKED_TOKENS) {
+                    mergeMetadata(metadata, bytes, retainedStart, tagStart);
+                    input.skipField(tag);
+                    retainedStart = input.getTotalBytesRead();
+                } else if (!input.skipField(tag)) {
+                    input.checkLastTagWas(0);
+                }
+            }
+            input.checkLastTagWas(0);
+            mergeMetadata(metadata, bytes, retainedStart, bytes.size());
+            return metadata.build();
+        } catch (InvalidProtocolBufferException malformed) {
+            throw malformed.setUnfinishedMessage(null);
+        } catch (IOException failure) {
+            throw new InvalidProtocolBufferException(failure);
+        }
+    }
+
+    /**
      * Returns a builder whose token IDs are available after the Engine decodes the wire message.
      */
     GenerateInputPB.Builder toWireBuilder() {
@@ -109,13 +140,14 @@ final class GenerateInputPayload {
 
         private void readPacked(CodedInputStream input, ByteString bytes) throws IOException {
             int length = input.readRawVarint32();
-            int previousLimit = input.pushLimit(length);
-            int start = input.getTotalBytesRead();
-            while (input.getBytesUntilLimit() > 0) {
-                input.readInt32();
+            if (length < 0) {
+                throw new InvalidProtocolBufferException(
+                        "CodedInputStream encountered an embedded string or message which claimed to have negative size.");
             }
-            input.popLimit(previousLimit);
-            ByteString chunk = bytes.substring(start, input.getTotalBytesRead());
+            int start = input.getTotalBytesRead();
+            input.skipRawBytes(length);
+            ByteString chunk = bytes.substring(start, start + length);
+            RequestId.validatePackedVarints(chunk);
             if (packed == null && writer == null) {
                 packed = chunk;
             } else {

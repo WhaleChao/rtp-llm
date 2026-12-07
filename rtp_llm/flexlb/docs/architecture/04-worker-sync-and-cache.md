@@ -48,7 +48,9 @@ NON_BATCH 的仅路由请求和 ENCODER 请求仍保留原始字符串，不需�
   才移除），然后对每个 worker：
   - 提交 `GrpcWorkerStatusRunner`，用 `statusCheckInProgress` CAS 保证**每 worker 同时至多
     一个在途状态检查**；
-  - **仅当 `!kvcmEnabled`** 时提交 `GrpcCacheStatusCheckRunner`（`cacheCheckInProgress` CAS）。
+  - Decode 在缺少缓存元数据时立即提交缓存查询，随后按一秒周期刷新，LOCAL_SYNC 和 KVCM 均如此。其他角色在 LOCAL_SYNC 下按各自周期查询。在途租约保证同一 worker 最多有一个缓存查询。
+
+worker 的过期宽限期从发现时开始。首次状态 RPC 成功前，诊断接口中的最近成功轮询时间和存活上报均为空。
 
 `WorkerAddressService` 按 Endpoint 保存最近一次成功的非空发现快照。查询异常、超过 500ms、
 线程池拒绝任务或返回空列表时保留该快照，已有 worker 继续接受状态探测；首次发现尚无缓存时
@@ -80,7 +82,7 @@ Python VIPServer 同样保留最近一次非空域名缓存，持续空结果不
 gRPC 端口和 worker status 端口。客户端按 `ip:实际RPC端口:serviceType` 复用 channel：
 `GetWorkerStatus` / `GetCacheStatus` 使用 `worker_status_port + i`，`EnqueueBatch` / `Cancel`
 使用共享 frontend gRPC 端口。多引擎的业务 channel 去重，状态 channel 按 engine 端口独立创建。
-KVCM 开启时不创建 `GetCacheStatus` channel。该规则对所有 discovery provider 一致；worker IP
+KVCM 开启时地址更新跳过缓存 channel 的预创建，Decode 元数据首次查询时按需创建该 channel。该规则对所有 discovery provider 一致；worker IP
 完全退出发现集合后关闭其 channel。endpoint 配置不热更新，端口变更依赖进程重启。
 
 worker 地址表示由不可变 `WorkerIdentity` 一次性预计算并保存，调用方不再解析或临时拼接：
@@ -169,7 +171,7 @@ Cache RPC 由独立的池投递，心跳使用原有的状态查询池。两者�
   用候选集过滤 + 首个未命中即淘汰该引擎（早停），返回每引擎的前缀匹配块数。
 - **小表** `EngineLocalView` 按逻辑 worker 保存原生 `long` 键集。
   `calculateDiff` 在专用 ForkJoinPool 上分别计算两组原生增删键，diff 大小回馈动态间隔服务。
-  `workerRegistry.cacheStatus.diffParallelism` 默认 8，Master 启动时读取，有效并行度受 JVM 可见 CPU 数限制。
+  `workerRegistry.cacheStatus.diffParallelism` 默认 16，Master 启动时读取，有效并行度受 JVM 可见 CPU 数限制。
 - `KvCacheManager`：门面——`findMatchingEngines`（候选来自 `WorkerStatusProvider`）、
   `updateEngineCache`（diff 后双表应用）、`removeStaleEngineCaches`、`clear`。
   状态更新与清理按逻辑 worker 串行执行。清理从小表取出该 worker 的键，只删除大表中
@@ -192,11 +194,10 @@ Cache RPC 由独立的池投递，心跳使用原有的状态查询池。两者�
   QT_PREFIX_MATCH / QT_PREFIX_MATCH_WITH_MAMBA），响应 `HostCacheMatch{host_ip_port, local,
 global}`；`global` 是 local、P2P 与远端 pool 来源联合后的前缀命中块数，已包含 `local`。
   请求侧 `medium` 默认空列表（空表示匹配全部介质，取值原样透传给 KVCM）；
-  `globalKvsHostCount` 默认 3，映射到 PB 的 `global_kvs_host_count = 7`（int32），按 local
-  降序取前 N 个逻辑引擎计算远端命中，0 表示只算本地；`enableP2p` 默认 `false`，
-  映射到 PB 的 `enable_p2p = 8`（bool）。PB 与已部署 KVCM 的
-  `alibaba/tair-kvcache@f9196aaff4f0dad3520b9523ae55721eb4955b2f` 保持一致。
-  PB 不再声明 `p2p_host_count`、`p2p_1_fetch`、`p2p_1_total_match`；返回结果只消费 `local/global`。
+  `topKHostCount`（旧名 `globalKvsHostCount`）默认 3，通过字段 7 指定计算远端命中的逻辑引擎数，0 表示仅匹配本地。
+  默认路径在字段 8 以 packed 枚举发送 `backendTypes`，默认 `ST_TAIRMEMPOOL`。显式设置 `enableP2p=true` 选择旧协议，在字段 8 发送布尔值。旧协议路径忽略后端列表。新协议的 master 会把该布尔值解为 `ST_3FS`，因此旧开关仅适用于字段 8 为布尔值的 master。
+  旧协议对应 `alibaba/tair-kvcache@f9196aaff4f0dad3520b9523ae55721eb4955b2f`。两条路径均只读取响应中的 `local/global`。
+  在 KVCM 模式中，调度请求携带 `block_cache_keys` 并省略 `cache_key_block_size` 时，FlexLB 从本轮候选 Prefill 已上报的正块大小推断。已知值一致时使用该值查询，无已知值或已知值冲突时按无缓存命中继续选址。显式负值仍返回参数错误。
   查询失败重试至 `maxQueryRetryCount`。一次主查询及其所有重试共享同一个绝对 gRPC Deadline，
   总等待预算为 `requestTimeoutMs`（默认 500ms），重试不重新增加完整超时；预算耗尽后直接进入
   查询失败/本地兜底路径。主查询仍同步等待应答，异步改造不包含在这一预算限制中。
@@ -260,8 +261,10 @@ hash 不同）和 `querySucceeded`。空匹配是成功结果，查询失败的�
 ## 客户端 block cache keys
 
 - 客户端按目标引擎的哈希算法、block size 和 lookahead 规则计算有序 `block_cache_keys`，
-  通过 Schedule 的 `cache_key_block_size` 提供对应块大小。非空 keys 必须携带正数块大小。
-- Master 不接收原始 `input_ids`，不计算或重算 block hash，也不从 worker 推导请求块大小。
+  通过 Schedule 的 `cache_key_block_size` 提供对应块大小。LOCAL_SYNC 要求带 keys 的请求显式指定正数块大小。
+  在 KVCM 模式下，若客户端省略该字段（proto3 解码为 0），Master 使用同组候选 worker 上报的一致正值。
+  候选上报的正值有冲突或没有可用值时，本次选址按零缓存命中处理。带 keys 的负数块大小会被拒绝。
+- Master 不接收原始 `input_ids`，不计算或重算 block hash。
   未提供 keys 时按零 cache block 路由，支持不足一个完整 block 的请求。
 - `BlockHashStrategy` 接口和 `VllmBlockHashStrategy`、`SglangBlockHashStrategy` 实现作为独立
   算法代码保留，包括所需的 `TokenIds`、vLLM CBOR 计算工具和测试；调度链路没有调用这些策略。

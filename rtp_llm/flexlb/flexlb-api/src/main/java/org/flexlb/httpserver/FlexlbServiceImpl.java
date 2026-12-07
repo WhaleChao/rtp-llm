@@ -1035,6 +1035,10 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         }
         try {
             ctx.finishRequestTiming();
+            boolean success = ctx.isSuccess();
+            if (success ? !pvLogger.isInfoEnabled() : !pvLogger.isErrorEnabled()) {
+                return;
+            }
             FlexlbScheduleProtocol.RequestLifecyclePB lifecycle =
                     response.hasLifecycle()
                             ? response.getLifecycle()
@@ -1052,7 +1056,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
             String json = JsonUtils.toStringOrEmpty(data);
             if (json.isEmpty()) {
                 Logger.warn("Failed to serialize PV log: request_id={}", ctx.getRequestId());
-            } else if (data.isSuccess()) {
+            } else if (success) {
                 pvLogger.info(json);
             } else {
                 pvLogger.error(json);
@@ -1470,7 +1474,8 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         request.setApiKey(pb.getApiKey());
         request.setCacheKeyBlockSize(pb.getCacheKeyBlockSize());
         request.setBlockSize(pb.getCacheKeyBlockSize());
-        if (pb.getBlockCacheKeysCount() > 0 && pb.getCacheKeyBlockSize() <= 0) {
+        if (pb.getBlockCacheKeysCount() > 0 && (pb.getCacheKeyBlockSize() < 0
+                || (pb.getCacheKeyBlockSize() == 0 && !config.isKvcmCacheMatching()))) {
             throw new InvalidScheduleRequestException(
                     "cache_key_block_size must be greater than 0 when block_cache_keys are provided");
         }

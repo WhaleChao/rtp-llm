@@ -262,6 +262,9 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
             decision.setMaxRequests(16);
         }
         cfg.queueScheduler().setDecision(decision);
+        // The fixture provisions abundant Decode KV capacity so this benchmark measures Master
+        // gRPC and batch-delivery throughput rather than the 64-request Decode admission cap.
+        cfg.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(-1L);
         if (DELIVERY_MODE == DeliveryMode.NON_BATCH) {
             cfg.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
             cfg.getDispatcher().setMaxInflightPerPrefillWorker(64);
@@ -293,16 +296,40 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
 
     @Override
     protected DefaultRouter createRouter() {
-        CacheAwareService cache = mock(CacheAwareService.class, withSettings().stubOnly());
-        when(cache.findMatchingEngines(any()))
-                .thenReturn(CacheMatchResult.empty(CacheMatchSource.KVCM));
+        CacheAwareService cache =
+                new CacheAwareService(null, null, null, null) {
+                    private final CacheMatchResult empty =
+                            CacheMatchResult.empty(CacheMatchSource.KVCM);
+
+                    @Override
+                    public CacheMatchResult findMatchingEngines(
+                            org.flexlb.cache.domain.CacheMatchQuery query) {
+                        return empty;
+                    }
+
+                    @Override
+                    public void trackRoutingPrediction(
+                            String requestId,
+                            RoleType role,
+                            String group,
+                            WorkerStatus workerStatus,
+                            long seqLen,
+                            long predictedHitTokens,
+                            CacheMatchResult matchResult) {}
+                };
         CostBasedPrefillStrategy prefillSelector =
                 new CostBasedPrefillStrategy(
-                        engineWorkerStatus,
-                        cache,
-                        mock(EngineHealthReporter.class, withSettings().stubOnly()));
-        ModelMetaConfig modelMeta = mock(ModelMetaConfig.class, withSettings().stubOnly());
-        when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.DECODE, RoleType.PREFILL));
+                        engineWorkerStatus, cache, createNoOpEngineHealthReporter());
+        ModelMetaConfig modelMeta =
+                new ModelMetaConfig() {
+                    private final List<RoleType> roles =
+                            List.of(RoleType.DECODE, RoleType.PREFILL);
+
+                    @Override
+                    public List<RoleType> requiredRoles() {
+                        return roles;
+                    }
+                };
         return new DefaultRouter(
                 prefillSelector,
                 new DecodeSelector(engineWorkerStatus),
@@ -374,7 +401,11 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
 
         RouteService routeService =
                 new RouteService(
-                        scheduler, mock(TheoryCacheHitReporter.class, withSettings().stubOnly()));
+                        scheduler,
+                        new TheoryCacheHitReporter() {
+                            @Override
+                            public void report(BalanceContext balanceContext) {}
+                        });
 
         latencyRecorder = new CompletionCoverageRecorder();
         EngineHealthReporter engineHealthReporter = createNoOpEngineHealthReporter();
@@ -896,12 +927,14 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
     }
 
     private EngineHealthReporter createNoOpEngineHealthReporter() {
-        CacheMetricsReporter constructorOnlyCacheMetricsReporter =
-                mock(CacheMetricsReporter.class, withSettings().stubOnly());
+        NoOpFlexMonitor noOpMonitor = new NoOpFlexMonitor();
+        CacheMetricsReporter cacheMetricsReporter = new CacheMetricsReporter();
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                cacheMetricsReporter, "monitor", noOpMonitor);
         LoopResources constructorOnlyLoopResources = useNative -> grpcClientEventLoopGroup();
         return new EngineHealthReporter(
-                new NoOpFlexMonitor(),
-                constructorOnlyCacheMetricsReporter,
+                noOpMonitor,
+                cacheMetricsReporter,
                 grpcClient,
                 constructorOnlyLoopResources,
                 engineWorkerStatus);
