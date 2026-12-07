@@ -477,6 +477,27 @@ class CkptDatabase(BaseDatabase):
         stacked_key_config: Optional[Dict[str, str]] = None,
         local_copyout_filter: Optional[Callable[[str], bool]] = None,
     ):
+        from rtp_llm.resident_weights.ckpt_reader import get_shard_reader, is_ckpt_cache_enabled
+
+        if is_ckpt_cache_enabled() and self.is_safetensor:
+            hf_weights_files = sorted(
+                [file.file_name for file in self.pretrain_file_list]
+            )
+            target_device = device
+            if target_device == "cuda":
+                if torch.cuda.is_available():
+                    target_device = f"cuda:{torch.cuda.current_device()}"
+                else:
+                    target_device = "cuda:0"
+            cached_iter = get_shard_reader().iter_safetensors(
+                hf_weights_files,
+                device=target_device,
+                local_copyout_filter=local_copyout_filter,
+                stacked_key_config=stacked_key_config,
+            )
+            if cached_iter is not None:
+                return cached_iter
+
         if os.environ.get("FASTSAFETENSORS_NOGDS", "0") == "1":
             return self._legacy_fastsafetensors_weights_iterator(
                 device, use_tqdm_on_load, stacked_key_config

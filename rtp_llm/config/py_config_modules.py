@@ -319,6 +319,26 @@ class ResidentWeightsConfig:
         )
 
 
+@dataclass(slots=True)
+class CkptCacheConfig:
+    """Host-RAM sealed memfd checkpoint shard cache configuration."""
+
+    mode: str = "none"
+    socket: str = "rtp_llm_ckpt_cache"
+    timeout_s: float = 15.0
+
+    @property
+    def enable(self) -> bool:
+        return self.mode != "none"
+
+    def to_string(self):
+        return (
+            f"mode: {self.mode}\n"
+            f"socket: {self.socket}\n"
+            f"timeout_s: {self.timeout_s:g}"
+        )
+
+
 class LoadConfig:
     def __init__(self):
         self.fastsafetensors_config_json: Optional[str] = None
@@ -330,6 +350,7 @@ class LoadConfig:
         self.loader_drop_page_cache: bool = True
         self.loader_drop_page_cache_threshold_mb: int = 2048
         self.resident_weights_config: ResidentWeightsConfig = ResidentWeightsConfig()
+        self.ckpt_cache_config: CkptCacheConfig = CkptCacheConfig()
 
     def to_string(self):
         return (
@@ -342,7 +363,10 @@ class LoadConfig:
             f"{self.loader_drop_page_cache_threshold_mb}\n"
             f"resident_weights_mode: {self.resident_weights_config.mode}\n"
             f"resident_weights_verify: {self.resident_weights_config.verify}\n"
-            f"resident_weights_role: {self.resident_weights_config.role}"
+            f"resident_weights_role: {self.resident_weights_config.role}\n"
+            f"ckpt_cache_mode: {self.ckpt_cache_config.mode}\n"
+            f"ckpt_cache_socket: {self.ckpt_cache_config.socket}\n"
+            f"ckpt_cache_timeout_s: {self.ckpt_cache_config.timeout_s:g}"
         )
 
 

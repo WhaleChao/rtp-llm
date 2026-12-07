@@ -204,6 +204,7 @@ py_library(
         ":numa",
         ":torch",
         ":safetensors",
+        "//rtp_llm/resident_weights:ckpt_cache",
         #":decord",
         ":lru-dict",
         ":cpm_kernels",

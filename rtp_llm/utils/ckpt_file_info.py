@@ -170,12 +170,26 @@ class CkptMetaCache:
 _FILE_META_CACHE = CkptMetaCache()
 
 
+def _ckpt_reader():
+    from rtp_llm.resident_weights.ckpt_reader import (
+        get_shard_reader,
+        is_ckpt_cache_enabled,
+    )
+
+    return get_shard_reader() if is_ckpt_cache_enabled() else None
+
+
 def _parse_file_meta(file: str) -> Dict[str, Any]:
     """Uncached header parse for one checkpoint file.
 
     https://huggingface.co/docs/safetensors/metadata_parsing
     """
     if file.endswith(".safetensors"):
+        reader = _ckpt_reader()
+        if reader is not None:
+            cached = reader.read_file_meta_offsets(file)
+            if cached is not None:
+                return cached
         meta = {}
         with safe_open(file, framework="pt") as f_:
             with open(file, "rb") as f:
@@ -311,6 +325,11 @@ class CkptFileInfo:
     def get_tensor_type(self, tensor_name: str) -> torch.dtype:
         file: str = self.file_name
         if self.is_safetensor():
+            reader = _ckpt_reader()
+            if reader is not None:
+                dt = reader.get_tensor_type(file, tensor_name)
+                if dt is not None:
+                    return dt
             with safe_open(file, framework="pt") as f:
                 if tensor_name not in f.keys():
                     raise KeyError(f"Tensor '{tensor_name}' not found in the file")
@@ -359,8 +378,18 @@ class CkptFileInfo:
                 # Final shed: this shard's pages are no longer needed by us.
                 self._unadvised_read_bytes = 0
                 self._drop_page_cache()
+        if self.is_safetensor():
+            reader = _ckpt_reader()
+            if reader is not None:
+                reader.close_file(self.file_name)
 
     def get_tensor_shape(self, name: str) -> torch.Size:
+        if self.is_safetensor():
+            reader = _ckpt_reader()
+            if reader is not None:
+                shape = reader.get_tensor_shape(self.file_name, name)
+                if shape is not None:
+                    return shape
         return torch.Size(self._get_safetensor_handle().get_slice(name).get_shape())
 
     def load_tensor_slice(
@@ -369,6 +398,14 @@ class CkptFileInfo:
         tensor_slice: Tuple[Union[int, slice], ...],
         datatype: torch.dtype,
     ) -> torch.Tensor:
+        if self.is_safetensor():
+            reader = _ckpt_reader()
+            if reader is not None:
+                cached = reader.load_tensor_slice(
+                    self.file_name, name, tensor_slice, datatype, copy_out=ROCM_COPY_OUT
+                )
+                if cached is not None:
+                    return cached
         tensor = self._get_safetensor_handle().get_slice(name)[tensor_slice]
         self._note_bytes_read(tensor.numel() * tensor.element_size())
         return tensor.to(datatype, copy=ROCM_COPY_OUT)
@@ -381,6 +418,11 @@ class CkptFileInfo:
         """
         path: str = self.file_name
         if self.is_safetensor():
+            reader = _ckpt_reader()
+            if reader is not None:
+                cached = reader.load_tensor(path, name, datatype, copy_out=ROCM_COPY_OUT)
+                if cached is not None:
+                    return cached
             f = self._get_safetensor_handle()
             # Count the as-read tensor, before dtype conversion: its bytes are
             # what the mmap faulted into page cache.
@@ -428,6 +470,11 @@ class CkptFileInfo:
             direct_io = False
 
         if self.is_safetensor():
+            reader = _ckpt_reader()
+            if reader is not None:
+                cached = reader.load_file_tensors(self.file_name, device)
+                if cached is not None:
+                    return cached
             try:
                 from fast_safetensors import load_safetensors_to_device
 
