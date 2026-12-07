@@ -928,6 +928,21 @@ class SparseOffloadRuntimeTest(_CudaStreamTestCase):
         ):
             plans = build_offload_plans(cache, descs, paced_fetch=False)
             self.assertTrue(plans[0, "default"].runtime.paced_fetch)
+        with patch.dict(
+            os.environ, {"RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH": "auto"}, clear=False
+        ):
+            plans = build_offload_plans(cache, descs, paced_fetch=True)
+            self.assertTrue(plans[0, "default"].runtime.paced_fetch)
+            plans = build_offload_plans(cache, descs, paced_fetch=False)
+            self.assertFalse(plans[0, "default"].runtime.paced_fetch)
+        with patch.dict(
+            os.environ, {"RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH": "invalid"}, clear=False
+        ):
+            with self.assertRaisesRegex(ValueError, "RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH"):
+                build_offload_plans(cache, descs, paced_fetch=False)
+        # P2-03: LRU policy guards per-request quota against CTA SMEM overflow.
+        with self.assertRaisesRegex(ValueError, "sparse_kv_offload_policy='lru'"):
+            self.make_runtime(capacity=16384, requests=1, policy="lru")
 
     def test_generic_moe_paced_fetch_detection_and_quiesce_hook(self):
         model = GenericMoeModel.__new__(GenericMoeModel)
@@ -942,7 +957,6 @@ class SparseOffloadRuntimeTest(_CudaStreamTestCase):
         self.assertTrue(model._uses_paced_offload_fetch())
 
         # _offload_routed_moe_quiesce returns runtime.quiesce only when paced_fetch=True
-        self.assertIsNone(_offload_routed_moe_quiesce(SimpleNamespace()))
         self.assertIsNone(
             _offload_routed_moe_quiesce(SimpleNamespace(offload_plan=None))
         )
@@ -961,7 +975,7 @@ class SparseOffloadRuntimeTest(_CudaStreamTestCase):
             quiesce_fn,
         )
 
-        # GenericMoeLayer._forward_routed invokes before_routed_moe after _route and before fused_moe
+        # GenericMoeLayer._forward_routed invokes registered hook after _route and before fused_moe
         order = []
         moe = GenericMoeLayer.__new__(GenericMoeLayer)
         torch.nn.Module.__init__(moe)
@@ -973,8 +987,13 @@ class SparseOffloadRuntimeTest(_CudaStreamTestCase):
         )
         moe._add_shared_expert = lambda hs, out, x_fp8, x_scale: out
         dummy = torch.zeros((2, 4), device="cuda")
-        moe.forward(dummy, before_routed_moe=lambda: order.append("quiesce"))
+        moe.set_before_routed_moe_hook(lambda: order.append("quiesce"))
+        moe.forward(dummy)
         self.assertEqual(order, ["route", "quiesce", "fused_moe"])
+        order.clear()
+        moe.set_before_routed_moe_hook(None)
+        moe.forward(dummy)
+        self.assertEqual(order, ["route", "fused_moe"])
 
 
 class SparseMlaOffloadTest(_CudaStreamTestCase):
@@ -1008,7 +1027,11 @@ class SparseMlaOffloadTest(_CudaStreamTestCase):
                     attn.configure_offload = MethodType(
                         MlaAttention.configure_offload, attn
                     )
-                    model.layers.append(SimpleNamespace(self_attn=attn))
+                    mlp = SimpleNamespace(
+                        hook=None,
+                        set_before_routed_moe_hook=lambda fn: None,
+                    )
+                    model.layers.append(SimpleNamespace(self_attn=attn, mlp=mlp))
                 warmup = make_offload_test_cache(False)
                 model.initialize(decode_resource(warmup))
                 runtime_ref = weakref.ref(model.offload_plans[0, "default"].runtime)

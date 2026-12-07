@@ -249,17 +249,13 @@ class MlaAttention(nn.Module):
             if not fmha_impl.is_sparse():
                 return None
             if prev_topk_indices is None:
-                try:
-                    cp_params = fmha_impl.cp_params
-                    is_prefill = bool(fmha_impl.attn_inputs.is_prefill)
-                except AttributeError:
-                    cp_params = None
-                    is_prefill = False
+                cp_params = fmha_impl.cp_params
                 local_query_ids = (
                     cp_params.total_local_ids if cp_params is not None else None
                 )
                 empty_cp_rank = (
-                    is_prefill
+                    fmha_impl.attn_inputs is not None
+                    and bool(fmha_impl.attn_inputs.is_prefill)
                     and local_query_ids is not None
                     and local_query_ids.numel() == 0
                 )
@@ -309,10 +305,7 @@ class MlaAttention(nn.Module):
         force_reuse_topk_indices: bool = False,
         return_topk: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor]]]:
-        try:
-            offload_plan = self.offload_plan
-        except AttributeError:
-            offload_plan = None
+        offload_plan = self.offload_plan
         if self.attn_config.is_sparse:
             required_tags = {"default", "indexer_kv"}
             if not isinstance(fmha_impl, Mapping) or set(fmha_impl) != required_tags:

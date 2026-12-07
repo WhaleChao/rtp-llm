@@ -95,7 +95,12 @@ class GlmIndexShareTest(unittest.TestCase):
         self.assertEqual(
             BaseModel._sparse_kv_offload_max_selected_rows(4096, 2048, 2, 0), 8192
         )
-        for rows in (0, -1, 1024):
+        # hot_rows=0 auto-aligns to indexer_topk.
+        self.assertEqual(
+            BaseModel._sparse_kv_offload_max_selected_rows(0, 2048, 2, 3),
+            2 * 4 * 2048,
+        )
+        for rows in (-1, 1024):
             with self.subTest(rows=rows), self.assertRaisesRegex(
                 ValueError, "hot_rows"
             ):

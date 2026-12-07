@@ -572,6 +572,27 @@ def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
         parser.error(
             "kv_cache_event_snapshot_interval_ms must be positive when remote cache is disabled"
         )
+    if kv_cache_config.enable_sparse_kv_offload:
+        if kv_cache_config.sparse_kv_offload_host_mb_per_rank < 0:
+            parser.error(
+                "sparse_kv_offload_host_mb_per_rank must be non-negative when enable_sparse_kv_offload is true"
+            )
+        if kv_cache_config.sparse_kv_offload_hot_rows < 0:
+            parser.error(
+                "sparse_kv_offload_hot_rows must be non-negative (0 = auto) when enable_sparse_kv_offload is true"
+            )
+        if kv_cache_config.sparse_kv_offload_host_mb_per_rank == 0:
+            logging.warning(
+                "enable_sparse_kv_offload=True with sparse_kv_offload_host_mb_per_rank=0 "
+                "allocates 0 pinned host blocks; set --sparse_kv_offload_host_mb_per_rank > 0 "
+                "to offload KV to host memory"
+            )
+    if parsed_args.sparse_kv_offload_paced_fetch == "auto":
+        os.environ.pop("RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH", None)
+    else:
+        os.environ["RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH"] = (
+            "1" if parsed_args.sparse_kv_offload_paced_fetch == "true" else "0"
+        )
 
     # Native metrics and spawned workers must observe the CLI-resolved switch
     # before model construction and service imports.

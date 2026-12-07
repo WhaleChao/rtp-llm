@@ -771,9 +771,12 @@ class AttentionFP8(nn.Module):
         k3 = {"swa_block_table": sbt, "sched_meta": sched}
         k3["fp8_op"] = self._get_fp8_decode_op()
         etl = cl[:bsz] if cl is not None else None
-        return _dak.attn_fp8_dual_paged(
+        out = _dak.attn_fp8_dual_paged(
             **k1, **k2, **k3, topk_length=sl, extra_topk_length=etl
         )
+        if cmp_attn_type == _kv.CSA_KV and plan is not None:
+            plan.runtime.drain()
+        return out
 
     def _forward_prefill_bound(
         self, x, positions, kv_cache, bt, sq=None

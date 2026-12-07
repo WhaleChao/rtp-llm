@@ -12,11 +12,7 @@ from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_loader.model_weight_info import ModelWeights
 from rtp_llm.models_py.model_desc.block_map import get_layer_caches_for_groups
 from rtp_llm.models_py.model_desc.cp_mtp_hidden_handoff import CpMtpHiddenHandoff
-from rtp_llm.models_py.model_desc.generic_moe import (
-    GenericMoeLayer,
-    GenericMoeModel,
-    _offload_routed_moe_quiesce,
-)
+from rtp_llm.models_py.model_desc.generic_moe import GenericMoeLayer, GenericMoeModel
 from rtp_llm.models_py.model_desc.hidden_state_capture import CaptureContext
 from rtp_llm.models_py.model_desc.module_base import GptModelBase
 from rtp_llm.models_py.modules import (
@@ -475,13 +471,6 @@ class Glm5MoeDecoderLayer(nn.Module):
         )
         return clone
 
-    def _offload_routed_moe_quiesce(self):
-        try:
-            attn = self.self_attn
-        except AttributeError:
-            return None
-        return _offload_routed_moe_quiesce(attn)
-
     def _fwd_mlp_or_moe(
         self,
         hidden_states: torch.Tensor,
@@ -510,37 +499,14 @@ class Glm5MoeDecoderLayer(nn.Module):
                 group_size=128,
                 scale_ue8m0=self.mlp.shared_expert.up_proj.scale_ue8m0,
             )
-            quiesce = self._offload_routed_moe_quiesce()
-            if quiesce is not None:
-                hidden_states = self.mlp(
-                    bf16_hs,
-                    x_fp8=fp8_hs,
-                    x_scale=scale,
-                    expert_load=expert_load,
-                    before_routed_moe=quiesce,
-                )
-            else:
-                hidden_states = self.mlp(
-                    bf16_hs,
-                    x_fp8=fp8_hs,
-                    x_scale=scale,
-                    expert_load=expert_load,
-                )
+            hidden_states = self.mlp(bf16_hs, x_fp8=fp8_hs, x_scale=scale, expert_load=expert_load)
         # Fallback: use the standard norm path and let MLP/MoE prepare its inputs.
         else:
             hidden_states, residual = self.post_attention_layernorm(
                 hidden_states, residual
             )
             if isinstance(self.mlp, GenericMoeLayer):
-                quiesce = self._offload_routed_moe_quiesce()
-                if quiesce is not None:
-                    hidden_states = self.mlp(
-                        hidden_states,
-                        expert_load=expert_load,
-                        before_routed_moe=quiesce,
-                    )
-                else:
-                    hidden_states = self.mlp(hidden_states, expert_load=expert_load)
+                hidden_states = self.mlp(hidden_states, expert_load=expert_load)
             else:
                 hidden_states = self.mlp(hidden_states)
         return hidden_states, residual

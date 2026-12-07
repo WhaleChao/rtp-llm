@@ -29,6 +29,19 @@ def _frozen_recovery_ms(value, minimum, name):
     return duration
 
 
+def _parse_sparse_kv_offload_paced_fetch(value: str) -> str:
+    normalized = str(value).strip().lower()
+    if normalized in ("", "auto"):
+        return "auto"
+    if normalized in ("1", "true", "yes", "on"):
+        return "true"
+    if normalized in ("0", "false", "no", "off"):
+        return "false"
+    raise argparse.ArgumentTypeError(
+        f"invalid sparse_kv_offload_paced_fetch={value!r}; expected auto, true, or false"
+    )
+
+
 def _frozen_force_release_timeout_ms(value):
     return _frozen_recovery_ms(value, 0, "block_tree_frozen_force_release_timeout_ms")
 
@@ -351,7 +364,7 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         bind_to=(kv_cache_config, "sparse_kv_offload_hot_rows"),
         type=int,
         default=2048,
-        help="Hot KV positions per request/query; multiplied by concurrency and speculative query count. Must be at least indexer_topk.",
+        help="Hot KV positions per request/query (0 auto-aligns to indexer_topk); multiplied by concurrency and speculative query count.",
     )
     kv_cache_group.add_argument(
         "--sparse_kv_offload_policy",
@@ -361,6 +374,14 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         choices=["rr", "lru"],
         default="rr",
         help="Request-local hot KV eviction policy: round-robin (default) or least recently used. Host reads remain deduplicated across the selection.",
+    )
+    kv_cache_group.add_argument(
+        "--sparse_kv_offload_paced_fetch",
+        env_name="RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH",
+        bind_to=None,
+        type=_parse_sparse_kv_offload_paced_fetch,
+        default="auto",
+        help="Override sparse KV offload paced fetch: auto (default; paced under MegaMoE on GLM5/MLA, unpaced on DSV4), true, or false.",
     )
     kv_cache_group.add_argument(
         "--enable_memory_cache",

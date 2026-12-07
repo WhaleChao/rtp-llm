@@ -4046,14 +4046,16 @@ TEST_F(KVCacheManagerTest, OffloadCapacityChargesEveryPhysicalOwner) {
     options.enable_sparse_kv_offload           = true;
     options.sparse_kv_offload_host_mb_per_rank = 1;
     options.test_block_num                     = 6;
-    EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(config, options, 2888, 1), 6u);
+    // Each layer reserves 65536 - gcd(192, 65536) = 65472 bytes for 64KiB RDMA stride alignment.
+    constexpr size_t kAlignPad = 2u * (kOffloadRdmaAlignmentBytes - 64u);
+    EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(config, options, 2888 + kAlignPad, 1), 6u);
     ASSERT_EQ(config.tiered_cache_configs.size(), 1u);
     const auto& capacity = config.tiered_cache_configs.at("default");
     EXPECT_EQ(capacity.total_blocks, 6u);
     EXPECT_EQ(capacity.hbm_blocks, 2u);
-    EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(config, options, 2887, 1), 5u);
+    EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(config, options, 2887 + kAlignPad, 1), 5u);
     options.sparse_kv_offload_policy = "invalid";
-    EXPECT_ANY_THROW(CacheConfigCreator::configureOffloadCapacity(config, options, 4096, 1));
+    EXPECT_ANY_THROW(CacheConfigCreator::configureOffloadCapacity(config, options, 4096 + kAlignPad, 1));
 }
 
 TEST_F(KVCacheManagerTest, DisabledOffloadKeepsLegacyCapacityAndNoTieredStorage) {
@@ -4088,15 +4090,16 @@ TEST_F(KVCacheManagerTest, OffloadCapacityChargesSharedRuntimeOnceButKeepsBothSt
     options.enable_sparse_kv_offload           = true;
     options.sparse_kv_offload_host_mb_per_rank = 1;
     options.test_block_num                     = 6;
-    auto separate                              = CacheConfigCreator::createConfig(model, {}, options);
+    constexpr size_t kAlignPad = 2u * (kOffloadRdmaAlignmentBytes - 64u);
+    auto separate              = CacheConfigCreator::createConfig(model, {}, options);
     EXPECT_EQ(separate.offload_runtime_counts.at("default"), 2u);
-    EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(separate, options, 2888, 1), 6u);
+    EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(separate, options, 2888 + kAlignPad, 1), 6u);
     for (auto& layer : model.kv_cache_spec_descs) {
         layer.front().offload->runtime_group = 0;
     }
     auto shared = CacheConfigCreator::createConfig(model, {}, options);
     EXPECT_EQ(shared.offload_runtime_counts.at("default"), 1u);
-    const size_t shared_budget = 2472;
+    const size_t shared_budget = 2472 + kAlignPad;
     EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(shared, options, shared_budget, 1), 6u);
     EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(shared, options, shared_budget - 1, 1), 5u);
     EXPECT_ANY_THROW(CacheConfigCreator::configureOffloadCapacity(separate, options, shared_budget, 1));
@@ -4172,8 +4175,12 @@ TEST_F(KVCacheManagerTest, OffloadMtpBudgetsDraftAndProjectsItsStorageToLocalLay
     ASSERT_EQ(config.mtp_sub_configs.size(), 1u);
     EXPECT_EQ(config.offload_runtime_counts.at("default"), 2u);
     EXPECT_EQ(config.blockSizeBytesForGroup("default"), 576u);
-    EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(config, options, 6415, 8), 5u);
-    EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(config, options, 6416, 8), 6u);
+    constexpr size_t kAlignPad = 3u * (kOffloadRdmaAlignmentBytes - 64u);
+    EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(config, options, 6415 + kAlignPad, 8), 5u);
+    EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(config, options, 6416 + kAlignPad, 8), 6u);
+    // Single-rank configureOffloadCapacity already propagates tiered_cache_configs and block_num to MTP sub-configs.
+    EXPECT_EQ(config.mtp_sub_configs.front()->tiered_cache_configs.at("default").total_blocks, 6u);
+    EXPECT_EQ(config.mtp_sub_configs.front()->group("default").block_num, 6u);
     const auto blocks = CacheConfigCreator::synchronizeOffloadConfig(config, {});
     config.finalizeBlockNums(blocks, {});
     EXPECT_EQ(config.mtp_sub_configs.front()->tiered_cache_configs.at("default").total_blocks, blocks);
@@ -4187,6 +4194,66 @@ TEST_F(KVCacheManagerTest, OffloadMtpBudgetsDraftAndProjectsItsStorageToLocalLay
     ASSERT_TRUE(local_storage);
     EXPECT_EQ(local_storage->resident_planes[0].data_ptr(), global_storage->resident_planes[0].data_ptr());
     EXPECT_EQ(local_storage->generations.data_ptr(), global_storage->generations.data_ptr());
+}
+
+TEST_F(KVCacheManagerTest, OffloadPropagatesToMtpSubConfigsWithIsolationAndNullSafety) {
+    autil::EnvGuard test_hbm_guard("RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS", "2");
+    const auto      default_spec = makeResolvedMlaSpec(TYPE_BF16, 16, 8, 4, "default");
+    const auto      extra_spec   = makeResolvedMlaSpec(TYPE_BF16, 16, 8, 4, "target_only");
+    CacheGroupPolicy main_default_policy;
+    main_default_policy.group_type = CacheGroupType::FULL;
+    main_default_policy.offload    = CacheOffloadPolicy{true, 32, 1, "rr", 0};
+    CacheGroupPolicy main_extra_policy;
+    main_extra_policy.group_type = CacheGroupType::FULL;
+    main_extra_policy.offload    = CacheOffloadPolicy{true, 16, 1, "rr", 0};
+
+    CacheConfig config;
+    config.layer_num = 2;
+    config.use_mla   = true;
+    config.fromGroupedSpecs({default_spec, extra_spec},
+                            {{0, 1}, {0, 1}},
+                            {CacheGroupType::FULL, CacheGroupType::FULL},
+                            {"default", "target_only"},
+                            {main_default_policy, main_extra_policy});
+
+    // Draft sub-config owns only "default" with smaller max_selected_rows (8 vs main 32)
+    // and leaves "target_only" disabled with no draft layers.
+    auto sub       = std::make_shared<CacheConfig>();
+    sub->layer_num = 1;
+    sub->use_mla   = true;
+    CacheGroupPolicy sub_default_policy = main_default_policy;
+    sub_default_policy.offload.max_selected_rows = 8;
+    CacheGroupPolicy sub_extra_policy = main_extra_policy;
+    sub_extra_policy.offload.enabled = false;
+    sub->fromGroupedSpecs({default_spec, extra_spec},
+                          {{0}, {}},
+                          {CacheGroupType::FULL, CacheGroupType::FULL},
+                          {"default", "target_only"},
+                          {sub_default_policy, sub_extra_policy});
+    config.mtp_sub_configs.push_back(nullptr);
+    config.mtp_sub_configs.push_back(sub);
+
+    KVCacheConfig options;
+    options.enable_sparse_kv_offload           = true;
+    options.sparse_kv_offload_host_mb_per_rank = 1;
+    // Also exercise P1-05 test_block_num > INT32_MAX saturation.
+    options.test_block_num                     = static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1024;
+    const auto local_blocks =
+        CacheConfigCreator::configureOffloadCapacity(config, options, size_t{16} << 20, 4);
+    EXPECT_GT(local_blocks, 2u);
+    ASSERT_EQ(sub->tiered_cache_configs.size(), 1u);
+    EXPECT_EQ(sub->tiered_cache_configs.count("target_only"), 0u);
+    const auto& sub_default = sub->tiered_cache_configs.at("default");
+    EXPECT_EQ(sub_default.total_blocks, local_blocks);
+    EXPECT_EQ(sub_default.hbm_blocks, 2u);
+    EXPECT_EQ(sub_default.max_selected_rows, 8u);
+    EXPECT_EQ(sub->group("default").block_num, local_blocks);
+
+    const auto synced = CacheConfigCreator::synchronizeOffloadConfig(config, {});
+    EXPECT_EQ(synced, local_blocks);
+    ASSERT_EQ(sub->tiered_cache_configs.size(), 1u);
+    EXPECT_EQ(sub->tiered_cache_configs.at("default").max_selected_rows, 8u);
+    EXPECT_EQ(sub->group("default").block_num, synced);
 }
 
 TEST_F(KVCacheManagerTest, OffloadImportHoldsHostBlockUntilReleaseAndInvalidatesOnReallocation) {

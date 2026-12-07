@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Mapping, Sequence
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import torch
 from torch import nn
@@ -45,6 +45,12 @@ class GenericMoeLayer(nn.Module):
     """Generic MoE layer supporting both Qwen3 and internal model."""
 
     _shared_mlp_cls = None
+    _before_routed_moe_hook: Optional[Callable[[], None]] = None
+
+    def set_before_routed_moe_hook(
+        self, hook: Optional[Callable[[], None]]
+    ) -> None:
+        self._before_routed_moe_hook = hook
 
     def __init__(
         self,
@@ -241,25 +247,18 @@ class GenericMoeLayer(nn.Module):
         x_fp8: Optional[torch.Tensor] = None,
         x_scale: Optional[torch.Tensor] = None,
         expert_load: Optional[ExpertLoadContext] = None,
-        before_routed_moe=None,
     ) -> torch.Tensor:
-        if before_routed_moe is not None:
-            experts_output = self._forward_routed(
-                hidden_states, expert_load, before_routed_moe=before_routed_moe
-            )
-        else:
-            experts_output = self._forward_routed(hidden_states, expert_load)
+        experts_output = self._forward_routed(hidden_states, expert_load)
         return self._add_shared_expert(hidden_states, experts_output, x_fp8, x_scale)
 
     def _forward_routed(
         self,
         hidden_states: torch.Tensor,
         expert_load: Optional[ExpertLoadContext] = None,
-        before_routed_moe=None,
     ) -> torch.Tensor:
         topk_ids, topk_weights = self._route(hidden_states)
-        if before_routed_moe is not None:
-            before_routed_moe()
+        if self._before_routed_moe_hook is not None:
+            self._before_routed_moe_hook()
         # In pure-TP mode both the routed experts and the shared expert produce
         # TP-partial outputs.  Reduce their sum once instead of reducing each
         # path separately.  This is especially important for decode, where the
@@ -327,10 +326,7 @@ class GenericMoeLayer(nn.Module):
 
 
 def _offload_routed_moe_quiesce(attn):
-    try:
-        offload_plan = attn.offload_plan
-    except AttributeError:
-        return None
+    offload_plan = attn.offload_plan
     if offload_plan is None or not offload_plan.runtime.paced_fetch:
         return None
     return offload_plan.runtime.quiesce
@@ -435,15 +431,7 @@ class GenericMoeDecoderLayer(nn.Module):
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
 
         if isinstance(self.mlp, GenericMoeLayer):
-            quiesce = _offload_routed_moe_quiesce(self.self_attn)
-            if quiesce is not None:
-                hidden_states = self.mlp(
-                    hidden_states,
-                    expert_load=expert_load,
-                    before_routed_moe=quiesce,
-                )
-            else:
-                hidden_states = self.mlp(hidden_states, expert_load=expert_load)
+            hidden_states = self.mlp(hidden_states, expert_load=expert_load)
         else:
             hidden_states = self.mlp(hidden_states)
 
@@ -454,6 +442,7 @@ class GenericMoeModel(GptModelBase):
     """Generic MoE model supporting Qwen3-MoE, internal model, and other MoE architectures."""
 
     _shares_offload_adapters: bool = False
+    moe_config: Any = None
 
     def __init__(
         self,
@@ -547,36 +536,15 @@ class GenericMoeModel(GptModelBase):
     def _uses_paced_offload_fetch(self) -> bool:
         from rtp_llm.config.mega_moe import MEGA_MOE_STRATEGIES
 
-        try:
-            moe_config = self.moe_config
-        except AttributeError:
+        if self.moe_config is None:
             return False
-        if moe_config is None:
-            return False
-        return str(moe_config.moe_strategy or "").strip() in MEGA_MOE_STRATEGIES
-
-    @staticmethod
-    def _has_enabled_offload_desc(descs: Any) -> bool:
-        if not descs:
-            return False
-        for layer in descs:
-            for desc in layer:
-                try:
-                    policy = desc.offload
-                except AttributeError:
-                    policy = None
-                if policy is not None and policy.enabled:
-                    return True
-        return False
+        return str(self.moe_config.moe_strategy or "").strip() in MEGA_MOE_STRATEGIES
 
     def _initialize_sparse_offload(self) -> None:
-        try:
-            descs = self.config.kv_cache_spec_descs
-        except AttributeError:
-            descs = None
-        if not self._has_enabled_offload_desc(descs):
+        if not self._has_enabled_sparse_offload():
             self.release_sparse_kv_offload()
             return
+        descs = self.config.kv_cache_spec_descs
         from rtp_llm.models_py.modules.offload.plan import (
             build_offload_plans,
             offload_plan_signature,
@@ -604,14 +572,20 @@ class GenericMoeModel(GptModelBase):
                 raise ValueError(
                     f"GenericMoeModel has no offload attention adapter for {tag}"
                 )
-            self.layers[layer].self_attn.configure_offload(plan, max_write_rows)
+            decoder_layer = self.layers[layer]
+            decoder_layer.self_attn.configure_offload(plan, max_write_rows)
+            decoder_layer.mlp.set_before_routed_moe_hook(
+                _offload_routed_moe_quiesce(decoder_layer.self_attn)
+            )
         self._offload_signature = signature
 
     def release_model_offload_resources(self) -> None:
         for layer, _tag in self.offload_plans:
-            attn = self.layers[layer].self_attn
+            decoder_layer = self.layers[layer]
+            attn = decoder_layer.self_attn
             attn.offload_plan = None
             attn.offload_writer = None
+            decoder_layer.mlp.set_before_routed_moe_hook(None)
 
     def _get_sparse_mla_layer_caches(
         self, layer_idx: int, tags: Sequence[str]

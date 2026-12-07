@@ -144,11 +144,23 @@ class BaseModel(object):
         )
         self.ckpt_cache_config = ckpt_cache_config
         self._resident_weights: Optional[ResidentWeights] = None
-        try:
-            offload_enabled = bool(kv_cache_config.enable_sparse_kv_offload)
-        except AttributeError:
-            offload_enabled = False
-        if offload_enabled:
+        if kv_cache_config.enable_sparse_kv_offload:
+            if kv_cache_config.sparse_kv_offload_host_mb_per_rank < 0:
+                raise ValueError(
+                    "sparse_kv_offload_host_mb_per_rank must be non-negative, "
+                    f"got {kv_cache_config.sparse_kv_offload_host_mb_per_rank}"
+                )
+            if kv_cache_config.sparse_kv_offload_policy not in ("rr", "lru"):
+                raise ValueError(
+                    "sparse_kv_offload_policy must be rr or lru, "
+                    f"got {kv_cache_config.sparse_kv_offload_policy!r}"
+                )
+            if kv_cache_config.sparse_kv_offload_host_mb_per_rank == 0:
+                logging.warning(
+                    "enable_sparse_kv_offload=True with sparse_kv_offload_host_mb_per_rank=0 "
+                    "allocates 0 pinned host blocks; set --sparse_kv_offload_host_mb_per_rank > 0 "
+                    "to offload KV to host memory"
+                )
             self._configure_sparse_kv_offload()
         self.weight = None
         self.weight_manager = None
@@ -481,12 +493,17 @@ class BaseModel(object):
         hot_rows: int, top_k: int, batch_size: int, gen_num_per_cycle: int
     ) -> int:
         """Size hot KV for all requests and queries without changing model top-k."""
-        if hot_rows <= 0 or top_k <= 0 or hot_rows < top_k:
+        if top_k <= 0:
             raise ValueError(
-                "sparse_kv_offload_hot_rows must be positive and at least "
+                f"sparse KV offload requires positive indexer_topk, got {top_k}"
+            )
+        resolved_hot_rows = top_k if hot_rows == 0 else hot_rows
+        if resolved_hot_rows <= 0 or resolved_hot_rows < top_k:
+            raise ValueError(
+                "sparse_kv_offload_hot_rows must be 0 (auto = indexer_topk) or at least "
                 f"indexer_topk ({top_k}), got {hot_rows}"
             )
-        selected = batch_size * max(1, gen_num_per_cycle + 1) * hot_rows
+        selected = batch_size * max(1, gen_num_per_cycle + 1) * resolved_hot_rows
         if not 0 < selected <= 2**31 - 1:
             raise ValueError(
                 "sparse KV offload max_selected_rows must fit positive int32"

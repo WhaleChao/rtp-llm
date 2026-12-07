@@ -24,12 +24,15 @@
 
 namespace rtp_llm {
 
+inline constexpr size_t kOffloadRdmaAlignmentBytes = 64 * 1024;
+
 struct TieredCacheConfig {
     uint32_t total_blocks      = 0;
     uint32_t hbm_blocks        = 0;
     uint32_t max_selected_rows = 0;
 
     uint64_t residentRows(uint32_t rows_per_page) const {
+        RTP_LLM_CHECK_WITH_INFO(rows_per_page > 0, "TieredCacheConfig::residentRows requires positive rows_per_page");
         return (static_cast<uint64_t>(max_selected_rows) + rows_per_page - 1) / rows_per_page * rows_per_page;
     }
 };

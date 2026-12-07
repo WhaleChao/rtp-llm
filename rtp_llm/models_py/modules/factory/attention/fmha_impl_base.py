@@ -30,6 +30,9 @@ def _(impl: MtpAttentionCapabilities) -> MtpAttentionCapabilities:
 class MlaImplBase(MtpAttentionCapabilities):
     """Base class for MLA attention implementations."""
 
+    attn_inputs: Optional[PyAttentionInputs] = None
+    cp_params: Optional[Any] = None
+
     def __init__(
         self,
         attn_configs: AttentionConfigs,
@@ -131,6 +134,8 @@ class FMHAImplBase(ABC):
     """
 
     accepts_fmha_config = False
+    attn_inputs: Optional[PyAttentionInputs] = None
+    cp_params: Optional[Any] = None
 
     @abstractmethod
     def forward(

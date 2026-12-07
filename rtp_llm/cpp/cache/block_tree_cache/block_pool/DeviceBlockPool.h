@@ -199,9 +199,14 @@ private:
     torch::Tensor                  offload_host_buffer_;
     std::vector<OffloadStoragePtr> offload_storages_;
     size_t                         offload_gpu_layer_stride_bytes_{0};
-    std::vector<int64_t>           offload_cpu_generations_;
-    std::vector<uint8_t>           offload_dirty_;
-    BlockIdList                    offload_dirty_blocks_;
+    struct RegisteredOffloadMr {
+        void* addr{nullptr};
+        bool  gpu{false};
+    };
+    std::vector<RegisteredOffloadMr> registered_offload_mrs_;
+    std::vector<int64_t>             offload_cpu_generations_;
+    std::vector<uint8_t>             offload_dirty_;
+    BlockIdList                      offload_dirty_blocks_;
     void*         cache_base_ptr_{nullptr};
     size_t        allocation_size_bytes_{0};
     bool          uses_dedicated_device_allocation_{false};

@@ -1,6 +1,7 @@
 import functools
 import logging
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any, Optional
 from weakref import WeakSet
 
@@ -39,12 +40,12 @@ _OFFLOAD_WRAPPED_FORWARDS: WeakSet[Any] = WeakSet()
 
 
 class GptModelBase(nn.Module):
+    offload_plans: Mapping[tuple[int, str], Any] = MappingProxyType({})
+    _offload_signature: Any = None
+    _in_offload_forward: bool = False
     custom_output_handler: Any = None
     _custom_output_dtype: Optional[torch.dtype] = None
     _is_speculative: bool = False
-    offload_plans: dict[tuple[int, str], Any] = {}
-    _offload_signature: Any = None
-    _in_offload_forward: bool = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -56,12 +57,7 @@ class GptModelBase(nn.Module):
 
         @functools.wraps(orig_forward)
         def _wrapped_forward(self, *args: Any, **kwargs: Any):
-            try:
-                offload_plans = self.offload_plans
-                in_offload_forward = self._in_offload_forward
-            except AttributeError:
-                return orig_forward(self, *args, **kwargs)
-            if not offload_plans or in_offload_forward:
+            if not self.offload_plans or self._in_offload_forward:
                 return orig_forward(self, *args, **kwargs)
             inputs = (
                 args[0] if args else (kwargs["inputs"] if "inputs" in kwargs else None)
@@ -71,7 +67,7 @@ class GptModelBase(nn.Module):
             self._in_offload_forward = True
             try:
                 return orig_forward(self, *args, **kwargs)
-            except Exception:
+            except BaseException:
                 self.cleanup_sparse_kv_offload_after_forward_error()
                 raise
             finally:
@@ -257,6 +253,14 @@ class GptModelBase(nn.Module):
 
     def release_model_offload_resources(self) -> None:
         """Release attention adapters and staging separately from other state."""
+
+    def _has_enabled_sparse_offload(self) -> bool:
+        descs = self.config.kv_cache_spec_descs
+        return bool(descs) and any(
+            desc.offload is not None and desc.offload.enabled
+            for layer in descs
+            for desc in layer
+        )
 
     def release_sparse_kv_offload(self) -> None:
         """Release only buffers separately budgeted by offload capacity sizing."""

@@ -327,8 +327,17 @@ struct CompressedKVCacheSpec: public OpaqueKVCacheSpec {
     }
 
     CacheEntryLayout entryLayout() const override {
+        RTP_LLM_CHECK_WITH_INFO(kernel_seq_size_per_block > 0,
+                                "opaque entryLayout requires positive kernel_seq_size_per_block");
+        RTP_LLM_CHECK_WITH_INFO(seq_size_per_block >= kernel_seq_size_per_block
+                                    && seq_size_per_block % kernel_seq_size_per_block == 0,
+                                "opaque entryLayout requires seq_size_per_block (%zu) to be a positive multiple of "
+                                "kernel_seq_size_per_block (%zu)",
+                                seq_size_per_block,
+                                kernel_seq_size_per_block);
         const uint32_t pages = seq_size_per_block / kernel_seq_size_per_block;
-        RTP_LLM_CHECK_WITH_INFO(entriesPerBlock() % pages == 0, "opaque entries must cover whole native pages");
+        RTP_LLM_CHECK_WITH_INFO(entriesPerBlock() > 0 && entriesPerBlock() % pages == 0,
+                                "opaque entries must cover whole native pages");
         const uint32_t rows  = entriesPerBlock() / pages;
         const int64_t  width = block_size() / entriesPerBlock();
         // FlashMLA fp8_model1 pages store all 576-byte KV payloads first,

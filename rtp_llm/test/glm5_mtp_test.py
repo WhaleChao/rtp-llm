@@ -106,14 +106,17 @@ class Glm5MtpTest(unittest.TestCase):
         self.assertEqual(main.offload.max_selected_rows, 2 * 4 * 2048)
 
     def test_embedding_order_position_zero_and_draft_recurrent_hidden(self):
-        model = GenericMoeMTPModel.__new__(GenericMoeMTPModel)
-        torch.nn.Module.__init__(model)
-        model._mtp_indexer_share_enabled = False
-        model._mtp_frontend_native = None
-        model.embed_tokens = lambda ids: torch.tensor([[2.0, 3.0], [4.0, 5.0]])
-        model.pre_fc_norm_embedding = lambda x: x * 2
-        model.pre_fc_norm_hidden = lambda x: x * 3
-        model.fc = lambda x: x
+        class _StubMtpModel(GenericMoeMTPModel):
+            def __init__(self) -> None:
+                torch.nn.Module.__init__(self)
+                self._mtp_indexer_share_enabled = False
+                self._mtp_frontend_native = None
+                self.embed_tokens = lambda ids: torch.tensor([[2.0, 3.0], [4.0, 5.0]])
+                self.pre_fc_norm_embedding = lambda x: x * 2
+                self.pre_fc_norm_hidden = lambda x: x * 3
+                self.fc = lambda x: x
+
+        model = _StubMtpModel()
         inputs = SimpleNamespace(
             input_ids=torch.tensor([1, 2]),
             input_hiddens=torch.tensor([[7.0, 8.0], [9.0, 10.0]]),

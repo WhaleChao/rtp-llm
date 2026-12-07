@@ -547,6 +547,48 @@ class GenerateConfigTest(TestCase):
             with self.assertRaises((SystemExit, ValueError)):
                 setup_args([])
 
+    def test_sparse_offload_paced_fetch_and_early_validation(self):
+        import os
+
+        with patch.dict("os.environ", _jit_env(), clear=True):
+            setup_args([])
+            self.assertNotIn("RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH", os.environ)
+            setup_args(["--sparse_kv_offload_paced_fetch", "true"])
+            self.assertEqual(os.environ["RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH"], "1")
+            setup_args(["--sparse_kv_offload_paced_fetch", "false"])
+            self.assertEqual(os.environ["RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH"], "0")
+            setup_args(["--sparse_kv_offload_paced_fetch", "auto"])
+            self.assertNotIn("RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH", os.environ)
+            with self.assertRaises(SystemExit):
+                setup_args(["--sparse_kv_offload_paced_fetch", "bogus"])
+            with self.assertRaises(SystemExit):
+                setup_args(
+                    [
+                        "--enable_sparse_kv_offload",
+                        "true",
+                        "--sparse_kv_offload_host_mb_per_rank",
+                        "-1",
+                    ]
+                )
+            with self.assertRaises(SystemExit):
+                setup_args(
+                    [
+                        "--enable_sparse_kv_offload",
+                        "true",
+                        "--sparse_kv_offload_hot_rows",
+                        "-4",
+                    ]
+                )
+            cfg = setup_args(
+                [
+                    "--enable_sparse_kv_offload",
+                    "true",
+                    "--sparse_kv_offload_hot_rows",
+                    "0",
+                ]
+            ).kv_cache_config
+            self.assertEqual(cfg.sparse_kv_offload_hot_rows, 0)
+
     def test_kv_cache_strategy_defaults_are_rollback_safe(self):
         config = PyEnvConfigs().kv_cache_config
 

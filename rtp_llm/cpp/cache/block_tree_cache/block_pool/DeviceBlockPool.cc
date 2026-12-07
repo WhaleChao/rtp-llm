@@ -317,6 +317,12 @@ void DeviceBlockPool::onAllocatedNoLock(BlockIdxType block) {
         return;
     }
     RTP_LLM_CHECK_WITH_INFO(config().offload_version_owner, "only the allocator rank may change offload generations");
+    RTP_LLM_CHECK_WITH_INFO(block >= 0 && static_cast<size_t>(block) < offload_cpu_generations_.size()
+                                && static_cast<size_t>(block) < offload_dirty_.size(),
+                            "offload block index %d out of range (generations=%zu dirty=%zu)",
+                            block,
+                            offload_cpu_generations_.size(),
+                            offload_dirty_.size());
     auto& version = offload_cpu_generations_[block];
     RTP_LLM_CHECK_WITH_INFO(version < std::numeric_limits<int64_t>::max(), "offload generation overflow");
     ++version;
@@ -508,8 +514,12 @@ void DeviceBlockPool::initializeDeviceMallocBuffer(size_t bytes) {
 
     const long page_size = sysconf(_SC_PAGESIZE);
     RTP_LLM_CHECK_WITH_INFO(page_size > 0, "failed to query host page size for GDR allocation");
-    const size_t allocation_size =
-        (bytes + static_cast<size_t>(page_size) - 1) / static_cast<size_t>(page_size) * static_cast<size_t>(page_size);
+    const size_t align_bytes =
+        isOffload() ? std::max<size_t>(static_cast<size_t>(page_size), kOffloadRdmaAlignmentBytes) :
+                      static_cast<size_t>(page_size);
+    RTP_LLM_CHECK_WITH_INFO(bytes <= std::numeric_limits<size_t>::max() - (align_bytes - 1),
+                            "cudaMalloc block pool alignment overflow");
+    const size_t allocation_size = (bytes + align_bytes - 1) / align_bytes * align_bytes;
     void*      ptr = nullptr;
     const auto err = cudaMalloc(&ptr, allocation_size);
     RTP_LLM_CHECK_WITH_INFO(err == cudaSuccess,
@@ -632,11 +642,20 @@ void DeviceBlockPool::initializeOffloadStorage() {
     };
     RTP_LLM_CHECK_WITH_INFO(layout.kv_block_stride_bytes % pages == 0 && layout.kv_scale_stride_bytes == 0,
                             "offload requires complete native KV pages without separate scale buffers");
+    const auto align_up = [](size_t value, size_t alignment) {
+        RTP_LLM_CHECK_WITH_INFO(value <= static_cast<size_t>(INT64_MAX) - (alignment - 1),
+                                "offload alignment overflow");
+        return (value + alignment - 1) / alignment * alignment;
+    };
     const size_t gpu_pages          = static_cast<size_t>(tiered.hbm_blocks) * pages + resident / page_rows;
     const size_t host_pages         = static_cast<size_t>(tiered.total_blocks - tiered.hbm_blocks) * pages;
     const size_t page_bytes         = layout.kv_block_stride_bytes / pages;
     cfg.offload_layout.validate(page_bytes);
-    const size_t gpu_layer_stride   = checked_product(gpu_pages, page_bytes);
+    // Align each layer's GPU base to 64 KiB so DMA-BUF GPUDirect RDMA MRs stay page-aligned
+    // across layers even for non-power-of-two FP8 page widths (e.g. 37376B / 41984B).
+    // Pages inside each layer remain tightly packed with stride == page_bytes.
+    const size_t gpu_layer_bytes    = checked_product(gpu_pages, page_bytes);
+    const size_t gpu_layer_stride   = align_up(gpu_layer_bytes, kOffloadRdmaAlignmentBytes);
     const size_t gpu_bytes          = checked_product(gpu_layer_stride, total_layers);
     const size_t host_layer_bytes   = checked_product(host_pages, page_bytes);
     const size_t host_bytes         = checked_product(host_layer_bytes, total_layers);
@@ -644,44 +663,59 @@ void DeviceBlockPool::initializeOffloadStorage() {
     if (cfg.use_device_malloc_backing) {
         initializeDeviceMallocBuffer(gpu_bytes);
     } else {
-        cache_aligned_buffer_ = torch::empty({static_cast<int64_t>(gpu_bytes)},
-                                             torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA));
+        RTP_LLM_CHECK_WITH_INFO(gpu_bytes <= static_cast<size_t>(INT64_MAX) - (kOffloadRdmaAlignmentBytes - 1),
+                                "offload GPU backing alignment overflow");
+        auto raw = torch::empty({static_cast<int64_t>(gpu_bytes + kOffloadRdmaAlignmentBytes - 1)},
+                                torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA));
+        const auto   raw_addr = reinterpret_cast<uintptr_t>(raw.data_ptr());
+        const size_t pad =
+            (kOffloadRdmaAlignmentBytes - (raw_addr % kOffloadRdmaAlignmentBytes)) % kOffloadRdmaAlignmentBytes;
+        cache_aligned_buffer_ = raw.narrow(0, static_cast<int64_t>(pad), static_cast<int64_t>(gpu_bytes));
     }
     cache_base_ptr_ = cache_aligned_buffer_.data_ptr();
+    RTP_LLM_CHECK_WITH_INFO(reinterpret_cast<uintptr_t>(cache_base_ptr_) % kOffloadRdmaAlignmentBytes == 0,
+                            "offload GPU base pointer %p must be %zu-byte aligned for GPUDirect RDMA",
+                            cache_base_ptr_,
+                            kOffloadRdmaAlignmentBytes);
     // Register the requested bytes directly to avoid rounding large pools up
     // to a pinned-allocator bucket. Empty host views still need pinned backing.
     offload_host_buffer_ = allocateRegisteredPinnedHostTensor(std::max<size_t>(host_bytes, 8));
     void*      mapped    = nullptr;
     const auto err       = cudaHostGetDevicePointer(&mapped, offload_host_buffer_.data_ptr(), 0);
-    RTP_LLM_CHECK_WITH_INFO(err == cudaSuccess && mapped == offload_host_buffer_.data_ptr(),
-                            "offload pinned storage requires identical host and CUDA UVA addresses");
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    RTP_LLM_CHECK_WITH_INFO(
+        err == cudaSuccess && mapped == offload_host_buffer_.data_ptr(),
+        "offload pinned storage requires identical host and CUDA UVA addresses (cuda_err=%s, host=%p, device=%p)",
+        cudaGetErrorString(err),
+        offload_host_buffer_.data_ptr(),
+        mapped);
     auto generations =
         torch::zeros({tiered.total_blocks}, torch::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA));
-    if (cfg.offload_version_owner) {
-        offload_cpu_generations_.assign(tiered.total_blocks, 0);
-        offload_dirty_.assign(tiered.total_blocks, 0);
-        offload_dirty_blocks_.reserve(tiered.total_blocks);
-    }
     size_t     gpu_offset  = 0;
     size_t     host_offset = 0;
     const auto plane       = [&](const torch::Tensor& buffer, size_t offset, size_t count, const CacheEntryPlane& view) {
-        const auto   dtype   = dataTypeToTorchType(view.dtype);
-        const size_t element = c10::elementSize(dtype);
-        auto         typed   = buffer.narrow(0, offset, checked_product(count, page_bytes)).view(dtype);
-        return typed.as_strided(
-            {static_cast<int64_t>(count), static_cast<int64_t>(page_rows), view.width},
-            {static_cast<int64_t>(page_bytes / element), view.width, 1},
-            typed.storage_offset() + view.offset_bytes / element);
+        const auto    dtype   = dataTypeToTorchType(view.dtype);
+        const size_t  element = c10::elementSize(dtype);
+        auto          typed   = buffer.narrow(0, offset, checked_product(count, page_bytes)).view(dtype);
+        const int64_t plane_storage_offset =
+            (count == 0) ? 0 : (typed.storage_offset() + static_cast<int64_t>(view.offset_bytes / element));
+        return typed.as_strided({static_cast<int64_t>(count), static_cast<int64_t>(page_rows), view.width},
+                                {static_cast<int64_t>(page_bytes / element), view.width, 1},
+                                plane_storage_offset);
     };
     for (size_t layer = 0; layer < total_layers; ++layer) {
         auto storage            = std::make_shared<OffloadStorage>();
         storage->hbm_blocks     = tiered.hbm_blocks;
         storage->rows_per_block = rows;
         storage->generations    = generations;
+        cache_aligned_buffer_
+            .narrow(0, static_cast<int64_t>(gpu_offset), static_cast<int64_t>(layout.kv_block_stride_bytes))
+            .zero_();
         for (const auto& view : cfg.offload_layout.planes) {
             storage->resident_planes.push_back(plane(cache_aligned_buffer_, gpu_offset, gpu_pages, view));
             storage->host_planes.push_back(plane(offload_host_buffer_, host_offset, host_pages, view));
-            storage->resident_planes.back().narrow(0, 0, pages).zero_();
         }
         gpu_offset += gpu_layer_stride;
         host_offset += host_layer_bytes;
@@ -808,6 +842,18 @@ bool DeviceBlockPool::init() {
     RTP_LLM_CHECK(!initialized());
     const auto& cfg = config();
 
+    if (isOffload() && cfg.offload_version_owner) {
+        const auto& tiered = *cfg.offload;
+        RTP_LLM_CHECK_WITH_INFO(tiered.total_blocks == cfg.physical_block_count,
+                                "offload total_blocks=%u mismatches physical_block_count=%zu",
+                                tiered.total_blocks,
+                                cfg.physical_block_count);
+        offload_cpu_generations_.assign(tiered.total_blocks, 0);
+        offload_dirty_.assign(tiered.total_blocks, 0);
+        offload_dirty_blocks_.clear();
+        offload_dirty_blocks_.reserve(tiered.total_blocks);
+    }
+
     if (cfg.allocate_storage && isOffload()) {
         initializeOffloadStorage();
     } else if (cfg.allocate_storage) {
@@ -913,31 +959,87 @@ void DeviceBlockPool::deregUserMr() {
 }
 
 void DeviceBlockPool::changeOffloadMr(const std::shared_ptr<MemoryUtil>& memory_util, bool registering) {
-    for (size_t layer = 0; layer < offload_storages_.size(); ++layer) {
-        const auto& storage = offload_storages_[layer];
-        for (const bool gpu : {true, false}) {
-            const size_t blocks = gpu ? storage->hbm_blocks : storage->totalBlocks() - storage->hbm_blocks;
-            if (blocks == 0) {
-                continue;
-            }
-            // Register native buffers once; entry planes may share the same buffer.
-            for (const auto& buffer : convertIndexToBuffer(layer, gpu ? 0 : storage->hbm_blocks)) {
-                const auto start_us = currentTimeUs();
-                const bool ok =
-                    registering ?
-                        memory_util->regUserMr(buffer.addr, blocks * buffer.size_bytes, gpu, buffer.size_bytes) :
-                        memory_util->deregUserMr(buffer.addr, gpu);
-                RTP_LLM_CHECK_WITH_INFO(ok,
-                                        "offload MR %s failed: pool=%s local_layer=%zu gpu=%d",
-                                        registering ? "registration" : "deregistration",
-                                        config().pool_name.c_str(),
-                                        layer,
-                                        gpu);
-                if (registering) {
-                    mr_cost_time_ms_ += (currentTimeUs() - start_us) / 1000;
-                }
+    if (!registering) {
+        bool  all_ok     = true;
+        void* failed_ptr = nullptr;
+        bool  failed_gpu = false;
+        for (auto it = registered_offload_mrs_.rbegin(); it != registered_offload_mrs_.rend(); ++it) {
+            if (!memory_util->deregUserMr(it->addr, it->gpu) && all_ok) {
+                all_ok     = false;
+                failed_ptr = it->addr;
+                failed_gpu = it->gpu;
             }
         }
+        registered_offload_mrs_.clear();
+        RTP_LLM_CHECK_WITH_INFO(all_ok,
+                                "offload MR deregistration failed: pool=%s addr=%p gpu=%d",
+                                config().pool_name.c_str(),
+                                failed_ptr,
+                                failed_gpu);
+        return;
+    }
+
+    if (offload_storages_.empty()) {
+        return;
+    }
+    struct PendingMr {
+        void*  addr;
+        size_t size_bytes;
+        size_t aligned_size;
+        bool   gpu;
+    };
+    std::vector<PendingMr> pending;
+    pending.reserve(offload_storages_.size() + 1);
+    for (size_t layer = 0; layer < offload_storages_.size(); ++layer) {
+        const auto&  storage    = offload_storages_[layer];
+        const size_t hbm_blocks = storage->hbm_blocks;
+        if (hbm_blocks == 0) {
+            continue;
+        }
+        // Only HBM backing blocks participate in RDMA transfers; hot resident slots stay local.
+        for (const auto& buffer : convertIndexToBuffer(layer, 0)) {
+            pending.push_back({buffer.addr, hbm_blocks * buffer.size_bytes, buffer.size_bytes, true});
+        }
+    }
+    const auto&  first_storage = *offload_storages_.front();
+    const size_t host_blocks   = first_storage.totalBlocks() - first_storage.hbm_blocks;
+    if (host_blocks > 0) {
+        // Host backing packs all layers contiguously with stride == block_bytes, so one MR covers the pool.
+        const size_t block_bytes = config().memory_layouts.front().kv_block_stride_bytes;
+        const size_t host_bytes  = offload_storages_.size() * host_blocks * block_bytes;
+        pending.push_back({offload_host_buffer_.data_ptr(), host_bytes, block_bytes, false});
+    }
+
+    auto rollback = [&]() {
+        for (auto it = registered_offload_mrs_.rbegin(); it != registered_offload_mrs_.rend(); ++it) {
+            (void)memory_util->deregUserMr(it->addr, it->gpu);
+        }
+        registered_offload_mrs_.clear();
+    };
+
+    registered_offload_mrs_.clear();
+    registered_offload_mrs_.reserve(pending.size());
+    for (size_t idx = 0; idx < pending.size(); ++idx) {
+        const auto& mr       = pending[idx];
+        const auto  start_us = currentTimeUs();
+        bool        ok       = false;
+        try {
+            ok = memory_util->regUserMr(mr.addr, mr.size_bytes, mr.gpu, mr.aligned_size);
+        } catch (...) {
+            rollback();
+            throw;
+        }
+        if (!ok) {
+            rollback();
+            RTP_LLM_FAIL("offload MR registration failed: pool=%s index=%zu addr=%p size=%zu gpu=%d",
+                         config().pool_name.c_str(),
+                         idx,
+                         mr.addr,
+                         mr.size_bytes,
+                         mr.gpu);
+        }
+        registered_offload_mrs_.push_back({mr.addr, mr.gpu});
+        mr_cost_time_ms_ += (currentTimeUs() - start_us) / 1000;
     }
 }
 

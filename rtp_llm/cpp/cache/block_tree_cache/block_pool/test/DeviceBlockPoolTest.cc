@@ -300,6 +300,65 @@ TEST(DeviceBlockPoolTest, OffloadViewsRetainBackingAndSupportNoHostBlocks) {
     EXPECT_TRUE(storage->resident_planes[0].eq(17).all().item<bool>());
 }
 
+TEST(DeviceBlockPoolTest, OffloadMultiPlaneSupportsZeroHostBlocks) {
+    KVCacheSpecDesc desc;
+    desc.tag              = "csa_kv";
+    desc.cache_type       = OpaqueKV;
+    desc.entry_elems      = 584;
+    desc.entry_dtype      = TYPE_UINT8;
+    desc.entry_count_mode = OpaqueBlockEntryCountMode::KERNEL_BLOCK_COMPRESSED;
+    desc.compression_ratio = 4;
+    SpecBuildContext ctx;
+    ctx.seq_size_per_block      = 256;
+    ctx.kernel_tokens_per_block = 64;
+    const auto spec             = SpecBuilder::build(desc, ctx);
+    ASSERT_EQ(spec->entryLayout().planes.size(), 2u);
+    auto cache = test::makeSingleGroupCacheConfig(spec, CacheGroupType::FULL, 2, 2);
+    cache.use_mla = true;
+    cache.tiered_cache_configs.emplace(spec->tag, TieredCacheConfig{2, 2, 64});
+    auto config = std::make_shared<DeviceBlockPoolConfig>(
+        DeviceBlockPoolConfigHelper::createConfigForGroup(cache, cache.group(spec->tag)));
+    DeviceBlockPool pool(config);
+    ASSERT_TRUE(pool.init());
+    ASSERT_EQ(pool.allLayerOffloadStorage().size(), 2u);
+    for (const auto& storage : pool.allLayerOffloadStorage()) {
+        ASSERT_EQ(storage->host_planes.size(), 2u);
+        ASSERT_EQ(storage->resident_planes.size(), 2u);
+        for (size_t p = 0; p < 2; ++p) {
+            EXPECT_EQ(storage->host_planes[p].size(0), 0);
+            EXPECT_TRUE(storage->host_planes[p].is_pinned());
+            EXPECT_EQ(storage->host_planes[p].strides().vec(), storage->resident_planes[p].strides().vec());
+            EXPECT_EQ(storage->host_planes[p].size(1), storage->resident_planes[p].size(1));
+            EXPECT_EQ(storage->host_planes[p].size(2), storage->resident_planes[p].size(2));
+        }
+    }
+}
+
+TEST(DeviceBlockPoolTest, OffloadWithoutAllocatedStorageInitializesVersionTracking) {
+    auto config                       = makeOffloadConfig(false, 6, 2);
+    config->allocate_storage          = false;
+    config->physical_block_count      = 6;
+    config->offload_version_owner     = true;
+    DeviceBlockPool pool(config);
+    ASSERT_TRUE(pool.init());
+    EXPECT_TRUE(pool.allLayerOffloadStorage().empty());
+    const auto blocks = pool.malloc(2);
+    ASSERT_TRUE(blocks.has_value());
+    pool.incRef(*blocks);
+    const auto updates = pool.takeOffloadVersionUpdates();
+    ASSERT_EQ(updates.size(), 2u);
+    for (const auto& [block_id, version] : updates) {
+        EXPECT_GT(block_id, 0);
+        EXPECT_EQ(version, 1);
+    }
+    pool.markOffloadOverwrite({blocks->front()});
+    const auto overwritten = pool.takeOffloadVersionUpdates();
+    ASSERT_EQ(overwritten.size(), 1u);
+    EXPECT_EQ(overwritten.front().first, blocks->front());
+    EXPECT_EQ(overwritten.front().second, 2);
+    pool.decRef(*blocks);
+}
+
 TEST(DeviceBlockPoolTest, ConstructorRejectsInvalidConfigMatrix) {
     std::shared_ptr<const DeviceBlockPoolConfig> null_config;
     EXPECT_ANY_THROW(static_cast<void>(DeviceBlockPool(null_config)));

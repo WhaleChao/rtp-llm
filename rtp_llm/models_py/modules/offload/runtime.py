@@ -18,6 +18,11 @@ if TYPE_CHECKING:
     from rtp_llm.ops import OffloadStorage
 
 
+# policy.admit sorts int64 keys of length next_power_of_2(quota) in a single CTA.
+# Cap LRU quota at 8192 (64 KiB int64 sort buffer) to stay safely inside CTA SMEM/registers.
+LRU_MAX_QUOTA = 8192
+
+
 @dataclass(frozen=True)
 class KVWrite:
     backing_ids: torch.Tensor
@@ -157,6 +162,11 @@ class SparseOffloadRuntime:
                 "offload selection capacity must contain whole request quotas"
             )
         self.quota = maximum // self.max_requests
+        if self.policy == "lru" and triton.next_power_of_2(self.quota) > LRU_MAX_QUOTA:
+            raise ValueError(
+                f"sparse_kv_offload_policy='lru' supports at most {LRU_MAX_QUOTA} hot rows "
+                f"per request (got {self.quota}); use 'rr' for larger hot-cache quotas"
+            )
         self.clock = torch.zeros(
             (self.max_requests,), dtype=torch.int64, device=self.device
         )

@@ -20,12 +20,18 @@ class LayerOffloadPlan:
 
 def _paced_fetch_enabled(default: bool) -> bool:
     try:
-        raw = os.environ["RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH"].strip()
+        raw = os.environ["RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH"].strip().lower()
     except KeyError:
         raw = ""
-    if raw:
-        return raw.lower() in ("1", "true", "yes", "on")
-    return bool(default)
+    if not raw or raw == "auto":
+        return bool(default)
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"invalid RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH={raw!r}; expected auto, true, or false"
+    )
 
 
 def offload_plan_signature(

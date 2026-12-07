@@ -45,6 +45,7 @@ TEST(TieredCacheConfigTest, NoHostBlocksWhenBudgetIsTooSmall) {
 TEST(TieredCacheConfigTest, ResidentCapacityIsDerivedFromSelection) {
     TieredCacheConfig config{0, 0, 8};
     EXPECT_EQ(config.residentRows(4), 8u);
+    EXPECT_ANY_THROW(config.residentRows(0));
     config.max_selected_rows = 9;
     EXPECT_EQ(config.residentRows(4), 12u);
     config.max_selected_rows = std::numeric_limits<uint32_t>::max();
@@ -53,6 +54,43 @@ TEST(TieredCacheConfigTest, ResidentCapacityIsDerivedFromSelection) {
     auto b                = budget();
     b.offload_block_bytes = 0;
     EXPECT_THROW(solveTieredCacheCapacity(b), std::invalid_argument);
+}
+
+TEST(TieredCacheConfigTest, OpaqueEntryLayoutGuardsZeroAndNonDivisibleKernelBlocks) {
+    KVCacheSpecDesc desc;
+    desc.tag               = "csa_kv";
+    desc.cache_type        = OpaqueKV;
+    desc.entry_elems       = 584;
+    desc.entry_dtype       = TYPE_UINT8;
+    desc.entry_count_mode  = OpaqueBlockEntryCountMode::KERNEL_BLOCK_COMPRESSED;
+    desc.compression_ratio = 4;
+    SpecBuildContext ctx;
+    ctx.seq_size_per_block      = 256;
+    ctx.kernel_tokens_per_block = 64;
+    const auto spec             = SpecBuilder::build(desc, ctx);
+    spec->kernel_seq_size_per_block = 0;
+    EXPECT_ANY_THROW(spec->entryLayout());
+    spec->kernel_seq_size_per_block = 512;
+    EXPECT_ANY_THROW(spec->entryLayout());
+    spec->kernel_seq_size_per_block = 96;
+    EXPECT_ANY_THROW(spec->entryLayout());
+    spec->kernel_seq_size_per_block = 64;
+    const auto layout               = spec->entryLayout();
+    EXPECT_EQ(layout.rows_per_page, 16u);
+    EXPECT_EQ(layout.planes.size(), 2u);
+}
+
+TEST(TieredCacheConfigTest, SupportsOver4GiBHostCapacityWithout32BitWrap) {
+    TieredCacheBudget b;
+    b.gpu_bytes              = size_t{8} << 30;
+    b.host_bytes             = size_t{6} << 30;
+    b.fixed_gpu_bytes        = size_t{64} << 20;
+    b.offload_block_bytes    = size_t{16} << 20;
+    b.common_gpu_block_bytes = 8;
+    const auto [hbm, host]   = solveTieredCacheCapacity(b);
+    EXPECT_GT(hbm, 2u);
+    EXPECT_EQ(host, (size_t{6} << 30) / (size_t{16} << 20));
+    EXPECT_GT(static_cast<size_t>(host) * b.offload_block_bytes, size_t{4} << 30);
 }
 
 TEST(TieredCacheConfigTest, TwoHbmBlocksIncludeSentinel) {

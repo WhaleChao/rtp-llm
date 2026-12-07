@@ -3,6 +3,7 @@
 import unittest
 import weakref
 from types import MethodType, SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -222,6 +223,78 @@ class Dsv4OffloadGpuTest(unittest.TestCase):
             production.get_offload_storage(0, "csa_kv"),
         )
         model.release_kv_cache()
+
+    def test_decode_compressed_drains_when_plan_requests_drain(self):
+        from rtp_llm.models_py.modules.dsv4.fp8 import attention as dsv4_attn_mod
+
+        class _StubAttention(dsv4_attn_mod.AttentionFP8):
+            def __init__(self) -> None:
+                torch.nn.Module.__init__(self)
+
+        attn = _StubAttention()
+        attn.layer_id = 0
+        attn.n_heads = 1
+        attn.window_size = 4
+        attn.compress_ratio = 4
+        attn.attn_sink = None
+        attn._kv_cache = object()
+        attn._get_fp8_decode_op = lambda: None
+
+        pool = torch.zeros((2, 32, 1, 584), device="cuda", dtype=torch.uint8)
+        bt = torch.ones((1, 2), device="cuda", dtype=torch.int32)
+        attn._pool_view_3d_fp8 = lambda tag: pool
+        attn._pool_block_table = lambda tag: bt
+        attn._translate_compressed_selection = (
+            lambda raw, bsz, q_len, meta, tag: torch.zeros(
+                (bsz * q_len, 4), device="cuda", dtype=torch.int32
+            )
+        )
+        runtime = SimpleNamespace(
+            begin=Mock(),
+            acquire=Mock(
+                return_value=SimpleNamespace(
+                    indices=torch.zeros((1, 4), device="cuda", dtype=torch.int32)
+                )
+            ),
+            drain=Mock(),
+        )
+        attn.offload_plan = LayerOffloadPlan(runtime, 0, True, True)
+        meta = SimpleNamespace(
+            pool_block_tables={"swa_kv": bt, "csa_kv": bt},
+            swa_abs_idx=torch.zeros((1, 4), device="cuda", dtype=torch.int32),
+            req_id_per_token=torch.zeros((1,), device="cuda", dtype=torch.int32),
+            swa_global_slots=torch.zeros((1, 4), device="cuda", dtype=torch.int32),
+            swa_topk_length=None,
+            compressed_topk_length_by_ratio={},
+        )
+        expected_out = torch.ones((1, 1, 512), device="cuda", dtype=torch.bfloat16)
+        from rtp_llm.models_py.modules.dsv4.fp8.decode import (
+            attention_kernels as dsv4_attn_kernels,
+        )
+        from rtp_llm.models_py.modules.dsv4.fp8.decode import (
+            decode_attn_metadata as dsv4_decode_meta,
+        )
+
+        with (
+            patch.object(
+                dsv4_decode_meta, "get_or_build_sched_meta", return_value=None
+            ),
+            patch.object(
+                dsv4_attn_kernels, "attn_fp8_dual_paged", return_value=expected_out
+            ),
+        ):
+            out = attn._forward_decode_compressed(
+                q=torch.zeros((1, 1, 576), device="cuda", dtype=torch.bfloat16),
+                cmp_local_raw=torch.zeros((1, 4), device="cuda", dtype=torch.int32),
+                bsz=1,
+                q_len=1,
+                attn_metadata=meta,
+                cmp_attn_type="csa_kv",
+                prefetch_started=True,
+            )
+        self.assertIs(out, expected_out)
+        runtime.acquire.assert_called_once_with(0)
+        runtime.drain.assert_called_once_with()
 
     def test_host_fetch_matches_flash_mla_including_scales(self):
         runtime, host_raw, resident_raw = make_runtime()

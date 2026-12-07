@@ -472,30 +472,13 @@ class DeepSeekV4Model(GptModelBase):
         self._materialized = True
         return True
 
-    @staticmethod
-    def _has_enabled_offload_desc(descs: Any) -> bool:
-        if not descs:
-            return False
-        for layer in descs:
-            for desc in layer:
-                try:
-                    policy = desc.offload
-                except AttributeError:
-                    policy = None
-                if policy is not None and policy.enabled:
-                    return True
-        return False
-
     def _initialize_sparse_offload(self) -> None:
         if self.kv_cache is None:
             return
-        try:
-            descs = self.config.kv_cache_spec_descs
-        except AttributeError:
-            descs = None
-        if not self._has_enabled_offload_desc(descs):
+        if not self._has_enabled_sparse_offload():
             self.release_sparse_kv_offload()
             return
+        descs = self.config.kv_cache_spec_descs
         from rtp_llm.models_py.modules.offload.plan import (
             build_offload_plans,
             offload_plan_signature,
@@ -504,6 +487,10 @@ class DeepSeekV4Model(GptModelBase):
         max_write_rows = self.offload_max_write_rows(
             self._max_generate_batch_size, self._gen_num_per_cycle
         )
+        # Keep paced_fetch=False on DSV4: each CSA layer owns an independent
+        # single-layer runtime and fetches synchronously right before attention
+        # (never overlapping MegaMoE). B200 microbenchmarks showed 16-CTA paced
+        # fetch regresses V4 Pro solo fetch by +18% (+1.69 ms/step).
         storage_signature = offload_plan_signature(self.kv_cache, descs)
         # Multiple speculative wrappers initialize the same model. Keep
         # runtimes and staging addresses used by already captured graphs.
@@ -520,34 +507,22 @@ class DeepSeekV4Model(GptModelBase):
         self._offload_signature = signature
 
     def release_model_kv_cache_resources(self) -> None:
-        try:
-            v4 = self.v4
-        except AttributeError:
+        if self.v4 is None:
             return
-        if v4 is None:
-            return
-        for layer in v4.layers:
+        for layer in self.v4.layers:
             attn = layer.attn
             attn._kv_cache = None
             attn._block_tables_by_type = None
 
     def release_model_offload_resources(self) -> None:
-        try:
-            v4 = self.v4
-        except AttributeError:
+        if self.v4 is None:
             return
-        if v4 is None:
-            return
-        for layer in v4.layers:
+        for layer in self.v4.layers:
             attn = layer.attn
             attn.offload_plan = None
-            try:
-                compressor = attn.compressor
-            except AttributeError:
-                compressor = None
-            if compressor is not None:
-                compressor.offload_plan = None
-                compressor.offload_staging = None
+            if attn.compressor is not None:
+                attn.compressor.offload_plan = None
+                attn.compressor.offload_staging = None
 
     def _should_capture_cuda_graph(self, attn: Any, is_target_verify: bool) -> bool:
         return not (bool(attn.is_prefill) and not is_target_verify)
