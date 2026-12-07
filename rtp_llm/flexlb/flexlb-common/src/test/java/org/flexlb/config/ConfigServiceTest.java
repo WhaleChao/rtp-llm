@@ -352,12 +352,17 @@ class ConfigServiceTest {
                       "availability":{"maxEngineRequests":128}}}}}
                     """.formatted(expression));
             assertEquals(expression, config.getRouter().getRoles().getDecode().getCostEstimator().getExpression());
-            assertEquals(-1, config.getRouter().getRoles().getDecode().getAvailability().getMaxKvUsagePercent());
+            assertEquals(128L, config.getRouter().getRoles().getDecode().getAvailability().getMaxEngineRequests());
         }
+    }
+
+    @Test
+    void overridingDecodeCostAlonePreservesAvailabilityDefaults() {
         FlexlbConfig config = ConfigTestFixtures.parse("""
                 {"router":{"roles":{"decode":{"costEstimator":{"expression":"running_size"}}}}}
                 """);
         assertEquals(-1L, config.getRouter().getRoles().getDecode().getAvailability().getMaxEngineRequests());
+        assertEquals(-1L, config.getRouter().getRoles().getDecode().getAvailability().getMaxKvUsagePercent());
     }
 
     
