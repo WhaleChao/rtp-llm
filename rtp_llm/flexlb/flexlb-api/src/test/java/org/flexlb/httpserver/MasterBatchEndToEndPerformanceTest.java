@@ -100,6 +100,7 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Stream;
 
+import static org.flexlb.constant.CommonConstants.LOGICAL_WORKER_ENGINE_INDEX_SEPARATOR;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -1364,11 +1365,13 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
                     for (var target : route.accepted().addresses().entrySet()) {
                         RoleType role = target.getKey();
                         String address = target.getValue();
-                        WorkerEndpoint endpoint = endpointRegistry.get(role, address);
+                        // Each mock frontend has one engine. Its registry key includes index 0.
+                        String logicalAddress = address + LOGICAL_WORKER_ENGINE_INDEX_SEPARATOR + 0;
+                        WorkerEndpoint endpoint = endpointRegistry.get(role, logicalAddress);
                         assertTrue(
                                 endpoint != null,
                                 "completed route must retain its actual worker endpoint: "
-                                        + address);
+                                        + logicalAddress);
                         TaskInfo task = new TaskInfo();
                         task.setRequestId(Long.toString(route.requestId()));
                         task.setInputLength(route.accepted().inputLength());

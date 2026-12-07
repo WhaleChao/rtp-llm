@@ -4,7 +4,6 @@ import org.flexlb.balance.PlacementResult;
 import org.flexlb.balance.delivery.DeliveryStrategy;
 import org.flexlb.balance.scheduler.EndpointEventProjector;
 import org.flexlb.balance.strategy.CostBasedPrefillStrategy;
-import org.flexlb.balance.strategy.SelectedRole;
 import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.dao.master.WorkerStatusResponse;
@@ -30,18 +29,26 @@ import static org.mockito.Mockito.mock;
 class PrefillAdmissionFailurePerformanceTest {
     @Test
     void unchangedFleetDoesNotAllocatePerWorker() throws Throwable {
-        var classify =
+        var lookup =
                 MethodHandles.privateLookupIn(
-                                CostBasedPrefillStrategy.class, MethodHandles.lookup())
-                        .findStatic(
-                                CostBasedPrefillStrategy.class,
-                                "classifyAdmissionFailure",
-                                MethodType.methodType(
-                                        PlacementResult.class,
-                                        List.class,
-                                        int.class,
-                                        RoleType.class,
-                                        String.class));
+                        CostBasedPrefillStrategy.class, MethodHandles.lookup());
+        var discoveryType =
+                lookup.findClass(CostBasedPrefillStrategy.class.getName() + "$EndpointDiscovery");
+        var newDiscovery =
+                lookup.findConstructor(
+                        discoveryType,
+                        MethodType.methodType(
+                                void.class, List.class, List.class, int.class, boolean.class));
+        var classify =
+                lookup.findStatic(
+                        CostBasedPrefillStrategy.class,
+                        "classifyAdmissionFailure",
+                        MethodType.methodType(
+                                PlacementResult.class,
+                                discoveryType,
+                                int.class,
+                                RoleType.class,
+                                String.class));
         var bean = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
         assertTrue(bean.isThreadAllocatedMemorySupported());
         bean.setThreadAllocatedMemoryEnabled(true);
@@ -67,21 +74,24 @@ class PrefillAdmissionFailurePerformanceTest {
                 directory.add(
                         new EndpointRegistry.PrefillRoutingEntry(status.getIpPort(), endpoint));
             }
-            directory = List.copyOf(directory);
-            PlacementResult<SelectedRole, RoleType> result = null;
+            // The stable directory has no eligible workers. Keep discovery outside the measured
+            // loop.
+            var classifyFleet =
+                    classify.bindTo(
+                            newDiscovery.invoke(
+                                    List.copyOf(directory), List.of(), workerCount, false));
+            PlacementResult<?, ?> result = null;
             for (int i = 0; i < 10_000; i++) {
                 result =
-                        (PlacementResult<SelectedRole, RoleType>)
-                                classify.invokeExact(
-                                        directory, 50, RoleType.PREFILL, (String) null);
+                        (PlacementResult<?, ?>)
+                                classifyFleet.invokeExact(50, RoleType.PREFILL, (String) null);
             }
             long before = bean.getThreadAllocatedBytes(threadId);
             long started = System.nanoTime();
             for (int i = 0; i < 10_000; i++) {
                 result =
-                        (PlacementResult<SelectedRole, RoleType>)
-                                classify.invokeExact(
-                                        directory, 50, RoleType.PREFILL, (String) null);
+                        (PlacementResult<?, ?>)
+                                classifyFleet.invokeExact(50, RoleType.PREFILL, (String) null);
             }
             long nsPerFailure = (System.nanoTime() - started) / 10_000;
             long bytesPerFailure = (bean.getThreadAllocatedBytes(threadId) - before) / 10_000;
