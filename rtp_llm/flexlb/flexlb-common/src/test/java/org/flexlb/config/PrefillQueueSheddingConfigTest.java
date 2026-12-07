@@ -1,5 +1,6 @@
 package org.flexlb.config;
 
+import org.flexlb.service.config.merger.FlexlbConfigMerger;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -8,6 +9,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+/**
+ * Verifies Prefill eviction settings and queue deadlines for the supported scheduler modes.
+ */
 class PrefillQueueSheddingConfigTest {
     private FlexlbConfig parse(String body) {
         return ConfigTestFixtures.parse("{\"scheduler\":{\"type\":\"QUEUE\","
@@ -77,10 +81,31 @@ class PrefillQueueSheddingConfigTest {
         }
     }
 
-    @Test void remainsDisabledByDefault() {
-        var config = ConfigTestFixtures.parse("{\"scheduler\":{\"type\":\"QUEUE\"},\"dispatcher\":{\"type\":\"NON_BATCH\"}}");
-        assertNull(config.queueScheduler().getPrefillQueueShedding());
+    @Test void omissionAndEmptyObjectEnableSheddingWithTheSameDeadline() {
+        for (FlexlbConfig config : java.util.List.of(ConfigTestFixtures.parse("{}"), parse("{}"))) {
+            assertTrue(config.queueScheduler().activePrefillQueueShedding().isEnable());
+            assertEquals(61_000L, config.queueScheduler().resolveExpiresAtMs(1_000L));
+        }
+    }
+
+    @Test void explicitDisableRemovesEvictionAndTheSheddingDeadline() {
+        var config = parse("{\"enable\":false}");
+        assertNull(config.queueScheduler().activePrefillQueueShedding());
         assertEquals(3_601_000L, config.queueScheduler().resolveExpiresAtMs(1_000L));
+        assertThrows(RuntimeException.class, () -> parse("{\"enable\":\"false\"}"));
+    }
+
+    @Test void mergedSourcesRespectDisableAndApplyDefaultsOnlyInCompatibleModes() {
+        var disabled = FlexlbConfigMerger.merge(ConfigTestFixtures.parse("{}"),
+                "{\"scheduler\":{\"prefillQueueShedding\":{\"enable\":false}}}", "test");
+        var updated = FlexlbConfigMerger.merge(disabled, "{\"scheduler\":{\"queueTimeoutMs\":70000}}", "test");
+        assertNull(updated.queueScheduler().activePrefillQueueShedding());
+        var batch = FlexlbConfigMerger.merge(updated, "{\"dispatcher\":{\"type\":\"BATCH\"}}", "test");
+        assertNull(batch.queueScheduler().activePrefillQueueShedding());
+        assertNull(ConfigTestFixtures.parse("{\"dispatcher\":{\"type\":\"BATCH\"}}")
+                .queueScheduler().activePrefillQueueShedding());
+        var queued = FlexlbConfigMerger.merge(batch, "{\"dispatcher\":{\"type\":\"NON_BATCH\"}}", "test");
+        assertTrue(queued.queueScheduler().activePrefillQueueShedding().isEnable());
     }
 
     @Test void deadlineBudgetRequiresExplicitCalibrationAndTokenAccounting() {

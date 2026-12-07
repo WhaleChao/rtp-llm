@@ -47,6 +47,10 @@ public final class FlexlbConfigMerger {
             dispatcher.put("prefillCostOrder", single);
         }
         FlexlbConfigValidator.validateDocumentShape(overrides, merged);
+        // A mode change must drop an inherited queue policy. Keep explicit overrides for validation.
+        if (!queuedNonBatch && !overrides.path("scheduler").has("prefillQueueShedding")) {
+            merged.with("scheduler").putNull("prefillQueueShedding");
+        }
         return parseMergedConfig(merged, sourceName);
     }
 

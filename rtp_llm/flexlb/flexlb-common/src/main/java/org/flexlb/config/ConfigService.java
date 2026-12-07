@@ -144,6 +144,9 @@ public class ConfigService {
             JsonNode dispatch = tree.path("dispatcher");
             boolean queuedNonBatch = config.isQueue()
                     && config.getDispatcher().getType() == DispatcherConfig.Type.NON_BATCH;
+            if (!queuedNonBatch && !tree.path("scheduler").has("prefillQueueShedding")) {
+                config.getScheduler().setPrefillQueueShedding(null);
+            }
             if (!dispatch.has("smoothPrefillDispatch")) {
                 config.getDispatcher().setSmoothPrefillDispatch(queuedNonBatch);
             }
@@ -264,6 +267,16 @@ public class ConfigService {
                             "scheduler.type",
                             startupDecisionTopology.schedulerType().name(),
                             Set.of("DIRECT", "QUEUE"));
+            // The eviction monitor is created with the global queue at startup.
+            if (scheduler.path("prefillQueueShedding") instanceof ObjectNode policy
+                    && policy.path("enable").isBoolean()) {
+                var current = loadBalanceConfig().getScheduler().getPrefillQueueShedding();
+                if (current != null && policy.get("enable").booleanValue() != current.isEnable()) {
+                    policy.remove("enable");
+                    changed = true;
+                    log.warn("Changing scheduler.prefillQueueShedding.enable requires a Master restart");
+                }
+            }
             if (scheduler.get("decision") instanceof ObjectNode decision) {
                 changed |= preserveWorkerDecisionType(decision);
             }

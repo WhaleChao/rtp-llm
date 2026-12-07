@@ -107,7 +107,7 @@ final class GlobalQueueCoordinator implements AutoCloseable {
         this.availability = Objects.requireNonNull(availability, "availability");
         this.priorityOrdering = resolvePriorityOrdering(checkedConfig);
         PrefillQueueSheddingConfig sheddingConfig = checkedConfig.loadBalanceConfig()
-                .queueScheduler().getPrefillQueueShedding();
+                .queueScheduler().activePrefillQueueShedding();
         this.shedding = sheddingConfig == null ? null : new PrefillSheddingMonitor(
                 sheddingConfig, router, priorityOrdering, this::evictPoolVictim);
         this.orderedQueue = new OrderedRequestQueue(priorityOrdering);

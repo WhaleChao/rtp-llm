@@ -25,16 +25,24 @@ public final class SchedulerConfig {
     /** How queued requests form decision groups. */
     private DecisionPolicyConfig decision = new DecisionPolicyConfig();
 
+    private PrefillQueueSheddingConfig prefillQueueShedding = new PrefillQueueSheddingConfig();
+
+    /** Returns the policy used for both the eviction monitor and the queue deadline. */
+    public PrefillQueueSheddingConfig activePrefillQueueShedding() {
+        return prefillQueueShedding != null && prefillQueueShedding.isEnable() ? prefillQueueShedding : null;
+    }
+
     public static SchedulerConfig direct() {
         SchedulerConfig config = new SchedulerConfig();
         config.type = Type.DIRECT;
+        config.prefillQueueShedding = null;
         return config;
     }
 
     public long resolveExpiresAtMs(long admissionTimeMs) {
         // Shedding never extends the queue deadline: its hard wait cap also
         // tightens the absolute scheduling deadline for queued requests.
-        long timeoutMs = prefillQueueShedding == null
+        long timeoutMs = activePrefillQueueShedding() == null
                 ? queueTimeoutMs
                 : Math.min(queueTimeoutMs, prefillQueueShedding.getMaxWaitMs());
         return admissionTimeMs > Long.MAX_VALUE - timeoutMs
@@ -46,6 +54,4 @@ public final class SchedulerConfig {
         DIRECT,
         QUEUE
     }
-
-private PrefillQueueSheddingConfig prefillQueueShedding;
 }

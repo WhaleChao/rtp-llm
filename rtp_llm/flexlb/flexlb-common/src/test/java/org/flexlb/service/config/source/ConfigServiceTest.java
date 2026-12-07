@@ -385,6 +385,22 @@ class ConfigServiceTest {
     }
 
     @Test
+    void sheddingSwitchTakesEffectAtStartupAndSurvivesUnrelatedUpdates() {
+        FakeConfigSource source = new FakeConfigSource("Nacos", 200, """
+                {"schemaVersion":3,"scheduler":{"prefillQueueShedding":{"enable":false}}}
+                """);
+        ConfigService service = createService(List.of(environmentSource(Map.of()), source));
+        assertThat(service.loadBalanceConfig().queueScheduler().activePrefillQueueShedding()).isNull();
+
+        source.emit("""
+                {"schemaVersion":3,"scheduler":{"prefillQueueShedding":{"enable":true},"queueTimeoutMs":90000}}
+                """);
+        var scheduler = service.loadBalanceConfig().queueScheduler();
+        assertThat(scheduler.activePrefillQueueShedding()).isNull();
+        assertThat(scheduler.resolveExpiresAtMs(0)).isEqualTo(90000);
+    }
+
+    @Test
     void arraysReplaceAsAWholeAndJsonNullIsRejected() {
         FakeConfigSource source =
                 new FakeConfigSource(

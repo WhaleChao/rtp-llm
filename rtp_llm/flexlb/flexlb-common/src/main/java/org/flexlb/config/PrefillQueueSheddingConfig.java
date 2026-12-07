@@ -3,11 +3,15 @@ package org.flexlb.config;
 import lombok.Getter;
 import lombok.Setter;
 
-/** Optional overload control for requests waiting for Prefill placement. */
+/**
+ * Controls eviction of requests waiting for Prefill placement.
+ */
 @Getter
 @Setter
 public final class PrefillQueueSheddingConfig {
     public static final double DEFAULT_MIN_ACCEPTING_WORKER_PERCENT = 10.0;
+    private boolean enable = true;
+
     /** Actual placement-queue age before soft eviction may start; not predicted work. */
     private long expectedWaitThresholdMs = 30_000L;
     /** Hard request waiting deadline; recovery never extends it. */
