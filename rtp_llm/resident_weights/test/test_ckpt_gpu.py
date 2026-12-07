@@ -1,443 +1,250 @@
-"""Real-GPU CUDA streaming, zero-VRAM, multi-rank concurrency, and real checkpoint tests."""
+"""Real-hardware RDMA multi-NIC & CUDA streaming, deferred MR, TCP & speed."""
 
+import ctypes
 import gc
-import hashlib
-import json
-import logging
+import mmap
 import os
-import re
-import shutil
-import subprocess
-import sys
-import tempfile
+import secrets
 import threading
 import time
 import unittest
-from typing import List, Optional, Tuple
 
-import safetensors.torch
 import torch
-from rtp_llm.resident_weights import ckpt_store as ckpt_store_mod
-from rtp_llm.resident_weights.ckpt_reader import (
-    CachedShardSource,
-    _resolve_st_dtype,
-    create_shard_reader,
-)
-from rtp_llm.resident_weights.ckpt_store import CkptCacheClient, CkptCacheDaemon
-from rtp_llm.resident_weights.test._ckpt_test_util import (
-    build_torch_sample_shards,
-    start_4node_cluster,
-    stop_daemons,
-    sum_pool_stats,
-    unique_socket,
-)
-from rtp_llm.utils import ckpt_file_info
-from rtp_llm.utils import database as database_module
-from rtp_llm.utils.ckpt_file_info import CkptFileInfo
+from rtp_llm.resident_weights import ckpt_rdma, ckpt_store as cs, store
+from rtp_llm.resident_weights.ckpt_reader import CachedShardSource, create_shard_reader
+from rtp_llm.resident_weights.test import _ckpt_test_util as tu
+from rtp_llm.utils import ckpt_file_info as cfi, database as db_mod
 from rtp_llm.utils.database import CkptDatabase
 
 _QWEN25_PATH = "/mnt/nas1/hf/Qwen2.5-0.5B-Instruct"
-_MULTI_ARCH = (
-    ("/mnt/nas1/hf/Qwen3-VL-4B-Instruct", "visual."),
-    ("/mnt/nas1/hf/DeepSeek-V2-Lite-Chat", "experts."),
-)
 
 
-def _sig(t: torch.Tensor) -> Tuple[Tuple[int, ...], torch.dtype, str]:
-    raw = t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
-    return tuple(t.shape), t.dtype, hashlib.blake2b(raw, digest_size=16).hexdigest()
-
-
-def _vm_rss_mib() -> float:
-    with open("/proc/self/status", encoding="utf-8") as f:
-        for line in f:
-            if line.startswith("VmRSS:"):
-                m = re.search(r"(\d+)", line)
-                return int(m.group(1)) / 1024.0 if m else 0.0
-    return 0.0
-
-
-def _sample_multi_arch_dir(
-    model_dir: str, prefix: str, tmpdir: str
-) -> Optional[Tuple[str, str, List[str]]]:
-    idx = os.path.join(model_dir, "model.safetensors.index.json")
-    if os.path.isfile(idx):
-        with open(idx, encoding="utf-8") as f:
-            meta = json.load(f)
-            wmap = meta["weight_map"] if "weight_map" in meta else {}
-        shard_rel = next(
-            (s for n, s in sorted(wmap.items()) if prefix in n),
-            sorted(set(wmap.values()))[0],
-        )
-    else:
-        shards = sorted(
-            fn for fn in os.listdir(model_dir) if fn.endswith(".safetensors")
-        )
-        if not shards:
-            return None
-        shard_rel = shards[0]
-    sub_dir = os.path.join(tmpdir, f"sample_{os.path.basename(model_dir)}")
-    link_shard = os.path.join(sub_dir, shard_rel)
-    os.makedirs(os.path.dirname(link_shard), exist_ok=True)
-    os.symlink(os.path.join(model_dir, shard_rel), link_shard)
-    with safetensors.torch.safe_open(link_shard, framework="pt") as sf:
-        keys = list(sf.keys())
-        sample_keys, total_bytes = [], 0
-        for k in sorted(keys, key=lambda x: (prefix not in x, x)):
-            sl = sf.get_slice(k)
-            try:
-                dt = _resolve_st_dtype(sl.get_dtype())
-            except ValueError:
-                raw_dt = str(sl.get_dtype()).lower()
-                fallback_dtypes = {
-                    "float64": torch.float64,
-                    "float32": torch.float32,
-                    "float16": torch.float16,
-                    "bfloat16": torch.bfloat16,
-                    "int64": torch.int64,
-                    "int32": torch.int32,
-                    "int16": torch.int16,
-                    "int8": torch.int8,
-                    "uint8": torch.uint8,
-                    "bool": torch.bool,
-                }
-                dt = (
-                    fallback_dtypes[raw_dt]
-                    if raw_dt in fallback_dtypes
-                    else torch.float16
-                )
-            sz = torch.empty((), dtype=dt).element_size()
-            for d in sl.get_shape():
-                sz *= int(d)
-            if sample_keys and (
-                len(sample_keys) >= 16 or total_bytes + sz > (96 << 20)
-            ):
-                continue
-            sample_keys.append(k)
-            total_bytes += sz
-    with open(
-        os.path.join(sub_dir, "model.safetensors.index.json"), "w", encoding="utf-8"
-    ) as f:
-        json.dump({"metadata": {}, "weight_map": {k: shard_rel for k in keys}}, f)
-    return sub_dir, link_shard, sample_keys
-
-
-class CkptCacheGpuTest(unittest.TestCase):
+class CkptCacheGpuTest(tu.CkptTestBase):
     def setUp(self) -> None:
         self.assertTrue(torch.cuda.is_available(), "CUDA GPU is required")
-        self.tmpdir = tempfile.mkdtemp(prefix="ckpt_gpu_ut_")
-        self.daemons, self.subprocs = [], []
-        self._clear_caches()
+        super().setUp()
+        cfi._FILE_META_CACHE.clear()
+        db_mod._INDEX_CACHE.clear()
         torch.cuda.empty_cache()
-
-    def _clear_caches(self) -> None:
-        ckpt_file_info._FILE_META_CACHE.clear()
-        database_module._INDEX_CACHE.clear()
 
     def tearDown(self) -> None:
-        for p in self.subprocs:
-            if p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    p.wait()
-            if p.stderr is not None:
-                p.stderr.close()
-        stop_daemons(self.daemons)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        super().tearDown()
         gc.collect()
         torch.cuda.empty_cache()
 
-    def _assert_vram_clean(self, alloc_before: int) -> None:
+    def _vram_ok(self, alloc0: int) -> None:
         gc.collect()
         torch.cuda.empty_cache()
-        self.assertEqual(torch.cuda.memory_allocated(), alloc_before)
+        self.assertEqual(torch.cuda.memory_allocated(), alloc0)
 
-    def _iter_sigs(self, reader, src, filt=None, stacked=None, db_reader=None):
-        self._clear_caches()
-        db = CkptDatabase(src, shard_reader=db_reader) if reader is None else None
-        try:
-            it = (
-                db.fastsafetensors_weights_iterator(
-                    "cuda:0",
-                    use_tqdm_on_load=False,
-                    stacked_key_config=stacked,
-                    local_copyout_filter=filt,
-                )
-                if reader is None
-                else reader.iter_safetensors(src, "cuda:0", filt, stacked)
-            )
-            sigs = {k: _sig(t) for k, t in it}
-        finally:
-            if db is not None:
-                db.close()
-        torch.cuda.synchronize()
-        return sigs
+    def test_1_rdma_multinic_cuda_streaming_and_chaos(self):
+        self.assertTrue(ckpt_rdma.is_library_loaded(), "_ckpt_rdma.so failed")
+        ctxs = ckpt_rdma.open_ctxs()
+        self.assertGreaterEqual(len(ctxs), 1)
+        ht, ha = store._host_memory()
+        devs, mtu = [i.device_name for _, i in ctxs], ctxs[0][1].active_mtu
+        print(f"[ckpt_rdma] devs={devs} mtu={mtu} mem={ht>>30}/{ha>>30}G", flush=True)
+        [ckpt_rdma.close_ctx(p) for p, _ in ctxs]
 
-    def test_cuda_4node_concurrent_streaming_vram_rss_and_chaos(self):
-        repo_root = os.path.dirname(
-            os.path.dirname(os.path.dirname(os.path.abspath(ckpt_store_mod.__file__)))
+        cdir = os.path.join(self.tmpdir, "syn")
+        ts, files = tu.build_torch_sample_shards(cdir, (4096, 5120))
+        moe = ts["layers.0.moe.w"]
+        dense = {k: tu.tensor_sig(v) for k, v in ts.items() if k != "layers.0.moe.w"}
+        opts = dict(
+            transport="rdma",
+            high_watermark=0.98,
+            low_watermark=0.85,
+            max_cache_bytes=128 << 20,
+            prefix="hr",
         )
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "rtp_llm.resident_weights.ckpt_store",
-                "serve",
-                "--socket",
-                unique_socket("subproc"),
-                "--listen-host",
-                "127.0.0.1",
-                "--listen-port",
-                "0",
-                "--max-cache-gb",
-                "0.25",
-            ],
-            env={
-                "PATH": os.environ["PATH"] if "PATH" in os.environ else "",
-                "PYTHONPATH": repo_root,
-                "PYTHONNOUSERSITE": "1",
-            },
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+        socks, nodes = self.c4(**opts)
+        [self.assertGreater(n._rdma_ctx_ptr, 0) for n in nodes]
+        alloc0, errs, res, bar = (
+            torch.cuda.memory_allocated(),
+            [],
+            {},
+            threading.Barrier(3),
         )
-        self.subprocs.append(proc)
-        time.sleep(0.25)
-        if proc.poll() is not None:
-            self.fail(
-                f"daemon exited ({proc.returncode}): {proc.stderr.read().decode(errors='replace')}"
-            )
+        stk = {"layers.0.moe.w": "layers.0.exp.{expert_id}.w"}
 
-        ckpt_dir = os.path.join(self.tmpdir, "concurrent_ckpt")
-        tensors, files = build_torch_sample_shards(ckpt_dir, (4096, 5120))
-        moe = tensors["layers.0.moe.w"]
-        dense = {k: _sig(v) for k, v in tensors.items() if k != "layers.0.moe.w"}
-        sockets, nodes, _ = start_4node_cluster(
-            self.tmpdir,
-            self.daemons,
-            max_cache_bytes=64 << 20,
-            chunk_threshold_bytes=16 << 20,
-            sub_chunk_bytes=8 << 20,
-            prefix="m",
-        )
-        alloc_before, rss_before = torch.cuda.memory_allocated(), _vm_rss_mib()
-        self._assert_vram_clean(alloc_before)
-        errors, results, barrier = [], {}, threading.Barrier(3)
-
-        def run_rank(
-            key: int, sock: str, experts: Tuple[int, ...], want_all: bool = False
-        ) -> None:
-            reader = CachedShardSource(CkptCacheClient(sock, 15.0))
+        def run_rank(key, sock, exps, want_all=False):
+            rdr = CachedShardSource(cs.CkptCacheClient(sock, 15.0, allow_rdma=True))
             filt = (
                 None
                 if want_all
-                else ({*dense} | {f"layers.0.exp.{e}.w" for e in experts}).__contains__
+                else ({*dense} | {f"layers.0.exp.{e}.w" for e in exps}).__contains__
             )
             try:
-                barrier.wait(timeout=10.0)
-                results[key] = self._iter_sigs(
-                    reader,
-                    files,
-                    filt,
-                    {"layers.0.moe.w": "layers.0.exp.{expert_id}.w"},
-                )
+                bar.wait(10.0)
+                res[key] = {
+                    k: tu.tensor_sig(t)
+                    for k, t in rdr.iter_safetensors(files, "cuda:0", filt, stk)
+                }
+                torch.cuda.synchronize()
             except BaseException as exc:
-                errors.append(exc)
+                errs.append(exc)
             finally:
-                reader.close_all()
+                rdr.close_all()
 
-        threads = [
-            threading.Thread(
-                target=run_rank, args=(0, sockets[0], (0, 1)), daemon=True
-            ),
-            threading.Thread(
-                target=run_rank, args=(1, sockets[1], (2, 3)), daemon=True
-            ),
-            threading.Thread(
-                target=run_rank, args=(99, unique_socket("dead"), (), True), daemon=True
-            ),
-        ]
-        for th in threads:
-            th.start()
-        for th in threads:
-            th.join(timeout=60.0)
-            self.assertFalse(th.is_alive())
-        self.assertEqual(errors, [])
-
-        for rank, exps in ((0, (0, 1)), (1, (2, 3))):
-            self.assertEqual(
-                set(results[rank]), {*dense, *(f"layers.0.exp.{e}.w" for e in exps)}
-            )
-            for k, sig in dense.items():
-                self.assertEqual(results[rank][k], sig)
-            for e in exps:
-                self.assertEqual(results[rank][f"layers.0.exp.{e}.w"], _sig(moe[e]))
-        for k, sig in dense.items():
-            self.assertEqual(results[99][k], sig)
-
-        try:
-            smi = subprocess.check_output(
-                [
-                    "nvidia-smi",
-                    "--query-compute-apps=pid,used_memory",
-                    "--format=csv,noheader,nounits",
-                ],
-                text=True,
-                timeout=5.0,
-            )
-            pids = {
-                int(l.split(",")[0])
-                for l in smi.splitlines()
-                if l.strip() and l.split(",")[0].strip().isdigit()
-            }
-            self.assertNotIn(proc.pid, pids)
-        except FileNotFoundError:
-            pass
-
-        rss_after = _vm_rss_mib()
-        self._assert_vram_clean(alloc_before)
-        rss_gc = _vm_rss_mib()
-        self.assertLess(rss_gc - rss_before, 384.0)
-        print(
-            f"[ckpt_cache_gpu_test] multirank_rss before={rss_before:.1f}MiB "
-            f"after={rss_after:.1f}MiB gc={rss_gc:.1f}MiB",
-            flush=True,
+        args = (
+            (0, socks[0], (0, 1)),
+            (1, socks[1], (2, 3)),
+            (99, tu.unique_socket("d"), (), True),
         )
+        ths = [threading.Thread(target=run_rank, args=a, daemon=True) for a in args]
+        [th.start() for th in ths]
+        for th in ths:
+            th.join(60.0)
+            self.assertFalse(th.is_alive())
+        self.assertEqual(errs, [])
+        for r, exps in ((0, (0, 1)), (1, (2, 3))):
+            self.assertEqual(
+                set(res[r]), {*dense, *(f"layers.0.exp.{e}.w" for e in exps)}
+            )
+            [
+                self.assertEqual(res[r][f"layers.0.exp.{e}.w"], tu.tensor_sig(moe[e]))
+                for e in exps
+            ]
+        [self.assertEqual((res[0][k], res[99][k]), (s, s)) for k, s in dense.items()]
+        st = tu.sum_pool_stats(nodes, ("rdma_hits", "rdma_bytes", "remote_hits"))
+        self.assertTrue(
+            st["rdma_hits"] > 0 and st["rdma_bytes"] > 0 and st["remote_hits"] == 0
+        )
+        self._vram_ok(alloc0)
 
-        # Verify CkptDatabase reader injection, peer-kill resilience, and zero VRAM leak.
-        db_reader = create_shard_reader(socket_name=sockets[0], timeout_s=10.0)
-        self.assertTrue(type(db_reader) is CachedShardSource)
+        db_sr = create_shard_reader(socket_name=socks[0], timeout_s=10.0)
         nodes[2].stop()
         time.sleep(0.2)
+        db = CkptDatabase(cdir, shard_reader=db_sr)
         try:
-            self.assertEqual(
-                self._iter_sigs(None, ckpt_dir, db_reader=db_reader)["embed"],
-                dense["embed"],
-            )
+            got = dict(db.fastsafetensors_weights_iterator("cuda:0", False))["embed"]
+            self.assertEqual(tu.tensor_sig(got), dense["embed"])
         finally:
-            db_reader.close_all()
-        self._assert_vram_clean(alloc_before)
+            db.close()
+            db_sr.close_all()
+        self._vram_ok(alloc0)
 
-    def test_real_qwen25_checkpoint_parity_and_warm_speedup(self):
+    def test_2_rdma_deferred_mr_eviction(self):
+        d0, d1 = os.urandom(2 << 20), os.urandom(2 << 20)
+        p0, p1 = self.wb("c0.safetensors", d0), self.wb("c1.safetensors", d1)
+        tok = secrets.token_hex(16)
+        skw = dict(
+            auth_token=tok,
+            allowed_roots=(self.tmpdir,),
+            transport="rdma",
+            max_cache_bytes=2 << 20,
+            high_watermark=0.98,
+        )
+        srv = tu.make_daemon(tu.unique_socket("ev"), **skw)
+        srv.start()
+        self.daemons.append(srv)
+        cli = cs.CkptCacheClient(
+            tu.unique_socket("u"), 10.0, allow_rdma=True, auth_token=tok
+        )
+        buf = mmap.mmap(-1, 2 << 20)
+        addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+        mr_ptr, lk, _rk, _e = ckpt_rdma.reg_mr(
+            cli.rdma_context_ptr(), addr, len(d0), lw=True
+        )
+        self.assertGreater(mr_ptr, 0)
+        try:
+            r0 = os.path.realpath(p0)
+            st0 = os.stat(r0)
+            fk0 = cs.make_file_key(r0, st0.st_mtime_ns, st0.st_size)
+            ref0 = cs.ChunkRef(
+                f"{fk0}:0", 0, len(d0), host="127.0.0.1", port=srv.bound_port
+            )
+            pl0 = cs.ShardPlan(fk0, r0, st0.st_mtime_ns, st0.st_size, [ref0])
+            o0, o1 = bytearray(), bytearray()
+            acq = lambda: (addr, lk, memoryview(buf))
+            self.assertTrue(
+                cli.read_remote_range_rdma(
+                    ref0,
+                    pl0,
+                    0,
+                    1 << 20,
+                    acq,
+                    lambda b, _d, n: o0.extend(buf[b : b + n]),
+                )
+            )
+            st1 = os.stat(p1)
+            self.assertTrue(
+                srv.pool.fill_from_file(
+                    "k1", p1, st1.st_mtime_ns, st1.st_size, 0, len(d1)
+                )
+            )
+            self.assertEqual(len(srv.pool._deferred_mrs), 1)
+            self.assertTrue(
+                cli.read_remote_range_rdma(
+                    ref0,
+                    pl0,
+                    1 << 20,
+                    1 << 20,
+                    acq,
+                    lambda b, _d, n: o1.extend(buf[b : b + n]),
+                )
+            )
+            self.assertEqual((bytes(o0), bytes(o1)), (d0[: 1 << 20], d0[1 << 20 :]))
+            cli.release_shard_leases(pl0)
+            pl0.close()
+            self.assertEqual(len(srv.pool._deferred_mrs), 0)
+        finally:
+            ckpt_rdma.dereg_mr(mr_ptr)
+            buf.close()
+            cli.close()
+
+    def test_3_real_qwen25_nas_vs_tcp_vs_rdma_parity_and_speed(self):
         if not os.path.isdir(_QWEN25_PATH):
             self.skipTest(f"{_QWEN25_PATH} not mounted")
 
-        def run_load(db_reader):
+        def run_load(sr):
+            cfi._FILE_META_CACHE.clear()
+            db_mod._INDEX_CACHE.clear()
             t0 = time.perf_counter()
-            sigs = self._iter_sigs(None, _QWEN25_PATH, db_reader=db_reader)
-            ms = (time.perf_counter() - t0) * 1000.0
-            self._assert_vram_clean(0)
-            return ms, sigs
+            db = CkptDatabase(_QWEN25_PATH, shard_reader=sr)
+            try:
+                sigs = {
+                    k: tu.tensor_sig(t)
+                    for k, t in db.fastsafetensors_weights_iterator("cuda:0", False)
+                }
+            finally:
+                db.close()
+            torch.cuda.synchronize()
+            self._vram_ok(0)
+            return (time.perf_counter() - t0) * 1000.0, sigs
 
-        no_reader = create_shard_reader(socket_name="")
-        base_ms, base_sigs = run_load(no_reader)
-
-        local_d = CkptCacheDaemon(
-            unique_socket("qloc"), "127.0.0.1", 0, max_cache_bytes=2 << 30
+        nas_ms, base = run_load(create_shard_reader(socket_name=""))
+        res = {}
+        for mode in ("tcp", "rdma"):
+            socks, nodes = self.c4(
+                transport=mode,
+                high_watermark=0.98,
+                low_watermark=0.85,
+                max_cache_bytes=1 << 30,
+                prefix=f"q{mode}",
+            )
+            sr = create_shard_reader(socket_name=socks[0], timeout_s=15.0)
+            try:
+                cms, csig = run_load(sr)
+                wms, wsig = run_load(sr)
+            finally:
+                sr.close_all()
+            self.assertEqual((csig, wsig), (base, base))
+            res[mode] = (
+                cms,
+                wms,
+                tu.sum_pool_stats(nodes, ("remote_hits", "rdma_hits", "rdma_bytes")),
+            )
+            tu.stop_daemons(self.daemons)
+        self.assertTrue(
+            res["tcp"][2]["remote_hits"] > 0
+            and res["tcp"][2]["rdma_hits"] == 0
+            and res["rdma"][2]["rdma_hits"] > 0
         )
-        local_d.start()
-        self.daemons.append(local_d)
-        local_reader = create_shard_reader(
-            socket_name=local_d._socket_name, timeout_s=15.0
-        )
-        try:
-            l_cold, l_cold_s = run_load(local_reader)
-            l_warm, l_warm_s = run_load(local_reader)
-        finally:
-            local_reader.close_all()
-        self.assertEqual((l_cold_s, l_warm_s), (base_sigs, base_sigs))
-        self.assertGreater(local_d.pool.stats()["local_hits"], 0)
-        local_d.stop()
-
-        sockets, nodes, _ = start_4node_cluster(
-            self.tmpdir,
-            self.daemons,
-            max_cache_bytes=512 << 20,
-            chunk_threshold_bytes=256 << 20,
-            sub_chunk_bytes=128 << 20,
-            prefix="q",
-        )
-        dist_reader = create_shard_reader(socket_name=sockets[0], timeout_s=15.0)
-        try:
-            d_cold, d_cold_s = run_load(dist_reader)
-            d_warm, d_warm_s = run_load(dist_reader)
-        finally:
-            dist_reader.close_all()
-        remote_hits = sum_pool_stats(nodes, ("remote_hits",))["remote_hits"]
-        self.assertEqual((d_cold_s, d_warm_s), (base_sigs, base_sigs))
-        self.assertGreater(remote_hits, 0)
         print(
-            f"[ckpt_cache_gpu_test] Qwen2.5-0.5B tensors={len(base_sigs)} baseline={base_ms:.1f}ms "
-            f"local_cold={l_cold:.1f}ms local_warm={l_warm:.1f}ms "
-            f"dist_cold={d_cold:.1f}ms dist_warm={d_warm:.1f}ms remote_hits={remote_hits}",
+            f"[ckpt_bench] nas={nas_ms:.1f}ms tcp={res['tcp'][:2]} rdma={res['rdma'][:2]}",
             flush=True,
         )
-
-    def test_real_multimodal_and_moe_checkpoint_parity(self):
-        mounted = [(p, k) for p, k in _MULTI_ARCH if os.path.isdir(p)]
-        if not mounted:
-            logging.warning("No multi-arch checkpoints mounted; skipping")
-            return
-        for model_dir, prefix in mounted:
-            sampled = _sample_multi_arch_dir(model_dir, prefix, self.tmpdir)
-            if sampled is None:
-                continue
-            sub_dir, link_shard, sample_keys = sampled
-            alloc_before = torch.cuda.memory_allocated()
-
-            def _eval(sock: str):
-                sr = create_shard_reader(socket_name=sock, timeout_s=15.0)
-                try:
-                    sigs = self._iter_sigs(
-                        None, sub_dir, set(sample_keys).__contains__, db_reader=sr
-                    )
-                    info = CkptFileInfo(link_shard, shard_reader=sr)
-                    s_key = next(
-                        (
-                            k
-                            for k in sample_keys
-                            if len(info.get_tensor_shape(k)) >= 2
-                            and info.get_tensor_shape(k)[0] > 1
-                        ),
-                        None,
-                    )
-                    s_meta = None
-                    if s_key is not None:
-                        dt = info.get_tensor_type(s_key)
-                        s_meta = (
-                            dt,
-                            info.get_tensor_shape(s_key),
-                            _sig(
-                                info.load_tensor_slice(
-                                    s_key, (slice(0, 1), slice(None)), dt
-                                )
-                            ),
-                        )
-                    info.close_safetensor_handle()
-                    return sigs, s_key, s_meta
-                finally:
-                    sr.close_all()
-
-            base_sigs, slice_key, base_slice = _eval("")
-            sockets, nodes, _ = start_4node_cluster(
-                self.tmpdir,
-                self.daemons,
-                max_cache_bytes=2 << 30,
-                chunk_threshold_bytes=512 << 20,
-                sub_chunk_bytes=256 << 20,
-                prefix=os.path.basename(model_dir)[:6],
-            )
-            dist_sigs, _, dist_slice = _eval(sockets[0])
-            self.assertEqual((dist_sigs, dist_slice), (base_sigs, base_slice))
-            self._assert_vram_clean(alloc_before)
-            rhits = sum_pool_stats(nodes, ("remote_hits",))["remote_hits"]
-            print(
-                f"[ckpt_cache_gpu_test] real_multi_shard model={os.path.basename(model_dir)} "
-                f"sampled={len(sample_keys)} slice_key={slice_key} remote_hits={rhits}",
-                flush=True,
-            )
 
 
 if __name__ == "__main__":

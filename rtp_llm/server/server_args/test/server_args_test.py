@@ -219,26 +219,20 @@ class Glm5EnvironmentArgumentsTest(TestCase):
     def test_independent_glm5_rollbacks_and_service_limits(self):
         from rtp_llm.server.server_args.server_args import setup_args
 
-        with patch.dict(
-            os.environ,
-            {
-                "RTP_LLM_FUSED_ROUTER_PAD": "0",
-                "RTP_LLM_GLM5_CMP_MOE_DUAL_STREAM": "0",
-                "RTP_LLM_INDEXER_NATIVE_MTP": "0",
-                "RTP_LLM_GRPC_KEEPALIVE_TIME_MS": "1234",
-                "RTP_LLM_GRPC_KEEPALIVE_TIMEOUT_MS": "-1",
-                "RTP_LLM_PREFILL_CORE_TIMEOUT_S": "4.5",
-            },
-            clear=True,
-        ):
+        with patch.dict(os.environ, {
+            "RTP_LLM_FUSED_ROUTER_PAD": "0",
+            "RTP_LLM_GLM5_CMP_MOE_DUAL_STREAM": "0",
+            "RTP_LLM_INDEXER_NATIVE_MTP": "0",
+            "RTP_LLM_GRPC_KEEPALIVE_TIME_MS": "1234",
+            "RTP_LLM_GRPC_KEEPALIVE_TIMEOUT_MS": "-1",
+            "RTP_LLM_PREFILL_CORE_TIMEOUT_S": "4.5",
+        }, clear=True):
             config = setup_args([])
             hw = pickle.loads(pickle.dumps(config.py_hw_kernel_config))
             self.assertTrue(hw.glm5_eh_fusion)
             self.assertFalse(hw.fused_router_pad)
             self.assertFalse(hw.glm5_cmp_moe_dual_stream)
-            self.assertFalse(
-                pickle.loads(pickle.dumps(config.fmha_config)).indexer_native_mtp
-            )
+            self.assertFalse(pickle.loads(pickle.dumps(config.fmha_config)).indexer_native_mtp)
             grpc = pickle.loads(pickle.dumps(config.grpc_config))
             self.assertEqual(grpc.grpc_keepalive_time_ms, 1234)
             self.assertEqual(grpc.grpc_keepalive_timeout_ms, 5000)
@@ -1684,10 +1678,7 @@ class ServerArgsSetTest(TestCase):
             (override, [flag, "16384"], 16384),
             ({}, [flag, "0"], 0),
         ):
-            with (
-                self.subTest(env=env, cli=cli),
-                patch.dict(os.environ, env, clear=True),
-            ):
+            with self.subTest(env=env, cli=cli), patch.dict(os.environ, env, clear=True):
                 admission = setup_args(cli).grammar_admission_config
                 self.assertEqual(admission.sandbox_process_memory_limit_mb, expected)
 
@@ -3418,7 +3409,7 @@ class ResidentWeightsArgsTest(TestCase):
 class CkptCacheArgsTest(TestCase):
     """--ckpt_cache_socket binds to LoadConfig.ckpt_cache_config cleanly."""
 
-    def parse_load_config(self, args, env):
+    def _parse(self, args, env):
         from rtp_llm.config.py_config_modules import PyEnvConfigs
         from rtp_llm.server.server_args.load_group_args import init_load_group_args
         from rtp_llm.server.server_args.server_args import EnvArgumentParser
@@ -3431,51 +3422,20 @@ class CkptCacheArgsTest(TestCase):
             parser.parse_args(args)
         return cfgs.load_config
 
-    def test_defaults_enable_ckpt_cache(self):
-        cfg = self.parse_load_config([], {}).ckpt_cache_config
-        self.assertTrue(cfg.enable)
-        self.assertEqual(cfg.socket, "rtp_llm_ckpt_cache")
-
-    def test_cli_and_env_binding_and_precedence(self):
-        cfg = self.parse_load_config(
-            [], {"CKPT_CACHE_SOCKET": "env_sock"}
-        ).ckpt_cache_config
-        self.assertTrue(cfg.enable)
-        self.assertEqual(cfg.socket, "env_sock")
-
-        disabled = self.parse_load_config(
-            ["--ckpt_cache_socket", ""], {}
-        ).ckpt_cache_config
-        self.assertFalse(disabled.enable)
-        self.assertEqual(disabled.socket, "")
-
-        override = self.parse_load_config(
-            ["--ckpt_cache_socket", "cli_sock"],
-            {"CKPT_CACHE_SOCKET": "env_sock"},
-        ).ckpt_cache_config
-        self.assertTrue(override.enable)
-        self.assertEqual(override.socket, "cli_sock")
-
-    def test_to_string_and_config_creates_reader(self):
+    def test_ckpt_cache_socket_defaults_precedence_and_reader(self):
         from rtp_llm.resident_weights.ckpt_reader import create_shard_reader
 
-        load_cfg = self.parse_load_config(["--ckpt_cache_socket", "s1"], {})
-        text = load_cfg.to_string()
-        self.assertIn("ckpt_cache_socket: s1", text)
-        enabled_reader = create_shard_reader(load_cfg.ckpt_cache_config)
-        self.assertTrue(enabled_reader.is_cache_backed())
-        enabled_reader.close_all()
-
-        disabled_cfg = self.parse_load_config(["--ckpt_cache_socket", ""], {})
-        disabled_reader = create_shard_reader(disabled_cfg.ckpt_cache_config)
-        self.assertFalse(disabled_reader.is_cache_backed())
-        disabled_reader.close_all()
-
-        with patch.dict(os.environ, {}, clear=True):
-            default_cfg = self.parse_load_config([], {})
-            default_reader = create_shard_reader(default_cfg.ckpt_cache_config)
-            self.assertTrue(default_reader.is_cache_backed())
-            default_reader.close_all()
+        dflt = self._parse([], {}).ckpt_cache_config
+        self.assertEqual((dflt.enable, dflt.socket), (True, "rtp_llm_ckpt_cache"))
+        self.assertTrue(create_shard_reader(dflt).is_cache_backed())
+        env_cfg = self._parse([], {"CKPT_CACHE_SOCKET": "env_sock"}).ckpt_cache_config
+        self.assertEqual((env_cfg.enable, env_cfg.socket), (True, "env_sock"))
+        cli_cfg = self._parse(["--ckpt_cache_socket", "cli_sock"], {"CKPT_CACHE_SOCKET": "env_sock"}).ckpt_cache_config
+        self.assertEqual((cli_cfg.enable, cli_cfg.socket), (True, "cli_sock"))
+        off = self._parse(["--ckpt_cache_socket", ""], {})
+        self.assertEqual((off.ckpt_cache_config.enable, off.ckpt_cache_config.socket), (False, ""))
+        self.assertFalse(create_shard_reader(off.ckpt_cache_config).is_cache_backed())
+        self.assertIn("ckpt_cache_socket: s1", self._parse(["--ckpt_cache_socket", "s1"], {}).to_string())
 
 
 if __name__ == "__main__":

@@ -37,6 +37,13 @@ from rtp_llm.utils.util import check_with_info
 from rtp_llm.utils.warmup import configure_warmup
 
 
+def _ckpt_cache_config(load_config: Any) -> Any:
+    try:
+        return load_config.ckpt_cache_config
+    except AttributeError:
+        return None
+
+
 class ModelFactory:
     @staticmethod
     def get_config_json(ckpt_path: str):
@@ -116,7 +123,7 @@ class ModelFactory:
             loader_recycle_handles=engine_config.load_config.loader_recycle_handles,
             moe_pure_tp_preshard=engine_config.load_config.moe_pure_tp_preshard,
             resident_weights_config=engine_config.load_config.resident_weights_config,
-            ckpt_cache_config=engine_config.load_config.ckpt_cache_config,
+            ckpt_cache_config=_ckpt_cache_config(engine_config.load_config),
         )
         return model
 
@@ -247,7 +254,7 @@ class ModelFactory:
                 loader_recycle_handles=engine_config.load_config.loader_recycle_handles,
                 moe_pure_tp_preshard=engine_config.load_config.moe_pure_tp_preshard,
                 resident_weights_config=resident_config.with_role("draft"),
-                ckpt_cache_config=engine_config.load_config.ckpt_cache_config,
+                ckpt_cache_config=_ckpt_cache_config(engine_config.load_config),
                 weight_alias_owner=target_model if alias_names else None,
                 weight_alias_names=alias_names,
             )

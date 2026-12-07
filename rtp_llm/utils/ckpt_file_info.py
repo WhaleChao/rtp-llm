@@ -189,46 +189,11 @@ def _parse_file_meta(file: str) -> Dict[str, Any]:
 class CkptFileReader:
     """Polymorphic checkpoint file reader interface used by CkptFileInfo."""
 
-    def parse_meta(self, file_name: str) -> Dict[str, Any]:
-        raise NotImplementedError
-
     def get_handle(self) -> Any:
         return None
 
     def set_handle(self, handle: Any) -> None:
         pass
-
-    def get_safetensor_handle(self, file_name: str) -> Any:
-        raise NotImplementedError
-
-    def get_tensor_type(self, file_name: str, tensor_name: str) -> torch.dtype:
-        raise NotImplementedError
-
-    def get_tensor_shape(self, file_name: str, name: str) -> torch.Size:
-        raise NotImplementedError
-
-    def load_tensor_slice(
-        self,
-        file_name: str,
-        name: str,
-        tensor_slice: Tuple[Union[int, slice], ...],
-        datatype: torch.dtype,
-    ) -> torch.Tensor:
-        raise NotImplementedError
-
-    def load_tensor(
-        self,
-        file_name: str,
-        name: str,
-        datatype: Any,
-        metadata: Dict[str, Any],
-    ) -> torch.Tensor:
-        raise NotImplementedError
-
-    def load_tensors(
-        self, file_name: str, device: str = "cuda", direct_io: bool = True
-    ) -> Dict[str, torch.Tensor]:
-        raise NotImplementedError
 
     def close(self, file_name: str) -> None:
         pass
@@ -259,67 +224,41 @@ class LocalSafetensorsReader(CkptFileReader):
         with safe_open(file_name, framework="pt") as f:
             if tensor_name not in f.keys():
                 raise KeyError(f"Tensor '{tensor_name}' not found in the file")
-            tensor = f.get_tensor(tensor_name)
-            return tensor.dtype
+            return f.get_tensor(tensor_name).dtype
 
     def get_tensor_shape(self, file_name: str, name: str) -> torch.Size:
         return torch.Size(
             self.get_safetensor_handle(file_name).get_slice(name).get_shape()
         )
 
-    def load_tensor_slice(
-        self,
-        file_name: str,
-        name: str,
-        tensor_slice: Tuple[Union[int, slice], ...],
-        datatype: torch.dtype,
-    ) -> torch.Tensor:
-        tensor = self.get_safetensor_handle(file_name).get_slice(name)[tensor_slice]
+    def load_tensor_slice(self, file_name, name, sl, datatype) -> torch.Tensor:
+        tensor = self.get_safetensor_handle(file_name).get_slice(name)[sl]
         self._owner._note_bytes_read(tensor.numel() * tensor.element_size())
         return tensor.to(datatype, copy=ROCM_COPY_OUT)
 
-    def load_tensor(
-        self,
-        file_name: str,
-        name: str,
-        datatype: Any,
-        metadata: Dict[str, Any],
-    ) -> torch.Tensor:
+    def load_tensor(self, file_name, name, datatype, metadata) -> torch.Tensor:
         del metadata
-        f = self.get_safetensor_handle(file_name)
-        # Count the as-read tensor, before dtype conversion: its bytes are
-        # what the mmap faulted into page cache.
-        tensor = f.get_tensor(name)
+        tensor = self.get_safetensor_handle(file_name).get_tensor(name)
         self._owner._note_bytes_read(tensor.numel() * tensor.element_size())
         return tensor.to(datatype, copy=ROCM_COPY_OUT)
 
-    def load_tensors(
-        self, file_name: str, device: str = "cuda", direct_io: bool = True
-    ) -> Dict[str, torch.Tensor]:
+    def load_tensors(self, file_name, device="cuda", direct_io=True):
         try:
             from fast_safetensors import load_safetensors_to_device
 
-            use_shm = True
             logging.info(
-                f"use fast_safetensors to device: {device} direct_io:{direct_io} use_shm:{use_shm}"
+                f"use fast_safetensors to device: {device} direct_io:{direct_io} use_shm:True"
             )
-            res = load_safetensors_to_device(
+            return load_safetensors_to_device(
                 file_name,
                 max_buf_size=2 * 1024 * 1024 * 1024,
                 direct_io=direct_io,
-                use_shm=use_shm,
+                use_shm=True,
                 device=device,
             )
-            logging.debug("load_safetensors_to_device result: %s", list(res.keys()))
-            return res
-        except ModuleNotFoundError:
-            logging.info(f"use safetensors to device: {device}")
-            from safetensors.torch import load_file
-
-            return load_file(file_name, device=device)
-        except RuntimeError as e:
+        except (ModuleNotFoundError, RuntimeError) as e:
             logging.info(
-                f"use safetensors to device: {device} instead, because fast load failed: {e},"
+                f"use safetensors to device: {device} (fast load skipped: {e})"
             )
             from safetensors.torch import load_file
 
@@ -331,23 +270,16 @@ class LocalSafetensorsReader(CkptFileReader):
             self._handle.__exit__(None, None, None)
             self._handle = None
             if _DROP_PAGE_CACHE and not self._owner._fadvise_broken:
-                # Final shed: this shard's pages are no longer needed by us.
                 self._owner._unadvised_read_bytes = 0
                 self._owner._drop_page_cache()
 
 
-class CachedSafetensorsReader(CkptFileReader):
-    """Host-RAM cache decorator over LocalSafetensorsReader with seamless fail-open."""
+class CachedSafetensorsReader(LocalSafetensorsReader):
+    """Host-RAM cache safetensors reader with transparent local fail-open."""
 
-    def __init__(
-        self,
-        shard_reader: Any,
-        fallback: LocalSafetensorsReader,
-        owns_shard_reader: bool = False,
-    ) -> None:
-        self._shard_reader = shard_reader
-        self._fallback = fallback
-        self._owns_shard_reader = owns_shard_reader
+    def __init__(self, owner, shard_reader, owns_shard_reader: bool = False) -> None:
+        super().__init__(owner)
+        self._shard_reader, self._owns_shard_reader = shard_reader, owns_shard_reader
 
     def __del__(self) -> None:
         if self._owns_shard_reader:
@@ -357,70 +289,61 @@ class CachedSafetensorsReader(CkptFileReader):
                 pass
 
     def parse_meta(self, file_name: str) -> Dict[str, Any]:
-        cached = self._shard_reader.read_file_meta_offsets(file_name)
-        if cached is not None:
-            return cached
-        return self._fallback.parse_meta(file_name)
-
-    def get_handle(self) -> Any:
-        return self._fallback.get_handle()
-
-    def set_handle(self, handle: Any) -> None:
-        self._fallback.set_handle(handle)
-
-    def get_safetensor_handle(self, file_name: str) -> Any:
-        return self._fallback.get_safetensor_handle(file_name)
+        h = self._shard_reader.get_header(file_name)
+        if h is not None:
+            return {
+                k: int(v["data_offsets"][0])
+                for k, v in h.items()
+                if k != "__metadata__"
+            }
+        return super().parse_meta(file_name)
 
     def get_tensor_type(self, file_name: str, tensor_name: str) -> torch.dtype:
-        dt = self._shard_reader.get_tensor_type(file_name, tensor_name)
-        if dt is not None:
-            return dt
-        return self._fallback.get_tensor_type(file_name, tensor_name)
+        h = self._shard_reader.get_header(file_name)
+        if h is not None and tensor_name in h:
+            from rtp_llm.resident_weights.ckpt_reader import _resolve_st_dtype
+
+            return _resolve_st_dtype(h[tensor_name]["dtype"])
+        return super().get_tensor_type(file_name, tensor_name)
 
     def get_tensor_shape(self, file_name: str, name: str) -> torch.Size:
-        shape = self._shard_reader.get_tensor_shape(file_name, name)
-        if shape is not None:
-            return shape
-        return self._fallback.get_tensor_shape(file_name, name)
-
-    def load_tensor_slice(
-        self,
-        file_name: str,
-        name: str,
-        tensor_slice: Tuple[Union[int, slice], ...],
-        datatype: torch.dtype,
-    ) -> torch.Tensor:
-        cached = self._shard_reader.load_tensor_slice(
-            file_name, name, tensor_slice, datatype, copy_out=ROCM_COPY_OUT
+        h = self._shard_reader.get_header(file_name)
+        return (
+            torch.Size(h[name]["shape"])
+            if (h is not None and name in h)
+            else super().get_tensor_shape(file_name, name)
         )
-        if cached is not None:
-            return cached
-        return self._fallback.load_tensor_slice(file_name, name, tensor_slice, datatype)
 
-    def load_tensor(
-        self,
-        file_name: str,
-        name: str,
-        datatype: Any,
-        metadata: Dict[str, Any],
-    ) -> torch.Tensor:
-        cached = self._shard_reader.load_tensor(
+    def load_tensor_slice(self, file_name, name, sl, datatype) -> torch.Tensor:
+        out = self._shard_reader.load_tensor(
+            file_name, name, datatype, copy_out=ROCM_COPY_OUT, tensor_slice=sl
+        )
+        return (
+            out
+            if out is not None
+            else super().load_tensor_slice(file_name, name, sl, datatype)
+        )
+
+    def load_tensor(self, file_name, name, datatype, metadata) -> torch.Tensor:
+        out = self._shard_reader.load_tensor(
             file_name, name, datatype, copy_out=ROCM_COPY_OUT
         )
-        if cached is not None:
-            return cached
-        return self._fallback.load_tensor(file_name, name, datatype, metadata)
+        return (
+            out
+            if out is not None
+            else super().load_tensor(file_name, name, datatype, metadata)
+        )
 
-    def load_tensors(
-        self, file_name: str, device: str = "cuda", direct_io: bool = True
-    ) -> Dict[str, torch.Tensor]:
-        cached = self._shard_reader.load_file_tensors(file_name, device)
-        if cached is not None:
-            return cached
-        return self._fallback.load_tensors(file_name, device, direct_io)
+    def load_tensors(self, file_name, device="cuda", direct_io=True):
+        out = self._shard_reader.load_file_tensors(file_name, device)
+        return (
+            out
+            if out is not None
+            else super().load_tensors(file_name, device, direct_io)
+        )
 
     def close(self, file_name: str) -> None:
-        self._fallback.close(file_name)
+        super().close(file_name)
         self._shard_reader.close_file(file_name)
 
 
@@ -444,15 +367,6 @@ class TorchCheckpointReader(CkptFileReader):
         metadata: Dict[str, Any],
     ) -> torch.Tensor:
         meta = metadata[name]
-
-        def __preload_tensor_content(file, tensor, meta_entry, storage_offset):
-            tensor_offset = meta_entry[1] * torch._utils._element_size(dtype)
-            tensor_bytes = tensor.numel() * torch._utils._element_size(dtype)
-            with Timer() as _t:
-                with open(file, "rb") as f:
-                    f.seek(storage_offset + tensor_offset)
-                    f.read(tensor_bytes)
-
         path_str = os.fspath(file_name)
         with open(path_str, "rb") as f:
             size = os.path.getsize(path_str)
@@ -460,17 +374,20 @@ class TorchCheckpointReader(CkptFileReader):
             with torch.serialization._open_zipfile_reader(f) as zip_file_reader:
                 storage_args = meta[0]
                 dtype = storage_args[1].dtype
-                record_name = "data/" + storage_args[2]
-                n_elements = storage_args[4]
-                n_bytes = n_elements * torch._utils._element_size(dtype)
-                storage_offset = zip_file_reader.get_record_offset(record_name)
+                elem_sz = torch._utils._element_size(dtype)
+                n_bytes = storage_args[4] * elem_sz
+                storage_offset = zip_file_reader.get_record_offset(
+                    "data/" + storage_args[2]
+                )
                 storage = overall_storage[storage_offset : storage_offset + n_bytes]
                 typed_storage = torch.storage.TypedStorage(
                     wrap_storage=storage, dtype=dtype, _internal=True
                 )
                 tensor = torch._utils._rebuild_tensor_v2(typed_storage, *meta[1:])
-                # preread tensor content to memory: avoid multi-thread read file (e.g. from Fuse) cause cache miss
-                __preload_tensor_content(path_str, tensor, meta, storage_offset)
+                # Preread tensor bytes to reduce FUSE random-read cache misses.
+                with Timer() as _t, open(path_str, "rb") as pf:
+                    pf.seek(storage_offset + meta[1] * elem_sz)
+                    pf.read(tensor.numel() * elem_sz)
                 return tensor.contiguous().to(datatype)
 
     def load_tensors(
@@ -485,7 +402,6 @@ def _create_file_reader(
 ) -> CkptFileReader:
     if owner.ckpt_type == CkptType.torch:
         return TorchCheckpointReader()
-    local = LocalSafetensorsReader(owner)
     owns_shard_reader = False
     if shard_reader is None:
         from rtp_llm.resident_weights.ckpt_reader import create_shard_reader
@@ -494,9 +410,9 @@ def _create_file_reader(
         owns_shard_reader = True
     if shard_reader.is_cache_backed():
         return CachedSafetensorsReader(
-            shard_reader, local, owns_shard_reader=owns_shard_reader
+            owner, shard_reader, owns_shard_reader=owns_shard_reader
         )
-    return local
+    return LocalSafetensorsReader(owner)
 
 
 class CkptType(enum.Enum):

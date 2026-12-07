@@ -499,38 +499,27 @@ class CkptDatabase(BaseDatabase):
         stacked_key_config: Optional[Dict[str, str]] = None,
         local_copyout_filter: Optional[Callable[[str], bool]] = None,
     ):
-        from rtp_llm.resident_weights.ckpt_reader import all_ranks_true
-        from rtp_llm.resident_weights.ckpt_store import stat_file_identity
-
         if self._shard_reader.is_cache_backed():
-            target_device = device
-            if target_device == "cuda":
-                if torch.cuda.is_available():
-                    target_device = f"cuda:{torch.cuda.current_device()}"
-                else:
-                    target_device = "cuda:0"
-            hf_weights_files = sorted(
-                [file.file_name for file in self.pretrain_file_list]
-            )
-            local_ready = (
-                bool(
-                    hf_weights_files
-                    and all(
-                        f.endswith(".safetensors") and stat_file_identity(f) is not None
-                        for f in hf_weights_files
+            from rtp_llm.resident_weights.ckpt_store import stat_file_identity
+
+            hf_weights_files = sorted(f.file_name for f in self.pretrain_file_list)
+            if hf_weights_files and all(
+                f.endswith(".safetensors") and stat_file_identity(f) is not None
+                for f in hf_weights_files
+            ):
+                if device == "cuda":
+                    idx = (
+                        torch.cuda.current_device() if torch.cuda.is_available() else 0
                     )
-                )
-                and self._shard_reader.is_available()
-            )
-            if all_ranks_true(local_ready, target_device):
-                cached_iter = self._shard_reader.iter_safetensors(
+                    target_device = f"cuda:{idx}"
+                else:
+                    target_device = device
+                return self._shard_reader.iter_safetensors(
                     hf_weights_files,
-                    device=target_device,
-                    local_copyout_filter=local_copyout_filter,
-                    stacked_key_config=stacked_key_config,
+                    target_device,
+                    local_copyout_filter,
+                    stacked_key_config,
                 )
-                if cached_iter is not None:
-                    return cached_iter
 
         if os.environ.get("FASTSAFETENSORS_NOGDS", "0") == "1":
             return self._legacy_fastsafetensors_weights_iterator(
