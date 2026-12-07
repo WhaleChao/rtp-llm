@@ -1070,7 +1070,11 @@ def _redis_op(uri, fn):
     r = None
     try:
         r = redis.Redis.from_url(
-            uri, socket_connect_timeout=2.0, socket_timeout=2.0, decode_responses=True
+            uri,
+            protocol=2,
+            socket_connect_timeout=2.0,
+            socket_timeout=2.0,
+            decode_responses=True,
         )
         return fn(r)
     except Exception:
