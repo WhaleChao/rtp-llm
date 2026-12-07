@@ -65,6 +65,7 @@ class EmbeddingEndpoint(object):
         # Keep pooled channels responsive when that listener finally starts.
         client_config = dict(grpc_config.get_client_config() or {})
         client_config.setdefault("grpc.max_reconnect_backoff_ms", 1000)
+        client_config.setdefault("grpc.initial_reconnect_backoff_ms", 200)
         self.options = list(client_config.items())
         host_args = HostServiceArgs.create_from_env()
         self.host_service = HostService(host_args)
@@ -74,6 +75,25 @@ class EmbeddingEndpoint(object):
         self._channel_pool = GrpcHostChannelPool(
             options=self.options, cleanup_interval=60
         )
+
+    async def _wait_if_transient_failure(
+        self, channel: grpc.aio.Channel, timeout_s: float = 2.0
+    ) -> None:
+        """Bound wait when a pooled channel is stuck in TRANSIENT_FAILURE."""
+        if (
+            channel.get_state(try_to_connect=False)
+            != grpc.ChannelConnectivity.TRANSIENT_FAILURE
+        ):
+            return
+        channel.get_state(try_to_connect=True)
+        try:
+            await asyncio.wait_for(channel.channel_ready(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            logging.warning(
+                "embedding endpoint channel to %s remained unready after %.1fs",
+                self.address,
+                timeout_s,
+            )
 
     async def health_check(self) -> bool:
         """Liveness probe for the embedding backend over gRPC."""
@@ -104,6 +124,7 @@ class EmbeddingEndpoint(object):
             )
             channel = await self._channel_pool.get(self.address)
             stub = pb2_grpc.EmbeddingRpcServiceStub(channel)
+            await self._wait_if_transient_failure(channel)
             await stub.StartProfile(request, timeout=3)
             return {"status": "ok"}
         except Exception as e:
@@ -233,6 +254,7 @@ class EmbeddingEndpoint(object):
             profile_trace_name=profile_config.get("profile_trace_name", ""),
         )
         try:
+            await self._wait_if_transient_failure(channel)
             response = await stub.embedding(request)
             if response.output_is_tensor:
                 tensor_pb = response.output_t
