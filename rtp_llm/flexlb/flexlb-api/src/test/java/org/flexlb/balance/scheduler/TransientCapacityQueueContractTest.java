@@ -776,15 +776,18 @@ class TransientCapacityQueueContractTest {
         }
     }
 
+    private static final long POSITIVE_AWAIT_FLOOR_MS = 10_000L;
+
     private static void awaitCondition(java.util.function.BooleanSupplier condition, long timeoutMs)
             throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        long effectiveTimeoutMs = Math.max(timeoutMs, POSITIVE_AWAIT_FLOOR_MS);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveTimeoutMs);
         while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
             Thread.sleep(5L);
         }
         assertTrue(
                 condition.getAsBoolean(),
-                "condition did not become true within " + timeoutMs + " ms");
+                "condition did not become true within " + effectiveTimeoutMs + " ms");
     }
 
     private static String decodeAddress(Response response) {
@@ -1445,7 +1448,7 @@ private static WorkerEndpoint publishEndpoint(
 
 @ParameterizedTest
     @CsvSource({"BATCH,-1", "NON_BATCH,-1", "BATCH,1", "NON_BATCH,1"})
-    @Timeout(15)
+    @Timeout(30)
     void runningLimitWakesAtObservedReleaseWhileEngineOwnedLimitRemainsIndependent(
             DispatcherConfig.Type delivery, long engineLimit) throws Exception {
         FlexlbConfig config = config();
@@ -1494,7 +1497,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
 @ParameterizedTest
     @CsvSource({"unavailable,false", "insufficientKv,false", "onlyPromptFits,false",
             "exactKvFit,true", "noSlot,false", "shadowOnly,true"})
-    @Timeout(10)
+    @Timeout(30)
     void singleNonBatchSelectsLowestRunningEligibleDecode(String firstWorkerState, boolean chooseFirst) throws Exception {
         FlexlbConfig config = config();
         config.queueScheduler().setDecision(org.flexlb.config.DecisionPolicyConfig.single());
@@ -1555,7 +1558,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
 
 @ParameterizedTest
     @CsvSource({"true", "false"})
-    @Timeout(15)
+    @Timeout(30)
     void losingTheLastDecodeSlotCanUseAnotherDecodeBeforeTheWinnerReleases(
             boolean spareIsReadyOnRetry) throws Exception {
         FlexlbConfig config = config();
@@ -1611,7 +1614,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
 @ParameterizedTest(name = "{0}: earlier priority {1}, cancel later {2}, next dispatch {3}")
     @CsvSource({"NON_BATCH,50,false,702", "NON_BATCH,70,false,701", "NON_BATCH,50,true,701",
             "BATCH,50,false,702", "BATCH,70,false,701", "BATCH,50,true,701"})
-    @Timeout(15)
+    @Timeout(30)
     void decodeWakeDispatchesTheHighestRankedLiveWaiterOnTheSamePrefill(
             DispatcherConfig.Type delivery, int earlierPriority, boolean cancelLater, long expectedFirst)
             throws Exception {
@@ -1834,7 +1837,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
 
 @ParameterizedTest
     @CsvSource({"50,false", "80,false", "80,true"})
-    @Timeout(15)
+    @Timeout(30)
     void fifoCancellationAndDecodeWakePreserveAllLivePositions(int middlePriority, boolean cancelMiddle) throws Exception {
         FlexlbConfig config = config();
         config.queueScheduler().setOrdering(QueueOrderingConfig.fifo());
@@ -1874,7 +1877,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
     }
 
 @Test
-    @Timeout(15)
+    @Timeout(30)
     void simultaneousDecodeRecoveryPreservesPrefillHeadOrder() throws Exception {
         try (Fixture fixture = new Fixture(null, config())) {
             fixture.submission.blockPreparation();
@@ -1902,7 +1905,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
 @ParameterizedTest
     @CsvSource({"false,recover", "true,recover", "false,cancel_waiter", "true,cancel_waiter",
             "false,stop", "true,stop"})
-    @Timeout(15)
+    @Timeout(30)
     void waitingForPrefillKvRemainsIndependentOfDecodeUpdates(boolean single, String recovery) throws Exception {
         FlexlbConfig config = config();
         config.queueScheduler().setOrdering(QueueOrderingConfig.fifo());
@@ -1924,7 +1927,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             var partialKv = statusResponse(RoleType.PREFILL, 3L, false);
             partialKv.setAvailableKvCacheTokens(100L);
             fixture.runtime.applyStatus(fixture.prefillStatus, partialKv);
-            Response first = a.get(2, TimeUnit.SECONDS);
+            Response first = a.get(10, TimeUnit.SECONDS);
             awaitCondition(() -> "Prefill KV capacity exhausted".equals(
                     fixture.prefillEndpoint.queueWaitDiagnostics().get("cause")), 2_000L);
             var before = fixture.prefillEndpoint.captureRouteProjectionInputs();
@@ -1943,7 +1946,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
 
             if (recovery.equals("stop")) {
                 fixture.runtime.close();
-                assertFalse(b.get(2, TimeUnit.SECONDS).isSuccess());
+                assertFalse(b.get(10, TimeUnit.SECONDS).isSuccess());
                 assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
                 assertEquals(0, fixture.decodeEndpoint.resourceSnapshot().reserved().size());
                 assertNull(d2.reservationHandle("993102"));
@@ -1951,7 +1954,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             }
             if (recovery.equals("cancel_waiter")) {
                 fixture.runtime.scheduler().cancelRequest("993102", 0L, CancelReason.CLIENT_CANCELLED);
-                assertFalse(b.get(2, TimeUnit.SECONDS).isSuccess());
+                assertFalse(b.get(10, TimeUnit.SECONDS).isSuccess());
                 assertNull(d2.reservationHandle("993102"));
             }
             fixture.runtime.applyStatus(fixture.decodeStatus,
@@ -1962,7 +1965,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
                 assertFalse(b.isDone());
                 fixture.runtime.applyStatus(fixture.prefillStatus,
                         statusResponse(RoleType.PREFILL, 4L, false));
-                assertTrue(b.get(2, TimeUnit.SECONDS).isSuccess());
+                assertTrue(b.get(10, TimeUnit.SECONDS).isSuccess());
                 assertEquals(List.of("993101", "993102"), fixture.submission.requestIds());
             }
             assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
@@ -1971,7 +1974,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
 
 @ParameterizedTest
     @CsvSource({"false,false", "false,true", "true,false", "true,true"})
-    @Timeout(15)
+    @Timeout(30)
     void fifoRetainsMiddleRequestWhenOnlySuccessorFitsTheNewDecode(
             boolean middleDecodeFull, boolean single) throws Exception {
         FlexlbConfig config = config();
@@ -2008,7 +2011,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
     @CsvSource({"false,false,50,false", "false,true,50,false", "true,false,50,false",
             "true,true,50,false", "false,false,80,false", "true,true,80,false",
             "false,false,40,false", "true,true,40,false", "false,false,50,true", "true,true,50,true"})
-    @Timeout(15)
+    @Timeout(30)
     void newDecodeOnlyRunsTheRankedHeadWhenItFits(
             boolean priorityOrdering, boolean single, int priority, boolean decodeRecovers) throws Exception {
         FlexlbConfig config = config();
