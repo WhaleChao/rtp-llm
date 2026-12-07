@@ -1,13 +1,14 @@
 """Reader tests: safetensors dtypes, slices, MoE splits, invalidation, fail-open, 4-node E2E."""
 
+import json
 import os
 import shutil
+import struct
 import tempfile
 import unittest
 
 import safetensors.torch
 import torch
-
 from rtp_llm.resident_weights.ckpt_reader import (
     CachedShardSource,
     LocalFileSource,
@@ -187,6 +188,44 @@ class CkptCacheReaderTest(unittest.TestCase):
                 torch.tensor([1, 2, 3]),
             )
         )
+
+    def test_f8_e8m0_scale_round_trip(self):
+        e8m0 = getattr(torch, "float8_e8m0fnu", None)
+        if e8m0 is None:
+            self.skipTest("torch.float8_e8m0fnu unavailable in this torch build")
+        daemon = CkptCacheDaemon(
+            unique_socket("e8m0"), "127.0.0.1", 0, max_cache_bytes=64 << 20
+        )
+        daemon.start()
+        self.daemons.append(daemon)
+        ckpt_dir = os.path.join(self.tmpdir, "e8m0_ckpt")
+        os.makedirs(ckpt_dir, exist_ok=True)
+        raw = bytes(range(24))
+        hdr = json.dumps(
+            {
+                "moe.scale": {
+                    "dtype": "F8_E8M0",
+                    "shape": [4, 6],
+                    "data_offsets": [0, len(raw)],
+                }
+            }
+        ).encode("utf-8")
+        hdr += b" " * ((8 - len(hdr) % 8) % 8)
+        st_path = os.path.join(ckpt_dir, "model-00001-of-00001.safetensors")
+        with open(st_path, "wb") as f:
+            f.write(struct.pack("<Q", len(hdr)) + hdr + raw)
+
+        configure_ckpt_cache("local", daemon._socket_name, 5.0)
+        db = CkptDatabase(ckpt_dir)
+        got_load = db.load_tensor("moe.scale", data_type=None)[0]
+        got_iter = dict(
+            db.fastsafetensors_weights_iterator("cpu", use_tqdm_on_load=False)
+        )["moe.scale"]
+        exp = torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(4, 6)
+        for got in (got_load, got_iter):
+            self.assertEqual((got.dtype, got.shape), (e8m0, (4, 6)))
+            self.assertTrue(torch.equal(got.view(torch.uint8), exp))
+        self.assertEqual(daemon.pool.stats()["bypasses"], 0)
 
 
 if __name__ == "__main__":

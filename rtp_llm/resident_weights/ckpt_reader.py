@@ -32,10 +32,14 @@ _ST_DTYPE_MAP: Dict[str, Optional[torch.dtype]] = {
     "I32": torch.int32,
     "I16": torch.int16,
     "I8": torch.int8,
+    "U64": getattr(torch, "uint64", None),
+    "U32": getattr(torch, "uint32", None),
+    "U16": getattr(torch, "uint16", None),
     "U8": torch.uint8,
     "BOOL": torch.bool,
     "F8_E4M3": getattr(torch, "float8_e4m3fn", None),
     "F8_E5M2": getattr(torch, "float8_e5m2", None),
+    "F8_E8M0": getattr(torch, "float8_e8m0fnu", None),
 }
 
 _CONFIG_LOCK = threading.Lock()
