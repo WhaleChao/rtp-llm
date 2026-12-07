@@ -412,9 +412,11 @@ public final class FlexlbConfigValidator {
         }
         CacheAffinityConfig affinity = prefill.getCacheAffinity();
         if (affinity != null) {
-            nonNegative(
-                    affinity.getMaxExtraTtftMs(),
-                    "router.roles.prefill.cacheAffinity.maxExtraTtftMs");
+            if (affinity.getMaxExtraTtftMs() != null) {
+                nonNegative(
+                        affinity.getMaxExtraTtftMs(),
+                        "router.roles.prefill.cacheAffinity.maxExtraTtftMs");
+            }
             range(
                     affinity.getMinPrefixHitPercent(),
                     0,

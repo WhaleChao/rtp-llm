@@ -117,8 +117,7 @@ class ConfigServiceTest {
         String expression = "64.866258 + 0.0031204401 * sum(computeTokens) + 0.0000628035 * sum(hitCacheTokens)";
         String router = """
                 {"router":{"roles":{
-                  "prefill":{"executionTimeEstimator":{"expression":"%s"},
-                            "cacheAffinity":{"maxExtraTtftMs":30000,"minPrefixHitPercent":30}},
+                  "prefill":{"executionTimeEstimator":{"expression":"%s"}},
                   "decode":{"availability":{"maxRunningStreamSize":128}}
                 }}}
                 """.formatted(expression);
@@ -130,9 +129,30 @@ class ConfigServiceTest {
         assertThat(config.getRequestLifecycle().getRequest().getTimeoutMs()).isEqualTo(60_000L);
         var roles = config.getRouter().getRoles();
         assertThat(roles.getPrefill().getExecutionTimeEstimator().getExpression()).isEqualTo(expression);
-        assertThat(roles.getPrefill().getCacheAffinity().getMaxExtraTtftMs()).isEqualTo(30_000);
+        assertThat(roles.getPrefill().getCacheAffinity().resolveMaxExtraTtftMs(config.getScheduler().getQueueTimeoutMs())).isEqualTo(30_000);
         assertThat(roles.getPrefill().getCacheAffinity().getMinPrefixHitPercent()).isEqualTo(30);
         assertThat(roles.getDecode().getAvailability().getMaxRunningStreamSize()).isEqualTo(128);
+    }
+
+    @Test
+    void queueTimeoutUpdatesDriveOnlyAnInheritedCacheAffinityLimit() {
+        FakeConfigSource source = new FakeConfigSource("Nacos", 200, "{}");
+        ConfigService service = createService(List.of(source));
+        source.emit("""
+                {"scheduler":{"queueTimeoutMs":9001}}
+                """);
+        var config = service.loadBalanceConfig();
+        assertThat(config.getRouter().getRoles().getPrefill().getCacheAffinity()
+                .resolveMaxExtraTtftMs(config.getScheduler().getQueueTimeoutMs())).isEqualTo(4500);
+        source.emit("""
+                {"router":{"roles":{"prefill":{"cacheAffinity":{"maxExtraTtftMs":0}}}}}
+                """);
+        source.emit("""
+                {"scheduler":{"queueTimeoutMs":12000}}
+                """);
+        config = service.loadBalanceConfig();
+        assertThat(config.getRouter().getRoles().getPrefill().getCacheAffinity()
+                .resolveMaxExtraTtftMs(config.getScheduler().getQueueTimeoutMs())).isZero();
     }
 
     @Test

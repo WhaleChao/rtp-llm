@@ -365,7 +365,11 @@ a cache leader is preferred when its reusable prefix meets `minPrefixHitPercent`
 and projected TTFT stays within `maxExtraTtftMs` of the best candidate; otherwise
 the best projected TTFT wins. Equal cache hits preserve the best-TTFT candidate.
 The prefix percentage uses predictor-effective reusable tokens; the final cache block
-remains compute work. Omit `cacheAffinity` to disable that preference.
+remains compute work. Cache affinity is enabled by default. The minimum prefix hit is
+30%. An omitted `maxExtraTtftMs` uses half of `scheduler.queueTimeoutMs`, rounded
+down to whole milliseconds (30000 ms with the default queue timeout). An explicit
+limit, including zero, takes precedence. When hotspot release is enabled, the
+TTFT ranking admits cache leaders meeting the prefix threshold regardless of this limit.
 The projection uses a frozen snapshot of current work and cannot predict future arrivals.
 
 Decode freezes each route attempt's request identity, priority, complete prompt-plus-output

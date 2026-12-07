@@ -447,6 +447,16 @@ class CostBasedPrefillSelectionMetricTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"20,300,1", "19,300,0", "20,299,0"})
+    void cacheAffinityDefaultsGateCacheLeaderByQueueTimeoutAndPrefixHit(
+            long queueTimeoutMs, long hitTokens, int expectedCandidate) {
+        config.getScheduler().setQueueTimeoutMs(queueTimeoutMs);
+        config.getRouter().getRoles().getPrefill().getHotspotRelease().setEnabled(false);
+        var candidates = candidates(new long[] {100, 110}, new long[] {0, hitTokens});
+        assertEquals(expectedCandidate, rank(candidates));
+    }
+
     @Test
     void nonBatchEqualTtftFavorsHigherCacheHit() {
         configureFocusedAffinity();

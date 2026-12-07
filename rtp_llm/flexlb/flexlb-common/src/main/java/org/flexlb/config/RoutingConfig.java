@@ -1,6 +1,7 @@
 package org.flexlb.config;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonSetter;
 import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.Setter;
@@ -83,11 +84,11 @@ private TokenBalanceConfig tokenBalance;
     @Getter
     @Setter
     public static final class CacheAffinityConfig {
-        /** Maximum TTFT penalty accepted for choosing a cache leader. */
-        private long maxExtraTtftMs;
+        /** Explicit TTFT penalty limit. When omitted, use half the configured queue timeout. */
+        private Long maxExtraTtftMs;
 
         /** Minimum reusable-prefix percentage required before affinity applies. */
-        private double minPrefixHitPercent = 5;
+        private double minPrefixHitPercent = 30;
 
         /** Credit applied to remote-source cache matches when estimating effective hit tokens. */
         private double remoteDiscount = 0.2;
@@ -98,8 +99,17 @@ private TokenBalanceConfig tokenBalance;
          */
         private long maxOutstandingUncachedTokens;
     
-private boolean enabled = true;
-}
+        private boolean enabled = true;
+
+        @JsonSetter("maxExtraTtftMs")
+        public void setMaxExtraTtftMs(long maxExtraTtftMs) {
+            this.maxExtraTtftMs = maxExtraTtftMs;
+        }
+
+        public long resolveMaxExtraTtftMs(long queueTimeoutMs) {
+            return maxExtraTtftMs == null ? queueTimeoutMs / 2 : maxExtraTtftMs;
+        }
+    }
 
     /**
      * Combines Decode cost ranking with the independent admission limits.

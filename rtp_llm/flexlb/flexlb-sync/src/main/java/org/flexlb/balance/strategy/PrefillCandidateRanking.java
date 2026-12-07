@@ -1,6 +1,7 @@
 package org.flexlb.balance.strategy;
 
 import org.flexlb.balance.AdmissionVersion;
+import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.RoutingConfig;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.loadbalance.Request;
@@ -52,11 +53,10 @@ final class PrefillCandidateRanking {
         if (candidates.size() == 0) {
             return Choice.ordinary(-1, false, null);
         }
-        var prefill = request.getConfig().getRouter().getRoles().getPrefill();
-        boolean direct = request.getConfig().isDirect();
-        return prefill.getTokenBalance() == null
-                ? selectByTtft(candidates, role, group, request.getRequest(), prefill, direct)
-                : selectTokenBalancedCandidate(candidates, role, group, request.getRequest(), prefill, direct);
+        var config = request.getConfig();
+        return config.getRouter().getRoles().getPrefill().getTokenBalance() == null
+                ? selectByTtft(candidates, role, group, request.getRequest(), config)
+                : selectTokenBalancedCandidate(candidates, role, group, request.getRequest(), config);
     }
 
     private static BitSet redirectTargets(PrefillCandidateSet candidates, int source, boolean direct) {
@@ -74,7 +74,8 @@ final class PrefillCandidateRanking {
     /** Cache leaders pin hot requests unless a detected hotspot can redirect under the shared limit. */
     private Choice selectTokenBalancedCandidate(PrefillCandidateSet survivors,
             RoleType roleType, String group, Request request,
-            RoutingConfig.PrefillConfig prefill, boolean direct) {
+            FlexlbConfig config) {
+        var prefill = config.getRouter().getRoles().getPrefill();
         long seqLen = request.getSeqLen();
         boolean hotspotRelease = prefill.getHotspotRelease().isEnabled();
         boolean cacheFirst = PrefillTokenBalance.cacheFirst(
@@ -98,18 +99,19 @@ final class PrefillCandidateRanking {
         Choice fallback = Choice.ordinary(openLeaders.get(source) ? source : -1, true, null);
         if (!hotspotRelease || !survivors.isHotspot(source)) { return fallback; }
 
-        return selectReceiver(survivors, roleType, group, request, prefill, direct, source, fallback);
+        return selectReceiver(survivors, roleType, group, request, config, config.isDirect(), source, fallback);
     }
 
     /** The source already owns this request. A failed redirect leaves that ownership intact. */
     Choice selectQueuedMigration(PrefillCandidateSet candidates, RoleType role, String group, BalanceContext context,
                                  int source) {
         return selectReceiver(candidates, role, group, context.getRequest(),
-                context.getConfig().getRouter().getRoles().getPrefill(), false, source, Choice.ordinary(-1, false, null));
+                context.getConfig(), false, source, Choice.ordinary(-1, false, null));
     }
 
     private Choice selectReceiver(PrefillCandidateSet candidates, RoleType role, String group, Request request,
-                                  RoutingConfig.PrefillConfig prefill, boolean direct, int source, Choice fallback) {
+                                  FlexlbConfig config, boolean direct, int source, Choice fallback) {
+        var prefill = config.getRouter().getRoles().getPrefill();
         BitSet targets = redirectTargets(candidates, source, direct);
         if (targets.isEmpty()) { return fallback.noTarget(source, "NO_ELIGIBLE_TARGET"); }
         var release = prefill.getHotspotRelease();
@@ -120,7 +122,7 @@ final class PrefillCandidateRanking {
         int target;
         if (prefill.getTokenBalance() == null) {
             target = rankByTtft(candidates, targets, role, group, request.getSeqLen(),
-                    prefill.getCacheAffinity(), true, redirectRotation).index();
+                    config, true, redirectRotation).index();
         } else {
             BitSet leaders = new BitSet();
             if (PrefillTokenBalance.cacheFirst(candidates.maximumCacheHit, request.getSeqLen(),
@@ -204,17 +206,18 @@ final class PrefillCandidateRanking {
 
     /** Apply the ordinary ranking first, then release its winner if that endpoint is hot. */
     private Choice selectByTtft(PrefillCandidateSet survivors, RoleType role, String group, Request request,
-                             RoutingConfig.PrefillConfig prefill, boolean direct) {
+                             FlexlbConfig config) {
+        var prefill = config.getRouter().getRoles().getPrefill();
         long seqLen = request.getSeqLen();
         BitSet eligible = new BitSet(survivors.size());
         eligible.set(0, survivors.size());
         boolean hotspotRelease = prefill.getHotspotRelease().isEnabled();
-        TtftChoice choice = rankByTtft(survivors, eligible, role, group, seqLen, prefill.getCacheAffinity(),
+        TtftChoice choice = rankByTtft(survivors, eligible, role, group, seqLen, config,
                 hotspotRelease, tieRotation);
         int selected = choice.index();
         Choice ordinary = Choice.ordinary(selected, "CACHE_LEADER".equals(choice.reason()), choice.reason());
         if (hotspotRelease && survivors.isHotspot(selected)) {
-            return selectReceiver(survivors, role, group, request, prefill, direct, selected, ordinary);
+            return selectReceiver(survivors, role, group, request, config, config.isDirect(), selected, ordinary);
         }
         return ordinary;
     }
@@ -232,8 +235,9 @@ final class PrefillCandidateRanking {
     }
 
     private static TtftChoice rankByTtft(PrefillCandidateSet survivors, BitSet eligible, RoleType role, String group,
-                                         long seqLen, RoutingConfig.CacheAffinityConfig affinity,
+                                         long seqLen, FlexlbConfig config,
                                          boolean hotspotRelease, EndpointRoundRobin rotation) {
+        var affinity = config.getRouter().getRoles().getPrefill().getCacheAffinity();
         boolean preferCache = affinity != null && affinity.isEnabled();
         int baseline = eligible.nextSetBit(0);
         for (int i = eligible.nextSetBit(baseline + 1); i >= 0; i = eligible.nextSetBit(i + 1)) {
@@ -246,7 +250,8 @@ final class PrefillCandidateRanking {
         String reason = null;
         if (preferCache) {
             BitSet preferred = new BitSet(survivors.size());
-            long cutoff = saturatedAdd(survivors.projectedTtftMs(baseline), Math.max(0L, affinity.getMaxExtraTtftMs()));
+            long maxExtraTtftMs = affinity.resolveMaxExtraTtftMs(config.getScheduler().getQueueTimeoutMs());
+            long cutoff = saturatedAdd(survivors.projectedTtftMs(baseline), maxExtraTtftMs);
             double minimumHitRate = normalizedHitRate(affinity.getMinPrefixHitPercent());
             boolean strongerCache = false;
             boolean minimumHitRateMet = false;
