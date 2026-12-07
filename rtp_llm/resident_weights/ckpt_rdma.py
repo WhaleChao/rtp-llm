@@ -167,9 +167,9 @@ class RdmaQp:
             self._ptr,
             int(peer["qpn"]),
             int(peer["psn"]),
-            int(peer.get("lid", 0)),
+            int(peer["lid"]) if "lid" in peer else 0,
             gid_arr,
-            int(peer.get("mtu", 0)),
+            int(peer["mtu"]) if "mtu" in peer else 0,
         )
         if rc != 0:
             raise OSError(f"ckpt_rdma_qp_connect failed: rc={rc}")

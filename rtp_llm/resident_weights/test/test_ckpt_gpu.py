@@ -65,7 +65,8 @@ def _sample_multi_arch_dir(
     idx = os.path.join(model_dir, "model.safetensors.index.json")
     if os.path.isfile(idx):
         with open(idx, encoding="utf-8") as f:
-            wmap = json.load(f).get("weight_map", {})
+            meta = json.load(f)
+            wmap = meta["weight_map"] if "weight_map" in meta else {}
         shard_rel = next(
             (s for n, s in sorted(wmap.items()) if prefix in n),
             sorted(set(wmap.values()))[0],
@@ -89,7 +90,24 @@ def _sample_multi_arch_dir(
             try:
                 dt = _resolve_st_dtype(sl.get_dtype())
             except ValueError:
-                dt = getattr(torch, str(sl.get_dtype()).lower(), torch.float16)
+                raw_dt = str(sl.get_dtype()).lower()
+                fallback_dtypes = {
+                    "float64": torch.float64,
+                    "float32": torch.float32,
+                    "float16": torch.float16,
+                    "bfloat16": torch.bfloat16,
+                    "int64": torch.int64,
+                    "int32": torch.int32,
+                    "int16": torch.int16,
+                    "int8": torch.int8,
+                    "uint8": torch.uint8,
+                    "bool": torch.bool,
+                }
+                dt = (
+                    fallback_dtypes[raw_dt]
+                    if raw_dt in fallback_dtypes
+                    else torch.float16
+                )
             sz = torch.empty((), dtype=dt).element_size()
             for d in sl.get_shape():
                 sz *= int(d)
@@ -112,7 +130,7 @@ class CkptCacheGpuTest(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix="ckpt_gpu_ut_")
         self.daemons, self.subprocs = [], []
         self._clear_caches()
-        configure_ckpt_cache("none", "rtp_llm_ckpt_cache", 15.0)
+        configure_ckpt_cache("")
         torch.cuda.empty_cache()
 
     def _clear_caches(self) -> None:
@@ -120,7 +138,7 @@ class CkptCacheGpuTest(unittest.TestCase):
         database_module._INDEX_CACHE.clear()
 
     def tearDown(self) -> None:
-        configure_ckpt_cache("none", "rtp_llm_ckpt_cache", 15.0)
+        configure_ckpt_cache("")
         for p in self.subprocs:
             if p.poll() is None:
                 p.terminate()
@@ -177,7 +195,7 @@ class CkptCacheGpuTest(unittest.TestCase):
                 "0.25",
             ],
             env={
-                "PATH": os.environ.get("PATH", ""),
+                "PATH": os.environ["PATH"] if "PATH" in os.environ else "",
                 "PYTHONPATH": repo_root,
                 "PYTHONNOUSERSITE": "1",
             },
@@ -210,7 +228,7 @@ class CkptCacheGpuTest(unittest.TestCase):
         def run_rank(
             key: int, sock: str, experts: Tuple[int, ...], want_all: bool = False
         ) -> None:
-            reader = CachedShardSource(CkptCacheClient(sock, "distributed", 15.0))
+            reader = CachedShardSource(CkptCacheClient(sock, 15.0))
             filt = (
                 None
                 if want_all
@@ -288,7 +306,7 @@ class CkptCacheGpuTest(unittest.TestCase):
         )
 
         # Verify global CkptDatabase hook, peer-kill resilience, and zero VRAM leak.
-        configure_ckpt_cache("distributed", sockets[0], 10.0)
+        configure_ckpt_cache(sockets[0], 10.0)
         self.assertIsInstance(get_shard_reader(), CachedShardSource)
         nodes[2].stop()
         time.sleep(0.2)
@@ -306,7 +324,7 @@ class CkptCacheGpuTest(unittest.TestCase):
             self._assert_vram_clean(0)
             return ms, sigs
 
-        configure_ckpt_cache("none", "rtp_llm_ckpt_cache", 15.0)
+        configure_ckpt_cache("")
         base_ms, base_sigs = run_load()
 
         local_d = CkptCacheDaemon(
@@ -314,7 +332,7 @@ class CkptCacheGpuTest(unittest.TestCase):
         )
         local_d.start()
         self.daemons.append(local_d)
-        configure_ckpt_cache("local", local_d._socket_name, 15.0)
+        configure_ckpt_cache(local_d._socket_name, 15.0)
         l_cold, l_cold_s = run_load()
         l_warm, l_warm_s = run_load()
         self.assertEqual((l_cold_s, l_warm_s), (base_sigs, base_sigs))
@@ -329,7 +347,7 @@ class CkptCacheGpuTest(unittest.TestCase):
             sub_chunk_bytes=128 << 20,
             prefix="q",
         )
-        configure_ckpt_cache("distributed", sockets[0], 15.0)
+        configure_ckpt_cache(sockets[0], 15.0)
         d_cold, d_cold_s = run_load()
         d_warm, d_warm_s = run_load()
         remote_hits = sum_pool_stats(nodes, ("remote_hits",))["remote_hits"]
@@ -354,8 +372,8 @@ class CkptCacheGpuTest(unittest.TestCase):
             sub_dir, link_shard, sample_keys = sampled
             alloc_before = torch.cuda.memory_allocated()
 
-            def _eval(mode: str, sock: str):
-                configure_ckpt_cache(mode, sock, 15.0)
+            def _eval(sock: str):
+                configure_ckpt_cache(sock, 15.0)
                 sigs = self._iter_sigs(None, sub_dir, set(sample_keys).__contains__)
                 info = CkptFileInfo(link_shard)
                 s_key = next(
@@ -382,7 +400,7 @@ class CkptCacheGpuTest(unittest.TestCase):
                 info.close_safetensor_handle()
                 return sigs, s_key, s_meta
 
-            base_sigs, slice_key, base_slice = _eval("none", "rtp_llm_ckpt_cache")
+            base_sigs, slice_key, base_slice = _eval("")
             sockets, nodes, _ = start_4node_cluster(
                 self.tmpdir,
                 self.daemons,
@@ -391,7 +409,7 @@ class CkptCacheGpuTest(unittest.TestCase):
                 sub_chunk_bytes=256 << 20,
                 prefix=os.path.basename(model_dir)[:6],
             )
-            dist_sigs, _, dist_slice = _eval("distributed", sockets[0])
+            dist_sigs, _, dist_slice = _eval(sockets[0])
             self.assertEqual((dist_sigs, dist_slice), (base_sigs, base_slice))
             self._assert_vram_clean(alloc_before)
             rhits = sum_pool_stats(nodes, ("remote_hits",))["remote_hits"]

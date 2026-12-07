@@ -38,6 +38,7 @@ class _FakeMr:
 class _FakeRdmaCtx:
     def __init__(self) -> None:
         self.mrs = []
+        self.last_reg_errno = 0
 
     def reg_mr(self, addr: int, length: int, **_kw) -> _FakeMr:
         mr = _FakeMr(rkey=100 + len(self.mrs))
@@ -115,7 +116,7 @@ class CkptRdmaUnitTest(unittest.TestCase):
         )
         # Force TCP-only status on node 0..3 via transport="tcp" sub-check or client fallback.
         payload = os.urandom(1536 * 1024)
-        fpath = write_bytes(os.path.join(self.tmpdir, "blob.bin"), payload)
+        fpath = write_bytes(os.path.join(self.tmpdir, "blob.safetensors"), payload)
 
         # Standalone TCP-only daemon verifies RDMA_CONNECT -> FALLBACK_TCP -> TCP read recovery.
         tcp_only = CkptCacheDaemon(
@@ -123,12 +124,17 @@ class CkptRdmaUnitTest(unittest.TestCase):
             "127.0.0.1",
             0,
             transport="tcp",
+            auth_token=nodes[0]._auth_token,
+            allowed_roots=(self.tmpdir,),
             max_cache_bytes=8 << 20,
         )
         tcp_only.start()
         self.daemons.append(tcp_only)
         client = CkptCacheClient(
-            sockets[0], mode="distributed", timeout_s=5.0, allow_rdma=True
+            sockets[0],
+            timeout_s=5.0,
+            allow_rdma=True,
+            auth_token=nodes[0]._auth_token,
         )
         try:
             self.assertEqual(client._uds_call({"op": "STATUS"})[0]["status"], "OK")
@@ -138,22 +144,24 @@ class CkptRdmaUnitTest(unittest.TestCase):
                 len(payload),
                 host="127.0.0.1",
                 port=tcp_only.bound_port,
+                index=0,
             )
             fake_plan = ShardPlan(
                 "fk", fpath, *stat_file_identity(fpath)[1:], [fake_ref]
             )
-            buf = bytearray(64)
             self.assertFalse(
                 client.read_remote_range_rdma(
-                    fake_ref, fake_plan, 0, 16, lambda: (0, 0, 0), lambda *_: None
+                    fake_ref,
+                    fake_plan,
+                    0,
+                    16,
+                    lambda: (0, 0, memoryview(b"")),
+                    lambda *_: None,
                 )
             )
             fake_plan.close()
-            del buf
 
-            tcp_client = CkptCacheClient(
-                sockets[0], mode="distributed", timeout_s=5.0, allow_rdma=False
-            )
+            tcp_client = CkptCacheClient(sockets[0], timeout_s=5.0, allow_rdma=False)
             try:
                 with tcp_client.lookup_shard(fpath) as plan:
                     assembled = bytearray()
@@ -169,8 +177,8 @@ class CkptRdmaUnitTest(unittest.TestCase):
                                 0,
                                 c.length,
                                 lambda mv=mv: mv,
-                                lambda off, n, out=part, b=b: out.__setitem__(
-                                    slice(off, off + n), b[:n]
+                                lambda boff, doff, n, out=part, b=b: out.__setitem__(
+                                    slice(doff, doff + n), b[boff : boff + n]
                                 ),
                             )
                             self.assertTrue(ok)

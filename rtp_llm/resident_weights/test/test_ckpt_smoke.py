@@ -27,13 +27,17 @@ _PROMPT = (
 _EXPECTED = " Flask is a lightweight web framework for Python, and"
 
 
+def _env_opt(key: str, default: str = "") -> str:
+    return os.environ[key] if key in os.environ else default
+
+
 def _server_env(world_size: int) -> Dict[str, str]:
-    cur = os.environ.get("PYTHONPATH") or str(Path(__file__).resolve().parents[3])
+    cur = _env_opt("PYTHONPATH") or str(Path(__file__).resolve().parents[3])
     return {
         "WORLD_SIZE": str(world_size),
         "FLASHINFER_DISABLE_VERSION_CHECK": "1",
         "PATH": os.pathsep.join(
-            filter(None, ("/usr/local/cuda/bin", os.environ.get("PATH")))
+            filter(None, ("/usr/local/cuda/bin", _env_opt("PATH")))
         ),
         "PYTHONPATH": os.pathsep.join(
             str(Path(p).absolute()) if p else p for p in cur.split(os.pathsep)
@@ -58,7 +62,7 @@ def _query_greedy(port: int, timeout_s: float = 120.0) -> str:
         try:
             with urllib.request.urlopen(req, timeout=30.0) as resp:
                 val = json.loads(resp.read().decode("utf-8"))["response"]
-            return val[0] if isinstance(val, list) else str(val)
+            return val[0] if type(val) is list else str(val)
         except (urllib.error.URLError, ConnectionError, OSError) as exc:
             last_err = exc
             time.sleep(0.5)
@@ -92,19 +96,19 @@ class CkptCacheTp2SmokeTest(unittest.TestCase):
 
     def _boot_and_query(self, sock0: str, phase: str) -> float:
         work_dir = (
-            Path(os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR") or "/tmp")
+            Path(_env_opt("TEST_UNDECLARED_OUTPUTS_DIR") or "/tmp")
             / f"ckpt_tp2_{phase}"
         )
         shutil.rmtree(work_dir, ignore_errors=True)
         work_dir.mkdir(parents=True, exist_ok=True)
-        prev = os.environ.get("MAGA_SERVER_WORK_DIR")
+        prev = _env_opt("MAGA_SERVER_WORK_DIR") or None
         os.environ["MAGA_SERVER_WORK_DIR"] = str(work_dir)
-        base = os.environ.get("SMOKE_ARGS", "--warm_up 0 --act_type FP16 --tp_size 2")
+        base = _env_opt("SMOKE_ARGS", "--warm_up 0 --act_type FP16 --tp_size 2")
         self.server = MagaServerManager(
             env_args=_server_env(2),
             port=None,
             process_file_name=f"process_tp2_{phase}.log",
-            smoke_args_str=f"{base} --ckpt_cache_mode distributed --ckpt_cache_socket {sock0}",
+            smoke_args_str=f"{base} --ckpt_cache_socket {sock0}",
         )
         t0 = time.perf_counter()
         try:

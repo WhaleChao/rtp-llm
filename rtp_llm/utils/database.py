@@ -8,10 +8,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, Union
 
 import torch
+from tqdm.auto import tqdm
+
 from rtp_llm.lora.lora_file import LoraCkpt
 from rtp_llm.utils import ckpt_file_info
 from rtp_llm.utils.ckpt_file_info import CkptFileInfo, CkptMetaCache, FinetuneType
-from tqdm.auto import tqdm
 
 _LAYER_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks|layer)\.(\d+)\.")
 
@@ -477,26 +478,31 @@ class CkptDatabase(BaseDatabase):
         stacked_key_config: Optional[Dict[str, str]] = None,
         local_copyout_filter: Optional[Callable[[str], bool]] = None,
     ):
-        from rtp_llm.resident_weights.ckpt_reader import get_shard_reader, is_ckpt_cache_enabled
+        from rtp_llm.resident_weights.ckpt_reader import (
+            get_shard_reader,
+            is_ckpt_cache_enabled,
+        )
 
         if is_ckpt_cache_enabled() and self.is_safetensor:
-            hf_weights_files = sorted(
-                [file.file_name for file in self.pretrain_file_list]
-            )
-            target_device = device
-            if target_device == "cuda":
-                if torch.cuda.is_available():
-                    target_device = f"cuda:{torch.cuda.current_device()}"
-                else:
-                    target_device = "cuda:0"
-            cached_iter = get_shard_reader().iter_safetensors(
-                hf_weights_files,
-                device=target_device,
-                local_copyout_filter=local_copyout_filter,
-                stacked_key_config=stacked_key_config,
-            )
-            if cached_iter is not None:
-                return cached_iter
+            reader = get_shard_reader()
+            if reader.is_available():
+                hf_weights_files = sorted(
+                    [file.file_name for file in self.pretrain_file_list]
+                )
+                target_device = device
+                if target_device == "cuda":
+                    if torch.cuda.is_available():
+                        target_device = f"cuda:{torch.cuda.current_device()}"
+                    else:
+                        target_device = "cuda:0"
+                cached_iter = reader.iter_safetensors(
+                    hf_weights_files,
+                    device=target_device,
+                    local_copyout_filter=local_copyout_filter,
+                    stacked_key_config=stacked_key_config,
+                )
+                if cached_iter is not None:
+                    return cached_iter
 
         if os.environ.get("FASTSAFETENSORS_NOGDS", "0") == "1":
             return self._legacy_fastsafetensors_weights_iterator(

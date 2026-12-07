@@ -9,16 +9,21 @@ Run standalone via:
 """
 
 import argparse
+import base64
 import ctypes
 import fcntl
 import hashlib
+import hmac
 import json
 import logging
 import math
+import mmap
 import os
+import secrets
 import select
 import signal
 import socket
+import stat
 import struct
 import sys
 import threading
@@ -31,7 +36,7 @@ from urllib.parse import unquote, urlsplit
 
 from . import ckpt_rdma, store
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 FRAME_MAGIC = b"RCPC"
 _HDR = struct.Struct("!4sI")
 
@@ -39,18 +44,30 @@ DEFAULT_SOCKET = "rtp_llm_ckpt_cache"
 DEFAULT_PORT = 61234
 DEFAULT_CHUNK_THRESHOLD_BYTES = 8 << 30
 DEFAULT_SUB_CHUNK_BYTES = 256 << 20
+DIGEST_BLOCK_BYTES = 1 << 20
 CONNECT_TIMEOUT_S = 0.1
 DEFAULT_RPC_TIMEOUT_S = 15.0
+UNAVAILABLE_COOLDOWN_S = 60.0
 HEARTBEAT_INTERVAL_S = 5.0
 PEER_DEAD_TIMEOUT_S = 15.0
 SOFT_PIN_S = 60.0
 MAX_HEADER_BYTES = 16 << 20
+_MAX_LIVE_PEERS = 1024
+_AUTH_MAX_SKEW_S = 60.0
 
 _SEALS = 0x000F
-_FADVISE_OK = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
+try:
+    _ = (os.posix_fadvise, os.POSIX_FADV_DONTNEED)
+    _FADVISE_OK = True
+except AttributeError:
+    _FADVISE_OK = False
 _MEMFD_CREATE = ctypes.CDLL(None, use_errno=True).memfd_create
 _MEMFD_CREATE.argtypes = [ctypes.c_char_p, ctypes.c_uint]
 _MEMFD_CREATE.restype = ctypes.c_int
+
+
+def _opt(mapping: Any, key: Any, default: Any = None) -> Any:
+    return mapping[key] if key in mapping else default
 
 
 class CkptCacheError(RuntimeError):
@@ -77,7 +94,7 @@ class PeerInfo:
             max(0, int(d["max_bytes"])),
             max(0, int(d["used_bytes"])),
             max(0, int(d["free_bytes"])),
-            int(d.get("epoch", 0)),
+            int(_opt(d, "epoch", 0)),
             last_seen,
         )
 
@@ -92,6 +109,7 @@ class ChunkRef:
     fd: int = -1
     host: str = ""
     port: int = 0
+    index: int = 0
 
     @property
     def is_local(self) -> bool:
@@ -165,11 +183,48 @@ def recv_into_exact(sock: socket.socket, mv: memoryview) -> None:
         pos += n
 
 
+def _frame_mac(header: Dict[str, Any], token: str) -> str:
+    payload = {k: header[k] for k in header if k != "auth"}
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hmac.new(token.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+
+
+def _sign_frame(header: Dict[str, Any], token: str) -> Dict[str, Any]:
+    if not token:
+        return header
+    signed = {
+        **header,
+        "protocol": PROTOCOL_VERSION,
+        "auth_ts": time.time(),
+        "auth_nonce": secrets.token_hex(16),
+    }
+    signed["auth"] = _frame_mac(signed, token)
+    return signed
+
+
+def _verify_frame(header: Any, token: str) -> bool:
+    if not token or type(header) is not dict:
+        return False
+    if _opt(header, "protocol") != PROTOCOL_VERSION:
+        return False
+    if "auth" not in header or "auth_ts" not in header or "auth_nonce" not in header:
+        return False
+    try:
+        ts = float(header["auth_ts"])
+    except (TypeError, ValueError):
+        return False
+    if abs(time.time() - ts) > _AUTH_MAX_SKEW_S:
+        return False
+    return hmac.compare_digest(_frame_mac(header, token), str(header["auth"]))
+
+
 def write_tcp_frame(
-    sock: socket.socket, header: Dict[str, Any], payload: bytes = b""
+    sock: socket.socket, header: Dict[str, Any], payload: bytes = b"", token: str = ""
 ) -> None:
-    plen = len(payload) if payload else header.get("payload_len", 0)
+    plen = len(payload) if payload else int(_opt(header, "payload_len", 0))
     hdr = {**header, "payload_len": plen}
+    if token:
+        hdr = _sign_frame(hdr, token)
     body = json.dumps(hdr, separators=(",", ":"), sort_keys=True).encode("utf-8")
     if len(body) > MAX_HEADER_BYTES:
         raise CkptCacheError(f"header too large: {len(body)}")
@@ -177,20 +232,102 @@ def write_tcp_frame(
     sock.sendall(pkt + payload if payload else pkt)
 
 
-def read_tcp_header(sock: socket.socket) -> Tuple[Dict[str, Any], int]:
+def read_tcp_header(sock: socket.socket, token: str = "") -> Tuple[Dict[str, Any], int]:
     magic, hlen = _HDR.unpack(store._recv_exact(sock, _HDR.size))
     if magic != FRAME_MAGIC or not (0 < hlen <= MAX_HEADER_BYTES):
         raise CkptCacheError(f"invalid frame: {magic!r}, {hlen}")
     header = json.loads(store._recv_exact(sock, hlen).decode("utf-8"))
-    plen = int(header.get("payload_len", 0)) if isinstance(header, dict) else -1
+    plen = int(_opt(header, "payload_len", 0)) if type(header) is dict else -1
     if plen < 0:
         raise CkptCacheError(f"invalid payload_len: {plen}")
+    if token and not _verify_frame(header, token):
+        raise CkptCacheError("invalid frame authentication")
     return header, plen
 
 
-def read_tcp_frame(sock: socket.socket) -> Tuple[Dict[str, Any], bytes]:
-    header, plen = read_tcp_header(sock)
+def read_tcp_frame(
+    sock: socket.socket, token: str = ""
+) -> Tuple[Dict[str, Any], bytes]:
+    header, plen = read_tcp_header(sock, token=token)
     return header, (store._recv_exact(sock, plen) if plen else b"")
+
+
+def _normalize_allowed_roots(raw: Any) -> Tuple[str, ...]:
+    if not raw:
+        return ()
+    items = raw.split(",") if type(raw) is str else list(raw)
+    roots: List[str] = []
+    for item in items:
+        s = str(item).strip()
+        if s:
+            roots.append(os.path.realpath(s))
+    return tuple(dict.fromkeys(roots))
+
+
+def _validate_path_in_roots(path: str, allowed_roots: Tuple[str, ...]) -> Optional[str]:
+    if not path or not allowed_roots:
+        return None
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError):
+        return None
+    if not real.endswith(".safetensors"):
+        return None
+    for root in allowed_roots:
+        try:
+            if os.path.commonpath([root, real]) == root:
+                return real
+        except ValueError:
+            continue
+    return None
+
+
+def _block_digest_key(file_key: str) -> bytes:
+    return hashlib.sha256(file_key.encode("utf-8")).digest()
+
+
+def _compute_block_digests(
+    fd: int, length: int, file_key: str, block_bytes: int = DIGEST_BLOCK_BYTES
+) -> bytes:
+    if length <= 0 or not file_key:
+        return b""
+    key = _block_digest_key(file_key)
+    out = bytearray()
+    with mmap.mmap(fd, length, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ) as mm:
+        mv = memoryview(mm)
+        try:
+            for off in range(0, length, block_bytes):
+                end = min(off + block_bytes, length)
+                out.extend(
+                    hashlib.blake2b(mv[off:end], digest_size=16, key=key).digest()
+                )
+        finally:
+            mv.release()
+    return bytes(out)
+
+
+def _verify_blocks(
+    mv: memoryview,
+    total_bytes: int,
+    block_bytes: int,
+    expected_digests: bytes,
+    file_key: str,
+) -> bool:
+    if total_bytes == 0:
+        return len(expected_digests) == 0
+    if block_bytes <= 0 or not file_key:
+        return False
+    key, bidx = _block_digest_key(file_key), 0
+    for off in range(0, total_bytes, block_bytes):
+        end = min(off + block_bytes, total_bytes)
+        exp = expected_digests[bidx * 16 : (bidx + 1) * 16]
+        if len(exp) != 16:
+            return False
+        got = hashlib.blake2b(mv[off:end], digest_size=16, key=key).digest()
+        if not hmac.compare_digest(got, exp):
+            return False
+        bidx += 1
+    return bidx * 16 == len(expected_digests)
 
 
 def stat_file_identity(path: str) -> Optional[Tuple[str, int, int]]:
@@ -368,7 +505,7 @@ class MemfdPool:
     ) -> Optional[Tuple[int, int]]:
         now = time.monotonic()
         with self._lock:
-            ent = self._entries.get(key)
+            ent = _opt(self._entries, key)
             if ent is None:
                 return None
             self._entries.move_to_end(key)
@@ -376,6 +513,13 @@ class MemfdPool:
             if count_hit:
                 self._stats["remote_hits" if is_remote else "local_hits"] += 1
             return os.dup(ent[0]), ent[1]
+
+    def get_block_digests(self, key: str) -> Optional[Tuple[int, bytes, int]]:
+        with self._lock:
+            ent = _opt(self._entries, key)
+            if ent is None:
+                return None
+            return DIGEST_BLOCK_BYTES, ent[3], int(ent[1])
 
     def _detach_rdma_mr_locked(self, key: str, garbage: List[_RdmaChunkMr]) -> None:
         rec = self._rdma_mrs.pop(key, None)
@@ -391,14 +535,14 @@ class MemfdPool:
         self, key: str, rdma_ctx: ckpt_rdma.RdmaContext
     ) -> Optional[Tuple[int, int, int]]:
         with self._lock:
-            rec = self._rdma_mrs.get(key)
+            rec = _opt(self._rdma_mrs, key)
             if rec is not None and rec.mr is not None and key in self._entries:
                 self._entries.move_to_end(key)
                 rec.leases += 1
                 self._stats["rdma_hits"] += 1
                 self._stats["rdma_bytes"] += rec.length
                 return rec.addr, rec.mr.rkey, rec.length
-            ent = self._entries.get(key)
+            ent = _opt(self._entries, key)
             if ent is None or ent[1] <= 0:
                 return None
             dup_fd, length = os.dup(ent[0]), int(ent[1])
@@ -408,7 +552,7 @@ class MemfdPool:
         try:
             with self._rdma_reg_lock:
                 with self._lock:
-                    rec = self._rdma_mrs.get(key)
+                    rec = _opt(self._rdma_mrs, key)
                     if rec is not None and rec.mr is not None and key in self._entries:
                         self._entries.move_to_end(key)
                         rec.leases += 1
@@ -422,7 +566,7 @@ class MemfdPool:
                     else None
                 )
                 if mr is None:
-                    err_ro = getattr(rdma_ctx, "last_reg_errno", 0)
+                    err_ro = rdma_ctx.last_reg_errno
                     ckpt_rdma.munmap(addr, length)
                     addr = ckpt_rdma.mmap_priv_rw(dup_fd, length)
                     mr = (
@@ -443,11 +587,11 @@ class MemfdPool:
                             key,
                             length,
                             err_ro,
-                            getattr(rdma_ctx, "last_reg_errno", 0),
+                            rdma_ctx.last_reg_errno,
                         )
                         return None
                 with self._lock:
-                    rec = self._rdma_mrs.get(key)
+                    rec = _opt(self._rdma_mrs, key)
                     if rec is not None and rec.mr is not None and key in self._entries:
                         self._entries.move_to_end(key)
                         rec.leases += 1
@@ -474,7 +618,9 @@ class MemfdPool:
     def release_rdma_lease(self, key: str) -> None:
         to_destroy: Optional[_RdmaChunkMr] = None
         with self._lock:
-            rec = self._rdma_mrs.get(key) or self._deferred_mrs.get(key)
+            rec = _opt(self._rdma_mrs, key)
+            if rec is None:
+                rec = _opt(self._deferred_mrs, key)
             if rec is not None:
                 rec.leases = max(0, rec.leases - 1)
                 if rec.evicted and rec.leases == 0:
@@ -494,6 +640,7 @@ class MemfdPool:
         loader_fn: Callable[
             [str, int, int, int, int], Optional[int]
         ] = create_sealed_memfd_from_file,
+        file_key: str = "",
     ) -> bool:
         if length < 0 or length > self._max_bytes:
             with self._lock:
@@ -506,7 +653,7 @@ class MemfdPool:
                 pin = time.monotonic() + soft_pin_s
                 self._entries[key][2] = max(self._entries[key][2], pin)
                 return True
-            st = self._inflight.get(key)
+            st = _opt(self._inflight, key)
             if st is None:
                 st = self._inflight.setdefault(key, [threading.Event(), False])
                 leader = True
@@ -517,7 +664,12 @@ class MemfdPool:
         try:
             if self._ensure_headroom(length):
                 ro_fd = loader_fn(src_path, mtime_ns, size_bytes, offset, length)
+            digests = b""
             if ro_fd is not None:
+                fkey = file_key or make_file_key(
+                    os.path.realpath(src_path), mtime_ns, size_bytes
+                )
+                digests = _compute_block_digests(ro_fd, length, fkey)
                 now = time.monotonic()
                 with self._lock:
                     excess = self._used + length - self._max_bytes
@@ -527,7 +679,12 @@ class MemfdPool:
                             self._used -= old[1]
                             close_fds((old[0],))
                             self._detach_rdma_mr_locked(key, garbage)
-                        self._entries[key] = [ro_fd, length, now + max(0.0, soft_pin_s)]
+                        self._entries[key] = [
+                            ro_fd,
+                            length,
+                            now + max(0.0, soft_pin_s),
+                            digests,
+                        ]
                         self._used += length
                         self._stats["cold_fills"] += 1
                         ro_fd, ok = None, True
@@ -639,18 +796,21 @@ def _tcp_rpc(
     conn_to: float,
     io_to: float,
     keep_open: bool = False,
+    token: str = "",
 ) -> Any:
+    if not token:
+        raise CkptCacheError("missing auth token for TCP RPC")
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         s.settimeout(conn_to)
         s.connect((host, port))
         s.settimeout(io_to)
-        write_tcp_frame(s, req)
+        write_tcp_frame(s, req, token=token)
         if keep_open:
-            hdr, plen = read_tcp_header(s)
+            hdr, plen = read_tcp_header(s, token=token)
             return s, hdr, plen
-        reply, _ = read_tcp_frame(s)
+        reply, _ = read_tcp_frame(s, token=token)
         s.close()
         return reply
     except BaseException:
@@ -661,13 +821,18 @@ def _tcp_rpc(
 def _parse_chunk_desc(
     d: Dict[str, Any], fds: Sequence[int], used: Set[int]
 ) -> ChunkRef:
+    idx = int(_opt(d, "index", 0))
     if "fd_index" in d:
         fi = int(d["fd_index"])
         if not (0 <= fi < len(fds)) or fi in used:
             raise CkptCacheError(f"invalid fd_index {fi}")
         used.add(fi)
         return ChunkRef(
-            str(d["chunk_key"]), int(d["offset"]), int(d["length"]), fd=fds[fi]
+            str(d["chunk_key"]),
+            int(d["offset"]),
+            int(d["length"]),
+            fd=fds[fi],
+            index=idx,
         )
     if "host" in d and "port" in d:
         return ChunkRef(
@@ -676,6 +841,7 @@ def _parse_chunk_desc(
             int(d["length"]),
             host=str(d["host"]),
             port=int(d["port"]),
+            index=idx,
         )
     raise CkptCacheError(f"invalid chunk descriptor: {d!r}")
 
@@ -687,7 +853,7 @@ class _RdmaPeerConn:
     sock: socket.socket
     qp: ckpt_rdma.RdmaQp
     lock: threading.Lock = field(default_factory=threading.Lock)
-    leases: Dict[str, Tuple[int, int, int]] = field(default_factory=dict)
+    leases: Dict[str, Tuple[int, int, int, int, bytes]] = field(default_factory=dict)
 
     def close(self) -> None:
         try:
@@ -703,21 +869,64 @@ class CkptCacheClient:
     def __init__(
         self,
         socket_name: str = DEFAULT_SOCKET,
-        mode: str = "local",
         timeout_s: float = DEFAULT_RPC_TIMEOUT_S,
         allow_rdma: bool = True,
         rdma_dev: str = "",
+        auth_token: str = "",
+        unavailable_cooldown_s: float = UNAVAILABLE_COOLDOWN_S,
     ) -> None:
-        self._socket_name = socket_name
-        self._mode = mode
+        self._socket_name = (socket_name or "").strip()
         self._timeout_s = max(0.2, float(timeout_s))
         self._allow_rdma = allow_rdma
         self._rdma_dev = rdma_dev
+        self._auth_token = auth_token.strip()
+        self._unavail_cooldown_s = max(0.0, float(unavailable_cooldown_s))
+        self._unavail_lock = threading.Lock()
+        self._unavailable_until = 0.0
+        self._logged_unavail = False
         self._rdma_lock = threading.Lock()
         self._rdma_ctx: Optional[ckpt_rdma.RdmaContext] = None
         self._rdma_init = False
         self._rdma_peers: Dict[Tuple[str, int], _RdmaPeerConn] = {}
         self._rdma_disabled: Set[Tuple[str, int]] = set()
+
+    def _mark_unavailable(self, reason: object) -> None:
+        with self._unavail_lock:
+            self._unavailable_until = time.monotonic() + self._unavail_cooldown_s
+            if not self._logged_unavail:
+                self._logged_unavail = True
+                logging.warning(
+                    "ckpt_cache daemon unavailable on socket %r (%s); "
+                    "skipping cache for %.0fs and falling back to direct file loading",
+                    self._socket_name,
+                    reason,
+                    self._unavail_cooldown_s,
+                )
+
+    def _clear_unavailable(self) -> None:
+        with self._unavail_lock:
+            self._unavailable_until = 0.0
+            self._logged_unavail = False
+
+    def probe(self) -> bool:
+        if not self._socket_name:
+            return False
+        with self._unavail_lock:
+            if time.monotonic() < self._unavailable_until:
+                return False
+        try:
+            reply, fds = self._uds_call({"op": "STATUS", "protocol": PROTOCOL_VERSION})
+        except (OSError, store.StoreError, EOFError, TimeoutError) as exc:
+            self._mark_unavailable(exc)
+            return False
+        close_fds(fds)
+        if _opt(reply, "status") != "OK" or _opt(reply, "protocol") != PROTOCOL_VERSION:
+            self._mark_unavailable(
+                f"protocol mismatch got={_opt(reply, 'protocol')} expected={PROTOCOL_VERSION}"
+            )
+            return False
+        self._clear_unavailable()
+        return True
 
     def rdma_context(self) -> Optional[ckpt_rdma.RdmaContext]:
         if not self._allow_rdma:
@@ -730,13 +939,13 @@ class CkptCacheClient:
 
     def _get_rdma_peer(self, host: str, port: int) -> Optional[_RdmaPeerConn]:
         ctx = self.rdma_context()
-        if ctx is None:
+        if ctx is None or not self._auth_token:
             return None
         key = (host, port)
         with self._rdma_lock:
             if key in self._rdma_disabled:
                 return None
-            existing = self._rdma_peers.get(key)
+            existing = _opt(self._rdma_peers, key)
             if existing is not None:
                 return existing
 
@@ -753,18 +962,20 @@ class CkptCacheClient:
                 conn_to,
                 self._timeout_s,
                 keep_open=True,
+                token=self._auth_token,
             )
-            if reply.get("status") != "OK":
+            status = _opt(reply, "status")
+            if status != "OK":
                 sock.close()
                 qp.close()
-                if reply.get("status") == "FALLBACK_TCP":
+                if status == "FALLBACK_TCP":
                     with self._rdma_lock:
                         self._rdma_disabled.add(key)
                 return None
             qp.connect(reply)
             peer = _RdmaPeerConn(host, port, sock, qp)
             with self._rdma_lock:
-                prev = self._rdma_peers.get(key)
+                prev = _opt(self._rdma_peers, key)
                 if prev is not None:
                     peer.close()
                     return prev
@@ -789,7 +1000,7 @@ class CkptCacheClient:
         with self._rdma_lock:
             if permanent:
                 self._rdma_disabled.add(key)
-            cur = self._rdma_peers.get(key)
+            cur = _opt(self._rdma_peers, key)
             if target is not None and cur is target:
                 self._rdma_peers.pop(key, None)
             else:
@@ -806,6 +1017,11 @@ class CkptCacheClient:
             return store.recv_message(s, deadline=dl)
 
     def lookup_shard(self, path: str) -> Optional[ShardPlan]:
+        if not self._socket_name:
+            return None
+        with self._unavail_lock:
+            if time.monotonic() < self._unavailable_until:
+                return None
         ident = stat_file_identity(path)
         if ident is None:
             return None
@@ -815,21 +1031,33 @@ class CkptCacheClient:
             reply, fds = self._uds_call(
                 {
                     "op": "LOOKUP_SHARD",
+                    "protocol": PROTOCOL_VERSION,
                     "path": real,
                     "file_key": fkey,
                     "mtime_ns": mtime_ns,
                     "size_bytes": size_bytes,
-                    "mode": self._mode,
                 }
             )
-        except (OSError, store.StoreError, EOFError, TimeoutError):
+        except (OSError, store.StoreError, EOFError, TimeoutError) as exc:
+            self._mark_unavailable(exc)
             return None
-        if reply.get("status") != "OK":
+        if _opt(reply, "protocol") != PROTOCOL_VERSION:
+            close_fds(fds)
+            self._mark_unavailable(
+                f"protocol mismatch got={_opt(reply, 'protocol')} expected={PROTOCOL_VERSION}"
+            )
+            return None
+        self._clear_unavailable()
+        if _opt(reply, "status") != "OK":
             close_fds(fds)
             return None
+        tok = _opt(reply, "auth_token", "")
+        if tok and not self._auth_token:
+            self._auth_token = str(tok)
         used: Set[int] = set()
         try:
-            chunks = [_parse_chunk_desc(d, fds, used) for d in reply.get("chunks", [])]
+            raw_chunks = _opt(reply, "chunks", [])
+            chunks = [_parse_chunk_desc(d, fds, used) for d in raw_chunks]
         except BaseException:
             close_fds(fds)
             return None
@@ -842,12 +1070,12 @@ class CkptCacheClient:
         plan: ShardPlan,
         rel_offset: int,
         length: int,
-        acquire_mr_slot: Callable[[], Tuple[int, int, int]],
-        on_chunk: Callable[[int, int], None],
+        acquire_mr_slot: Callable[[], Tuple[int, int, memoryview]],
+        on_chunk: Callable[[int, int, int], None],
     ) -> bool:
         if length == 0:
             return True
-        if ref.is_local or length < 0 or rel_offset < 0:
+        if ref.is_local or length < 0 or rel_offset < 0 or not self._auth_token:
             return False
         peer = self._get_rdma_peer(ref.host, ref.port)
         if peer is None:
@@ -856,43 +1084,80 @@ class CkptCacheClient:
         key = (ref.host, ref.port)
         try:
             with peer.lock:
-                lease = peer.leases.get(ref.chunk_key)
+                lease = _opt(peer.leases, ref.chunk_key)
                 if lease is None:
                     write_tcp_frame(
                         peer.sock,
                         {
                             "op": "RDMA_LEASE",
-                            "chunk_key": ref.chunk_key,
                             "path": plan.path,
-                            "mtime_ns": plan.mtime_ns,
-                            "size_bytes": plan.size_bytes,
-                            "chunk_offset": ref.offset,
-                            "chunk_length": ref.length,
+                            "file_key": plan.file_key,
+                            "chunk_index": ref.index,
                         },
+                        token=self._auth_token,
                     )
-                    reply, _ = read_tcp_frame(peer.sock)
-                    if reply.get("status") != "OK":
-                        if reply.get("status") == "FALLBACK_TCP":
+                    reply, _ = read_tcp_frame(peer.sock, token=self._auth_token)
+                    status = _opt(reply, "status")
+                    if status != "OK":
+                        if status == "FALLBACK_TCP":
                             self._drop_rdma_peer(key, peer, permanent=True)
                         return False
+                    digests = base64.b64decode(str(reply["block_digests"]))
                     lease = (
                         int(reply["raddr"]),
                         int(reply["rkey"]),
                         int(reply["length"]),
+                        int(reply["digest_block_bytes"]),
+                        digests,
                     )
                     peer.leases[ref.chunk_key] = lease
-                raddr, rkey, rlen = lease
-                if rel_offset + length > rlen:
+                raddr, rkey, rlen, blk_bytes, digests = lease
+                if rel_offset + length > rlen or blk_bytes <= 0:
                     return False
-                written = 0
-                while written < length:
-                    laddr, lkey, slot_cap = acquire_mr_slot()
-                    n = min(slot_cap, length - written)
+                exp_blocks = (rlen + blk_bytes - 1) // blk_bytes
+                if len(digests) != exp_blocks * 16:
+                    self._drop_rdma_peer(key, peer)
+                    return False
+                req_end = rel_offset + length
+                a_start = (rel_offset // blk_bytes) * blk_bytes
+                a_end = min(rlen, ((req_end + blk_bytes - 1) // blk_bytes) * blk_bytes)
+                blk_pos = a_start
+                while blk_pos < a_end:
+                    laddr, lkey, mv = acquire_mr_slot()
+                    slot_cap = len(mv)
+                    first_blk_len = min(blk_bytes, a_end - blk_pos)
+                    if slot_cap < first_blk_len:
+                        return False
+                    n_full = slot_cap // blk_bytes
+                    max_end = min(a_end, blk_pos + max(1, n_full) * blk_bytes)
+                    if a_end - blk_pos <= slot_cap:
+                        max_end = a_end
+                    read_len = max_end - blk_pos
                     peer.qp.read(
-                        laddr, lkey, raddr + rel_offset + written, rkey, n, timeout_ms
+                        laddr, lkey, raddr + blk_pos, rkey, read_len, timeout_ms
                     )
-                    on_chunk(written, n)
-                    written += n
+                    b0 = blk_pos // blk_bytes
+                    b1 = (max_end + blk_bytes - 1) // blk_bytes
+                    if not _verify_blocks(
+                        mv[:read_len],
+                        read_len,
+                        blk_bytes,
+                        digests[b0 * 16 : b1 * 16],
+                        plan.file_key,
+                    ):
+                        logging.warning(
+                            "RDMA digest verification failed %s:%d %s",
+                            ref.host,
+                            ref.port,
+                            ref.chunk_key,
+                        )
+                        self._drop_rdma_peer(key, peer)
+                        return False
+                    c_start = max(rel_offset, blk_pos) - blk_pos
+                    c_end = min(req_end, max_end) - blk_pos
+                    dst_off = (blk_pos + c_start) - rel_offset
+                    on_chunk(c_start, dst_off, c_end - c_start)
+                    blk_pos = max_end
                 return True
         except (OSError, CkptCacheError, EOFError, KeyError, ValueError) as exc:
             logging.warning(
@@ -902,12 +1167,14 @@ class CkptCacheClient:
             return False
 
     def release_shard_leases(self, plan: ShardPlan) -> None:
+        if not self._auth_token:
+            return
         for c in plan.chunks:
             if c.is_local:
                 continue
             key = (c.host, c.port)
             with self._rdma_lock:
-                peer = self._rdma_peers.get(key)
+                peer = _opt(self._rdma_peers, key)
             if peer is None:
                 continue
             try:
@@ -915,9 +1182,11 @@ class CkptCacheClient:
                     if c.chunk_key in peer.leases:
                         peer.leases.pop(c.chunk_key, None)
                         write_tcp_frame(
-                            peer.sock, {"op": "RDMA_RELEASE", "chunk_key": c.chunk_key}
+                            peer.sock,
+                            {"op": "RDMA_RELEASE", "chunk_key": c.chunk_key},
+                            token=self._auth_token,
                         )
-                        read_tcp_frame(peer.sock)
+                        read_tcp_frame(peer.sock, token=self._auth_token)
             except (OSError, CkptCacheError, EOFError):
                 self._drop_rdma_peer(key, peer)
 
@@ -928,7 +1197,7 @@ class CkptCacheClient:
         rel_offset: int,
         length: int,
         acquire_buf: Callable[[], memoryview],
-        on_chunk: Callable[[int, int], None],
+        on_chunk: Callable[[int, int, int], None],
     ) -> bool:
         if length == 0:
             return True
@@ -937,45 +1206,98 @@ class CkptCacheClient:
             or length < 0
             or rel_offset < 0
             or rel_offset + length > ref.length
+            or not self._auth_token
         ):
             return False
         conn_to = min(1.0, self._timeout_s)
         req = {
             "op": "GET_RANGE",
-            "chunk_key": ref.chunk_key,
             "path": plan.path,
-            "mtime_ns": plan.mtime_ns,
-            "size_bytes": plan.size_bytes,
-            "chunk_offset": ref.offset,
-            "chunk_length": ref.length,
+            "file_key": plan.file_key,
+            "chunk_index": ref.index,
             "rel_offset": rel_offset,
             "length": length,
         }
         try:
             s, reply, plen = _tcp_rpc(
-                ref.host, ref.port, req, conn_to, self._timeout_s, keep_open=True
+                ref.host,
+                ref.port,
+                req,
+                conn_to,
+                self._timeout_s,
+                keep_open=True,
+                token=self._auth_token,
             )
             with s:
-                if reply.get("status") != "OK" or plen != length:
+                if _opt(reply, "status") != "OK":
                     logging.warning(
-                        "TCP GET_RANGE non-OK %s:%d %s reply=%s plen=%s expect=%s",
+                        "TCP GET_RANGE non-OK %s:%d %s reply=%s",
                         ref.host,
                         ref.port,
                         ref.chunk_key,
                         reply,
-                        plen,
-                        length,
                     )
                     return False
-                written = 0
-                while written < length:
+                a_start = int(reply["aligned_start"])
+                blk_bytes = int(reply["digest_block_bytes"])
+                digests = base64.b64decode(str(reply["block_digests"]))
+                a_end = a_start + plen
+                req_end = rel_offset + length
+                if blk_bytes <= 0 or a_start > rel_offset or a_end < req_end:
+                    return False
+                n_blocks = (plen + blk_bytes - 1) // blk_bytes if plen > 0 else 0
+                if len(digests) != n_blocks * 16:
+                    return False
+                d_key = _block_digest_key(plan.file_key)
+                cur_abs, bidx = a_start, 0
+                while cur_abs < a_end:
+                    blk_len = min(blk_bytes, a_end - cur_abs)
+                    exp = digests[bidx * 16 : (bidx + 1) * 16]
                     mv = acquire_buf()
-                    n = min(len(mv), length - written)
-                    recv_into_exact(s, mv[:n])
-                    on_chunk(written, n)
-                    written += n
+                    if len(mv) >= blk_len:
+                        sub_mv = mv[:blk_len]
+                        recv_into_exact(s, sub_mv)
+                        got = hashlib.blake2b(
+                            sub_mv, digest_size=16, key=d_key
+                        ).digest()
+                        if not hmac.compare_digest(got, exp):
+                            logging.warning(
+                                "TCP digest verification failed %s:%d %s",
+                                ref.host,
+                                ref.port,
+                                ref.chunk_key,
+                            )
+                            return False
+                        c_start = max(rel_offset, cur_abs) - cur_abs
+                        c_end = min(req_end, cur_abs + blk_len) - cur_abs
+                        dst_off = (cur_abs + c_start) - rel_offset
+                        on_chunk(c_start, dst_off, c_end - c_start)
+                    else:
+                        stage = bytearray(blk_len)
+                        recv_into_exact(s, memoryview(stage))
+                        got = hashlib.blake2b(stage, digest_size=16, key=d_key).digest()
+                        if not hmac.compare_digest(got, exp):
+                            logging.warning(
+                                "TCP digest verification failed %s:%d %s",
+                                ref.host,
+                                ref.port,
+                                ref.chunk_key,
+                            )
+                            return False
+                        c_start = max(rel_offset, cur_abs) - cur_abs
+                        c_end = min(req_end, cur_abs + blk_len) - cur_abs
+                        dst_base = (cur_abs + c_start) - rel_offset
+                        s_pos = c_start
+                        while s_pos < c_end:
+                            mv = acquire_buf()
+                            take = min(len(mv), c_end - s_pos)
+                            mv[:take] = stage[s_pos : s_pos + take]
+                            on_chunk(0, dst_base + (s_pos - c_start), take)
+                            s_pos += take
+                    cur_abs += blk_len
+                    bidx += 1
                 return True
-        except (OSError, CkptCacheError, EOFError) as exc:
+        except (OSError, CkptCacheError, EOFError, KeyError, ValueError) as exc:
             logging.warning(
                 "TCP GET_RANGE failed %s:%d %s: %s",
                 ref.host,
@@ -996,6 +1318,33 @@ class CkptCacheClient:
             ctx.close()
 
 
+def _normalize_ip(addr: str) -> str:
+    s = addr.strip()
+    return s[7:] if s.startswith("::ffff:") else s
+
+
+def _resolve_host_ips(host: str) -> Set[str]:
+    h = _normalize_ip(host)
+    if h in ("localhost", "127.0.0.1", "::1"):
+        return {"127.0.0.1", "::1"}
+    out: Set[str] = set()
+    try:
+        for info in socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP):
+            out.add(_normalize_ip(info[4][0]))
+    except OSError:
+        out.add(h)
+    return out
+
+
+def _hosts_match(conn_ip: str, peer_host: str) -> bool:
+    cip = _normalize_ip(conn_ip)
+    pips = _resolve_host_ips(peer_host)
+    loop = {"127.0.0.1", "::1"}
+    if cip in loop and (pips & loop):
+        return True
+    return cip in pips
+
+
 def _detect_host(peers: Sequence[Tuple[str, int]]) -> str:
     for host, port in list(peers) + [("10.0.0.1", 80)]:
         if host in ("127.0.0.1", "localhost", "::1"):
@@ -1004,7 +1353,7 @@ def _detect_host(peers: Sequence[Tuple[str, int]]) -> str:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.connect((host, port or 80))
                 ip = s.getsockname()[0]
-                if ip and ip != "0.0.0.0":
+                if ip and not ip.startswith("0."):
                     return ip
         except OSError:
             pass
@@ -1139,14 +1488,12 @@ class _RedisPeerRegistry:
         if res is None:
             return None
         raw = res[-1] or []
-        specs = [
-            (
-                x.decode("utf-8", "replace")
-                if isinstance(x, (bytes, bytearray))
-                else str(x)
-            )
-            for x in raw
-        ]
+        specs: List[str] = []
+        for x in raw:
+            try:
+                specs.append(x.decode("utf-8", "replace"))
+            except AttributeError:
+                specs.append(str(x))
         return _parse_peers(specs)
 
     def remove(self, member: str) -> None:
@@ -1164,7 +1511,7 @@ class _RedisPeerRegistry:
 # (flag_or_None, kwarg_name, cli_type, daemon_default, cli_scale)
 _OPT_SPECS: Tuple[Tuple[Optional[str], str, Any, Any, int], ...] = (
     ("--socket", "socket_name", str, DEFAULT_SOCKET, 1),
-    ("--listen-host", "listen_host", str, "0.0.0.0", 1),
+    ("--listen-host", "listen_host", str, "127.0.0.1", 1),
     ("--listen-port", "listen_port", int, DEFAULT_PORT, 1),
     ("--advertise-host", "advertise_host", str, "", 1),
     ("--peers-file", "peers_file", str, None, 1),
@@ -1173,6 +1520,10 @@ _OPT_SPECS: Tuple[Tuple[Optional[str], str, Any, Any, int], ...] = (
     ("--redis-pool", "redis_pool", str, "", 1),
     ("--redis-pool-env", "redis_pool_env", str, "", 1),
     ("--redis-prefix", "redis_prefix", str, "ckpt_cache:pool:", 1),
+    ("--auth-token", "auth_token", str, "", 1),
+    ("--auth-token-file", "auth_token_file", str, "", 1),
+    ("--auth-token-env", "auth_token_env", str, "", 1),
+    ("--allowed-roots", "allowed_roots", str, "", 1),
     ("--transport", "transport", str, "auto", 1),
     ("--rdma-dev", "rdma_dev", str, "", 1),
     ("--max-cache-gb", "max_cache_bytes", float, 64.0, 1 << 30),
@@ -1194,13 +1545,27 @@ _DAEMON_DEFAULTS = {
 }
 
 
+def _resolve_auth_token(cfg: Dict[str, Any]) -> str:
+    tok = str(cfg["auth_token"] or "").strip()
+    if tok:
+        return tok
+    tfile = str(cfg["auth_token_file"] or "").strip()
+    if tfile:
+        with open(tfile, encoding="utf-8") as f:
+            return f.read().strip()
+    tenv = str(cfg["auth_token_env"] or "").strip()
+    if tenv:
+        return str(_opt(os.environ, tenv, "")).strip()
+    return ""
+
+
 class CkptCacheDaemon:
     """Native Host-RAM checkpoint shard cache daemon (stdlib + optional RDMA, zero VRAM)."""
 
     def __init__(
         self,
         socket_name: str = DEFAULT_SOCKET,
-        listen_host: str = "0.0.0.0",
+        listen_host: str = "127.0.0.1",
         listen_port: int = DEFAULT_PORT,
         **opts: Any,
     ) -> None:
@@ -1215,9 +1580,11 @@ class CkptCacheDaemon:
             **opts,
         }
         self._socket_name = cfg["socket_name"]
-        self._listen_host = cfg["listen_host"]
+        self._listen_host = str(cfg["listen_host"] or "").strip()
         self._listen_port = cfg["listen_port"]
         self._advertise_host = cfg["advertise_host"]
+        self._auth_token = _resolve_auth_token(cfg)
+        self._allowed_roots = _normalize_allowed_roots(cfg["allowed_roots"])
         self._static_peers = _parse_peers(cfg["peers"])
         self._peers_file, self._peers_sig, self._file_peers = (
             cfg["peers_file"],
@@ -1227,7 +1594,7 @@ class CkptCacheDaemon:
         uri = str(
             cfg["redis_uri"]
             or (
-                os.environ.get(str(cfg["redis_uri_env"]), "")
+                _opt(os.environ, str(cfg["redis_uri_env"]), "")
                 if cfg["redis_uri_env"]
                 else ""
             )
@@ -1235,14 +1602,14 @@ class CkptCacheDaemon:
         rpool = str(
             cfg["redis_pool"]
             or (
-                os.environ.get(str(cfg["redis_pool_env"]), "")
+                _opt(os.environ, str(cfg["redis_pool_env"]), "")
                 if cfg["redis_pool_env"]
                 else ""
             )
         ).strip()
         rprefix = str(cfg["redis_prefix"] or "ckpt_cache:pool:")
         self._redis_reg: Optional[_RedisPeerRegistry] = None
-        if uri and rpool:
+        if self._auth_token and uri and rpool:
             try:
                 self._redis_reg = _RedisPeerRegistry(uri, f"{rprefix}{rpool}")
             except ValueError as exc:
@@ -1328,25 +1695,10 @@ class CkptCacheDaemon:
             ]
 
     def start(self) -> None:
-        if self._transport != "tcp":
+        if self._auth_token and self._transport != "tcp":
             self._rdma_ctx = ckpt_rdma.open_rdma_context(self._rdma_dev)
             if self._rdma_ctx is None and self._transport == "rdma":
                 logging.warning("RDMA requested but unavailable; falling back to TCP")
-
-        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        tcp.bind((self._listen_host, self._listen_port))
-        tcp.listen(128)
-        tcp.settimeout(0.5)
-        self._tcp_sock, self.bound_port = tcp, tcp.getsockname()[1]
-        if not self._advertise_host:
-            hint = (
-                [(self._redis_reg.host, self._redis_reg.port)]
-                if self._redis_reg is not None
-                else []
-            )
-            self._advertise_host = _detect_host(hint + self._configured_peers())
-        self.peer_id = self._requested_id or f"{self._advertise_host}:{self.bound_port}"
 
         uds = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         uds.bind(store._address(self._socket_name))
@@ -1354,16 +1706,48 @@ class CkptCacheDaemon:
         uds.settimeout(0.5)
         self._uds_sock = uds
 
-        for name, fn in (
+        threads: List[Tuple[str, Callable[[], None]]] = [
             ("ckpt_uds", lambda: self._accept_loop(uds, self._handle_uds)),
-            ("ckpt_tcp", lambda: self._accept_loop(tcp, self._handle_tcp)),
             ("ckpt_bg", self._background_loop),
-        ):
+        ]
+        if self._auth_token:
+            hint = (
+                [(self._redis_reg.host, self._redis_reg.port)]
+                if self._redis_reg is not None
+                else []
+            )
+            auto_ip = _detect_host(hint + self._configured_peers())
+            bind_host = self._listen_host
+            if not bind_host or bind_host == "auto" or bind_host.startswith("0."):
+                bind_host = auto_ip
+            tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            tcp.bind((bind_host, self._listen_port))
+            tcp.listen(128)
+            tcp.settimeout(0.5)
+            self._tcp_sock, self.bound_port = tcp, tcp.getsockname()[1]
+            if not self._advertise_host:
+                self._advertise_host = (
+                    bind_host if not bind_host.startswith("0.") else auto_ip
+                )
+            self.peer_id = (
+                self._requested_id or f"{self._advertise_host}:{self.bound_port}"
+            )
+            threads.append(
+                ("ckpt_tcp", lambda: self._accept_loop(tcp, self._handle_tcp))
+            )
+        else:
+            self._tcp_sock, self.bound_port = None, 0
+            self._advertise_host = self._advertise_host or "127.0.0.1"
+            self.peer_id = self._requested_id or f"local:{self._socket_name}"
+
+        for name, fn in threads:
             t = threading.Thread(target=fn, name=name, daemon=True)
             t.start()
             self._threads.append(t)
-        self._sync_redis_peers_once()
-        self._probe_peers_once()
+        if self._auth_token:
+            self._sync_redis_peers_once()
+            self._probe_peers_once()
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -1418,7 +1802,7 @@ class CkptCacheDaemon:
                 conn, deadline=time.monotonic() + DEFAULT_RPC_TIMEOUT_S
             )
             close_fds(fds)
-            op = req.get("op")
+            op = _opt(req, "op")
             if op == "LOOKUP_SHARD":
                 self._lookup_shard(conn, req)
             elif op == "STATUS":
@@ -1440,6 +1824,7 @@ class CkptCacheDaemon:
     def _status_payload(self) -> Dict[str, Any]:
         now = time.monotonic()
         with self._peers_lock:
+            self._prune_peers_locked(now)
             peers = [
                 {**asdict(p), "age_s": round(now - p.last_seen, 2)}
                 for p in self._live_peers.values()
@@ -1466,13 +1851,42 @@ class CkptCacheDaemon:
         }
 
     def _lookup_shard(self, conn: socket.socket, req: Dict[str, Any]) -> None:
-        path, fkey = str(req["path"]), str(req["file_key"])
-        mtime_ns, size_bytes = int(req["mtime_ns"]), int(req["size_bytes"])
+        if "protocol" in req and int(req["protocol"]) != PROTOCOL_VERSION:
+            store.send_message(
+                conn,
+                {
+                    "status": "ERR",
+                    "error": "protocol_mismatch",
+                    "protocol": PROTOCOL_VERSION,
+                },
+            )
+            return
+        raw_path = str(req["path"])
+        if self._allowed_roots:
+            real = _validate_path_in_roots(raw_path, self._allowed_roots)
+        else:
+            real = os.path.realpath(raw_path) if not self._auth_token else None
+        if real is None:
+            store.send_message(conn, {"status": "BYPASS", "protocol": PROTOCOL_VERSION})
+            return
+        try:
+            st = os.stat(real)
+        except OSError:
+            store.send_message(conn, {"status": "BYPASS", "protocol": PROTOCOL_VERSION})
+            return
+        if not stat.S_ISREG(st.st_mode):
+            store.send_message(conn, {"status": "BYPASS", "protocol": PROTOCOL_VERSION})
+            return
+        mtime_ns, size_bytes = st.st_mtime_ns, st.st_size
+        fkey = make_file_key(real, mtime_ns, size_bytes)
+        if "file_key" in req and str(req["file_key"]) != fkey:
+            store.send_message(conn, {"status": "BYPASS", "protocol": PROTOCOL_VERSION})
+            return
         chunks = plan_chunks(size_bytes, self._chunk_thresh, self._sub_chunk)
         if not chunks:
-            store.send_message(conn, {"status": "BYPASS"})
+            store.send_message(conn, {"status": "BYPASS", "protocol": PROTOCOL_VERSION})
             return
-        ring = self._active_ring(str(req.get("mode", "local")) == "distributed")
+        ring = self._active_ring(bool(self._auth_token))
         target_free = max(1, min(self._sub_chunk, self.pool.max_cache_bytes // 4))
         descs, fds = [], []
         try:
@@ -1482,15 +1896,25 @@ class CkptCacheDaemon:
                 if owner is None or owner.peer_id == self.peer_id:
                     got = self.pool.dup_for_read(ckey, 0.0, False)
                     if got is None and self.pool.fill_from_file(
-                        ckey, path, mtime_ns, size_bytes, off, length, 0.0
+                        ckey,
+                        real,
+                        mtime_ns,
+                        size_bytes,
+                        off,
+                        length,
+                        0.0,
+                        file_key=fkey,
                     ):
                         got = self.pool.dup_for_read(ckey, 0.0, False, count_hit=False)
                     if got is None:
-                        store.send_message(conn, {"status": "BYPASS"})
+                        store.send_message(
+                            conn, {"status": "BYPASS", "protocol": PROTOCOL_VERSION}
+                        )
                         return
                     descs.append(
                         {
                             "chunk_key": ckey,
+                            "index": idx,
                             "offset": off,
                             "length": length,
                             "fd_index": len(fds),
@@ -1501,22 +1925,102 @@ class CkptCacheDaemon:
                     descs.append(
                         {
                             "chunk_key": ckey,
+                            "index": idx,
                             "offset": off,
                             "length": length,
                             "host": owner.host,
                             "port": owner.port,
                         }
                     )
-            store.send_message(conn, {"status": "OK", "chunks": descs}, fds=fds)
+            reply: Dict[str, Any] = {
+                "status": "OK",
+                "protocol": PROTOCOL_VERSION,
+                "chunks": descs,
+            }
+            if self._auth_token:
+                reply["auth_token"] = self._auth_token
+            store.send_message(conn, reply, fds=fds)
         finally:
             close_fds(fds)
 
+    def _prune_peers_locked(self, now: float) -> None:
+        expired = [
+            pid
+            for pid, p in self._live_peers.items()
+            if (now - p.last_seen) > self._dead_timeout
+        ]
+        for pid in expired:
+            self._live_peers.pop(pid, None)
+        while len(self._live_peers) > _MAX_LIVE_PEERS:
+            oldest = min(
+                self._live_peers, key=lambda pid: self._live_peers[pid].last_seen
+            )
+            self._live_peers.pop(oldest, None)
+
+    def _is_allowed_peer_source(
+        self, conn_ip: str, peer_host: str, peer_port: int
+    ) -> bool:
+        if not peer_host or peer_port <= 0:
+            return False
+        if not _hosts_match(conn_ip, peer_host):
+            return False
+        configured = self._configured_peers()
+        for h, p in configured:
+            if p == peer_port and (_hosts_match(conn_ip, h) or h == peer_host):
+                return True
+        if self._redis_reg is not None:
+            self._sync_redis_peers_once()
+            for h, p in self._configured_peers():
+                if p == peer_port and (_hosts_match(conn_ip, h) or h == peer_host):
+                    return True
+        return False
+
     def _record_peer(self, raw_peer: Any) -> None:
-        if isinstance(raw_peer, dict) and raw_peer.get("peer_id"):
-            peer = PeerInfo.from_dict(raw_peer, last_seen=time.monotonic())
+        if type(raw_peer) is dict and _opt(raw_peer, "peer_id"):
+            now = time.monotonic()
+            peer = PeerInfo.from_dict(raw_peer, last_seen=now)
             if peer.peer_id != self.peer_id:
                 with self._peers_lock:
+                    self._prune_peers_locked(now)
+                    if (
+                        peer.peer_id not in self._live_peers
+                        and len(self._live_peers) >= _MAX_LIVE_PEERS
+                    ):
+                        oldest = min(
+                            self._live_peers,
+                            key=lambda pid: self._live_peers[pid].last_seen,
+                        )
+                        self._live_peers.pop(oldest, None)
                     self._live_peers[peer.peer_id] = peer
+
+    def _resolve_remote_chunk(
+        self, req: Dict[str, Any]
+    ) -> Optional[Tuple[str, str, str, int, int, int, int]]:
+        path = str(_opt(req, "path", ""))
+        if not path or "chunk_index" not in req:
+            return None
+        try:
+            chunk_index = int(req["chunk_index"])
+        except (TypeError, ValueError):
+            return None
+        real = _validate_path_in_roots(path, self._allowed_roots)
+        if real is None:
+            return None
+        try:
+            st = os.stat(real)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        fkey = make_file_key(real, st.st_mtime_ns, st.st_size)
+        expected_fkey = str(_opt(req, "file_key", ""))
+        if expected_fkey and expected_fkey != fkey:
+            return None
+        chunks = plan_chunks(st.st_size, self._chunk_thresh, self._sub_chunk)
+        if not (0 <= chunk_index < len(chunks)):
+            return None
+        idx, off, length = chunks[chunk_index]
+        return f"{fkey}:{idx}", fkey, real, st.st_mtime_ns, st.st_size, off, length
 
     def _handle_tcp(self, conn: socket.socket) -> None:
         with self._active_conns_lock:
@@ -1525,18 +2029,52 @@ class CkptCacheDaemon:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.settimeout(DEFAULT_RPC_TIMEOUT_S)
             req, _ = read_tcp_header(conn)
-            op = req.get("op")
+            if not _verify_frame(req, self._auth_token):
+                write_tcp_frame(conn, {"status": "ERR", "error": "unauthorized"})
+                return
+            op = _opt(req, "op")
             if op == "HEARTBEAT":
-                self._record_peer(req.get("peer"))
+                raw_peer = _opt(req, "peer")
+                if type(raw_peer) is not dict or not _opt(raw_peer, "peer_id"):
+                    write_tcp_frame(
+                        conn,
+                        {"status": "ERR", "error": "invalid_peer"},
+                        token=self._auth_token,
+                    )
+                    return
+                peer_obj = PeerInfo.from_dict(raw_peer, last_seen=time.monotonic())
+                try:
+                    conn_ip = conn.getpeername()[0]
+                except OSError:
+                    conn_ip = ""
+                if (
+                    peer_obj.peer_id != f"{peer_obj.host}:{peer_obj.port}"
+                    or not self._is_allowed_peer_source(
+                        conn_ip, peer_obj.host, peer_obj.port
+                    )
+                ):
+                    write_tcp_frame(
+                        conn,
+                        {"status": "ERR", "error": "peer_not_allowed"},
+                        token=self._auth_token,
+                    )
+                    return
+                self._record_peer(raw_peer)
                 write_tcp_frame(
-                    conn, {"status": "OK", "peer": asdict(self._self_peer())}
+                    conn,
+                    {"status": "OK", "peer": asdict(self._self_peer())},
+                    token=self._auth_token,
                 )
             elif op == "GET_RANGE":
                 self._send_range(conn, req)
             elif op == "RDMA_CONNECT":
                 self._handle_rdma_session(conn, req)
             else:
-                write_tcp_frame(conn, {"status": "ERR", "error": f"unknown op: {op}"})
+                write_tcp_frame(
+                    conn,
+                    {"status": "ERR", "error": f"unknown op: {op}"},
+                    token=self._auth_token,
+                )
         except Exception as exc:
             logging.debug("TCP error: %s", exc)
         finally:
@@ -1548,62 +2086,95 @@ class CkptCacheDaemon:
         self, conn: socket.socket, init_req: Dict[str, Any]
     ) -> None:
         if self._rdma_ctx is None:
-            write_tcp_frame(conn, {"status": "FALLBACK_TCP"})
+            write_tcp_frame(conn, {"status": "FALLBACK_TCP"}, token=self._auth_token)
             return
         qp = self._rdma_ctx.create_qp()
         if qp is None:
-            write_tcp_frame(conn, {"status": "FALLBACK_TCP"})
+            write_tcp_frame(conn, {"status": "FALLBACK_TCP"}, token=self._auth_token)
             return
         held: Dict[str, int] = {}
         try:
             qp.connect(init_req)
-            write_tcp_frame(conn, {"status": "OK", **qp.handshake_dict()})
+            write_tcp_frame(
+                conn,
+                {"status": "OK", **qp.handshake_dict()},
+                token=self._auth_token,
+            )
             conn.settimeout(max(300.0, DEFAULT_RPC_TIMEOUT_S * 20))
             while not self._stop_event.is_set():
                 try:
                     req, _ = read_tcp_header(conn)
                 except (EOFError, OSError, CkptCacheError):
                     break
-                op = req.get("op")
+                if not _verify_frame(req, self._auth_token):
+                    write_tcp_frame(conn, {"status": "ERR", "error": "unauthorized"})
+                    break
+                op = _opt(req, "op")
                 if op == "RDMA_LEASE":
-                    ckey = str(req["chunk_key"])
+                    resolved = self._resolve_remote_chunk(req)
+                    if resolved is None:
+                        write_tcp_frame(
+                            conn, {"status": "BYPASS"}, token=self._auth_token
+                        )
+                        continue
+                    ckey, fkey, real, mtime_ns, fsize, off, chunk_len = resolved
                     info = self.pool.acquire_rdma_lease(ckey, self._rdma_ctx)
                     if info is None:
-                        path = str(req.get("path", ""))
-                        if not path or not self.pool.fill_from_file(
+                        if not self.pool.fill_from_file(
                             ckey,
-                            path,
-                            int(req["mtime_ns"]),
-                            int(req["size_bytes"]),
-                            int(req["chunk_offset"]),
-                            int(req["chunk_length"]),
+                            real,
+                            mtime_ns,
+                            fsize,
+                            off,
+                            chunk_len,
                             soft_pin_s=0.0,
+                            file_key=fkey,
                         ):
-                            write_tcp_frame(conn, {"status": "BYPASS"})
+                            write_tcp_frame(
+                                conn, {"status": "BYPASS"}, token=self._auth_token
+                            )
                             continue
                         info = self.pool.acquire_rdma_lease(ckey, self._rdma_ctx)
                         if info is None:
-                            write_tcp_frame(conn, {"status": "FALLBACK_TCP"})
+                            write_tcp_frame(
+                                conn,
+                                {"status": "FALLBACK_TCP"},
+                                token=self._auth_token,
+                            )
                             continue
-                    held[ckey] = held.get(ckey, 0) + 1
+                    blk_info = self.pool.get_block_digests(ckey)
+                    if blk_info is None:
+                        self.pool.release_rdma_lease(ckey)
+                        write_tcp_frame(
+                            conn, {"status": "BYPASS"}, token=self._auth_token
+                        )
+                        continue
+                    blk_bytes, digests, _ = blk_info
+                    held[ckey] = _opt(held, ckey, 0) + 1
                     write_tcp_frame(
                         conn,
                         {
                             "status": "OK",
+                            "chunk_key": ckey,
                             "raddr": info[0],
                             "rkey": info[1],
                             "length": info[2],
+                            "digest_block_bytes": blk_bytes,
+                            "block_digests": base64.b64encode(digests).decode("ascii"),
                         },
+                        token=self._auth_token,
                     )
                 elif op == "RDMA_RELEASE":
                     ckey = str(req["chunk_key"])
-                    if held.get(ckey, 0) > 0:
+                    if _opt(held, ckey, 0) > 0:
                         held[ckey] -= 1
                         self.pool.release_rdma_lease(ckey)
-                    write_tcp_frame(conn, {"status": "OK"})
+                    write_tcp_frame(conn, {"status": "OK"}, token=self._auth_token)
                 else:
                     write_tcp_frame(
-                        conn, {"status": "ERR", "error": f"unknown op: {op}"}
+                        conn,
+                        {"status": "ERR", "error": f"unknown op: {op}"},
+                        token=self._auth_token,
                     )
         except Exception as exc:
             logging.warning("RDMA session error: %s", exc)
@@ -1614,32 +2185,73 @@ class CkptCacheDaemon:
             qp.close()
 
     def _send_range(self, conn: socket.socket, req: Dict[str, Any]) -> None:
-        ckey = str(req["chunk_key"])
+        resolved = self._resolve_remote_chunk(req)
+        if resolved is None:
+            write_tcp_frame(
+                conn, {"status": "BYPASS", "payload_len": 0}, token=self._auth_token
+            )
+            return
+        ckey, fkey, real, mtime_ns, fsize, off, chunk_len = resolved
         got = self.pool.dup_for_read(ckey, 0.0, True, True, clear_pin=True)
         if got is None:
-            path = str(req.get("path", ""))
-            filled = bool(path) and self.pool.fill_from_file(
+            filled = self.pool.fill_from_file(
                 ckey,
-                path,
-                int(req["mtime_ns"]),
-                int(req["size_bytes"]),
-                int(req["chunk_offset"]),
-                int(req["chunk_length"]),
+                real,
+                mtime_ns,
+                fsize,
+                off,
+                chunk_len,
                 soft_pin_s=0.0,
+                file_key=fkey,
             )
             if filled:
                 got = self.pool.dup_for_read(ckey, 0.0, True, count_hit=False)
             if got is None:
-                write_tcp_frame(conn, {"status": "BYPASS", "payload_len": 0})
+                write_tcp_frame(
+                    conn, {"status": "BYPASS", "payload_len": 0}, token=self._auth_token
+                )
                 return
         dup_fd, size_bytes = got
-        rel_off, length = int(req.get("rel_offset", 0)), int(req.get("length", 0))
+        blk_info = self.pool.get_block_digests(ckey)
+        rel_off, length = int(_opt(req, "rel_offset", 0)), int(_opt(req, "length", 0))
         try:
-            if rel_off < 0 or length < 0 or rel_off + length > size_bytes:
-                write_tcp_frame(conn, {"status": "ERR", "error": "range_out_of_bounds"})
+            if (
+                rel_off < 0
+                or length < 0
+                or rel_off + length > size_bytes
+                or blk_info is None
+            ):
+                write_tcp_frame(
+                    conn,
+                    {"status": "ERR", "error": "range_out_of_bounds"},
+                    token=self._auth_token,
+                )
                 return
-            write_tcp_frame(conn, {"status": "OK", "payload_len": length})
-            sock_fd, cur_off, rem = conn.fileno(), rel_off, length
+            blk_bytes, digests, _ = blk_info
+            if length == 0:
+                a_start, a_end, sub_digests = 0, 0, b""
+            else:
+                a_start = (rel_off // blk_bytes) * blk_bytes
+                a_end = min(
+                    size_bytes,
+                    ((rel_off + length + blk_bytes - 1) // blk_bytes) * blk_bytes,
+                )
+                b0 = a_start // blk_bytes
+                b1 = (a_end + blk_bytes - 1) // blk_bytes
+                sub_digests = digests[b0 * 16 : b1 * 16]
+            send_len = a_end - a_start
+            write_tcp_frame(
+                conn,
+                {
+                    "status": "OK",
+                    "payload_len": send_len,
+                    "aligned_start": a_start,
+                    "digest_block_bytes": blk_bytes,
+                    "block_digests": base64.b64encode(sub_digests).decode("ascii"),
+                },
+                token=self._auth_token,
+            )
+            sock_fd, cur_off, rem = conn.fileno(), a_start, send_len
             dl = time.monotonic() + DEFAULT_RPC_TIMEOUT_S
             while rem > 0:
                 try:
@@ -1660,6 +2272,8 @@ class CkptCacheDaemon:
             close_fds((dup_fd,))
 
     def _probe_peers_once(self) -> None:
+        if not self._auth_token:
+            return
         peers = self._configured_peers()
         if not peers:
             return
@@ -1673,18 +2287,31 @@ class CkptCacheDaemon:
                 continue
             try:
                 resp = _tcp_rpc(
-                    host, port, {"op": "HEARTBEAT", "peer": self_dict}, timeout, timeout
+                    host,
+                    port,
+                    {"op": "HEARTBEAT", "peer": self_dict},
+                    timeout,
+                    timeout,
+                    token=self._auth_token,
                 )
-                if resp.get("status") == "OK":
-                    self._record_peer(resp.get("peer"))
-            except (OSError, CkptCacheError, EOFError):
+                rp = _opt(resp, "peer")
+                if (
+                    _opt(resp, "status") == "OK"
+                    and type(rp) is dict
+                    and _hosts_match(host, str(_opt(rp, "host", "")))
+                    and int(_opt(rp, "port", 0)) == port
+                ):
+                    self._record_peer(rp)
+            except (OSError, CkptCacheError, EOFError, ValueError):
                 pass
 
     def _background_loop(self) -> None:
         last_hb, last_wm, last_stats = 0.0, 0.0, time.monotonic()
         while not self._stop_event.is_set():
             now = time.monotonic()
-            if now - last_hb >= self._hb_interval:
+            if self._auth_token and now - last_hb >= self._hb_interval:
+                with self._peers_lock:
+                    self._prune_peers_locked(now)
                 self._sync_redis_peers_once()
                 self._probe_peers_once()
                 last_hb = time.monotonic()
@@ -1730,12 +2357,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             {"op": args.cmd.upper()}
         )[0]
         print(reply)
-        return 0 if reply.get("status") == "OK" else 1
+        return 0 if _opt(reply, "status") == "OK" else 1
 
+    arg_map = vars(args)
     kwargs: Dict[str, Any] = {"peers": args.peers}
     for flag, dest, _typ, _dflt, scale in _OPT_SPECS:
         if flag is not None:
-            val = getattr(args, dest)
+            val = arg_map[dest]
             kwargs[dest] = (
                 int(max(0.0, val) * scale) if scale > 1 and val is not None else val
             )

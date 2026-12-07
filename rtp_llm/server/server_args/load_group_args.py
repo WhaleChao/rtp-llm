@@ -129,28 +129,11 @@ def init_load_group_args(parser, load_config, model_args):
         help="配合 --resident_weights_mode dev/prod：本次照常从 ckpt 加载，逐个权重与已常驻的校验和比对并报告差异，然后替换常驻记录",
     )
     load_group.add_argument(
-        "--ckpt_cache_mode",
-        env_name="CKPT_CACHE_MODE",
-        bind_to=(load_config.ckpt_cache_config, "mode"),
-        type=str,
-        choices=["none", "local", "distributed"],
-        default="none",
-        help="Checkpoint 层纯 Host 内存缓存模式（不占 GPU 显存，不改变加载逻辑）。"
-        "none：关闭直读原始文件；local：使用本机只读 memfd 缓存；distributed：本机 memfd + 跨机 HRW 分片流式读取",
-    )
-    load_group.add_argument(
         "--ckpt_cache_socket",
         env_name="CKPT_CACHE_SOCKET",
         bind_to=(load_config.ckpt_cache_config, "socket"),
         type=str,
         default="rtp_llm_ckpt_cache",
-        help="Checkpoint 内存缓存守护进程本地 Unix abstract socket 名称",
-    )
-    load_group.add_argument(
-        "--ckpt_cache_timeout_s",
-        env_name="CKPT_CACHE_TIMEOUT_S",
-        bind_to=(load_config.ckpt_cache_config, "timeout_s"),
-        type=float,
-        default=15.0,
-        help="Checkpoint 内存缓存分片准备与读取超时时间（秒）；超时自动 fail-open 回退原始存储",
+        help="Checkpoint 内存缓存守护进程本地 Unix abstract socket 名称；"
+        '默认开启并在守护进程不可达时记日志后自动跳过回退直读；置空字符串 "" 可关闭探测',
     )

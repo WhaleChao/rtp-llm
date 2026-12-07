@@ -5,6 +5,7 @@ import gc
 import hashlib
 import mmap
 import os
+import secrets
 import shutil
 import tempfile
 import time
@@ -13,6 +14,7 @@ import uuid
 from typing import List, Tuple
 
 import torch
+
 from rtp_llm.resident_weights import ckpt_rdma, store
 from rtp_llm.resident_weights.ckpt_reader import CachedShardSource, configure_ckpt_cache
 from rtp_llm.resident_weights.ckpt_store import (
@@ -20,6 +22,7 @@ from rtp_llm.resident_weights.ckpt_store import (
     CkptCacheClient,
     CkptCacheDaemon,
     ShardPlan,
+    make_file_key,
 )
 from rtp_llm.resident_weights.test._ckpt_test_util import (
     build_torch_sample_shards,
@@ -60,6 +63,7 @@ def _start_cluster(
 ) -> Tuple[List[str], List[CkptCacheDaemon], str]:
     peers_file = os.path.join(tmpdir, f"peers_{prefix}_{uuid.uuid4().hex[:6]}.txt")
     write_bytes(peers_file, b"")
+    tok = secrets.token_hex(16)
     sockets = [unique_socket(f"{prefix}{i}") for i in range(4)]
     nodes: List[CkptCacheDaemon] = []
     for i in range(4):
@@ -69,6 +73,8 @@ def _start_cluster(
             0,
             advertise_host="127.0.0.1",
             peers_file=peers_file,
+            auth_token=tok,
+            allowed_roots=(tmpdir, "/mnt/nas1"),
             transport=transport,
             max_cache_bytes=max_cache_bytes,
             high_watermark=0.98,
@@ -95,11 +101,11 @@ class CkptCacheRdmaHwTest(unittest.TestCase):
         self.daemons: List[CkptCacheDaemon] = []
         ckpt_file_info._FILE_META_CACHE.clear()
         database_module._INDEX_CACHE.clear()
-        configure_ckpt_cache("none", "rtp_llm_ckpt_cache", 15.0)
+        configure_ckpt_cache("")
         torch.cuda.empty_cache()
 
     def tearDown(self) -> None:
-        configure_ckpt_cache("none", "rtp_llm_ckpt_cache", 15.0)
+        configure_ckpt_cache("")
         stop_daemons(self.daemons)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
         gc.collect()
@@ -136,9 +142,7 @@ class CkptCacheRdmaHwTest(unittest.TestCase):
             self.assertIsNotNone(n._rdma_ctx, f"node {n.peer_id} did not open RDMA")
 
         alloc_before = torch.cuda.memory_allocated()
-        reader = CachedShardSource(
-            CkptCacheClient(sockets[0], "distributed", 15.0, allow_rdma=True)
-        )
+        reader = CachedShardSource(CkptCacheClient(sockets[0], 15.0, allow_rdma=True))
         try:
             loaded = dict(
                 reader.iter_safetensors(
@@ -168,14 +172,17 @@ class CkptCacheRdmaHwTest(unittest.TestCase):
 
     def test_2_rdma_deferred_mr_eviction_and_tcp_fallback(self):
         data0, data1 = os.urandom(2 << 20), os.urandom(2 << 20)
-        p0 = write_bytes(os.path.join(self.tmpdir, "c0.bin"), data0)
-        p1 = write_bytes(os.path.join(self.tmpdir, "c1.bin"), data1)
+        p0 = write_bytes(os.path.join(self.tmpdir, "c0.safetensors"), data0)
+        p1 = write_bytes(os.path.join(self.tmpdir, "c1.safetensors"), data1)
 
+        tok = secrets.token_hex(16)
         srv = CkptCacheDaemon(
             unique_socket("evsrv"),
             "127.0.0.1",
             0,
             advertise_host="127.0.0.1",
+            auth_token=tok,
+            allowed_roots=(self.tmpdir,),
             transport="rdma",
             max_cache_bytes=2 << 20,
             high_watermark=0.98,
@@ -185,7 +192,10 @@ class CkptCacheRdmaHwTest(unittest.TestCase):
         self.daemons.append(srv)
 
         client = CkptCacheClient(
-            unique_socket("unused"), "distributed", 10.0, allow_rdma=True
+            unique_socket("unused"),
+            10.0,
+            allow_rdma=True,
+            auth_token=tok,
         )
         ctx = client.rdma_context()
         self.assertIsNotNone(ctx)
@@ -194,9 +204,18 @@ class CkptCacheRdmaHwTest(unittest.TestCase):
         mr = ctx.reg_mr(addr, len(data0), local_write=True)
         self.assertIsNotNone(mr)
         try:
-            st0 = os.stat(p0)
-            ref0 = ChunkRef("k0", 0, len(data0), host="127.0.0.1", port=srv.bound_port)
-            plan0 = ShardPlan("fk0", p0, st0.st_mtime_ns, st0.st_size, [ref0])
+            real0 = os.path.realpath(p0)
+            st0 = os.stat(real0)
+            fkey0 = make_file_key(real0, st0.st_mtime_ns, st0.st_size)
+            ref0 = ChunkRef(
+                f"{fkey0}:0",
+                0,
+                len(data0),
+                host="127.0.0.1",
+                port=srv.bound_port,
+                index=0,
+            )
+            plan0 = ShardPlan(fkey0, real0, st0.st_mtime_ns, st0.st_size, [ref0])
 
             out = bytearray()
             ok0 = client.read_remote_range_rdma(
@@ -204,8 +223,8 @@ class CkptCacheRdmaHwTest(unittest.TestCase):
                 plan0,
                 0,
                 1 << 20,
-                lambda: (addr, mr.lkey, 2 << 20),
-                lambda _off, n: out.extend(buf[:n]),
+                lambda: (addr, mr.lkey, memoryview(buf)),
+                lambda boff, _doff, n: out.extend(buf[boff : boff + n]),
             )
             self.assertTrue(ok0)
             self.assertEqual(bytes(out), data0[: 1 << 20])
@@ -224,8 +243,8 @@ class CkptCacheRdmaHwTest(unittest.TestCase):
                 plan0,
                 1 << 20,
                 1 << 20,
-                lambda: (addr, mr.lkey, 2 << 20),
-                lambda _off, n: out2.extend(buf[:n]),
+                lambda: (addr, mr.lkey, memoryview(buf)),
+                lambda boff, _doff, n: out2.extend(buf[boff : boff + n]),
             )
             self.assertTrue(ok1)
             self.assertEqual(bytes(out2), data0[1 << 20 :])
@@ -249,9 +268,7 @@ class CkptCacheRdmaHwTest(unittest.TestCase):
             sub_chunk_bytes=2 << 20,
             prefix="htcpfb",
         )
-        r_fb = CachedShardSource(
-            CkptCacheClient(sockets[0], "distributed", 10.0, allow_rdma=True)
-        )
+        r_fb = CachedShardSource(CkptCacheClient(sockets[0], 10.0, allow_rdma=True))
         try:
             got = dict(r_fb.iter_safetensors(files, "cuda:0"))
             torch.cuda.synchronize()
@@ -277,7 +294,7 @@ class CkptCacheRdmaHwTest(unittest.TestCase):
             torch.cuda.synchronize()
             return (time.perf_counter() - t0) * 1000.0, sigs
 
-        configure_ckpt_cache("none", "rtp_llm_ckpt_cache", 15.0)
+        configure_ckpt_cache("")
         nas_ms, base_sigs = run_load()
 
         sockets_tcp, nodes_tcp, _ = _start_cluster(
@@ -289,14 +306,14 @@ class CkptCacheRdmaHwTest(unittest.TestCase):
             sub_chunk_bytes=128 << 20,
             prefix="qtcp",
         )
-        configure_ckpt_cache("distributed", sockets_tcp[0], 15.0)
+        configure_ckpt_cache(sockets_tcp[0], 15.0)
         tcp_cold_ms, tcp_cold_s = run_load()
         tcp_warm_ms, tcp_warm_s = run_load()
         self.assertEqual((tcp_cold_s, tcp_warm_s), (base_sigs, base_sigs))
         tcp_st = sum_pool_stats(nodes_tcp, ("remote_hits", "rdma_hits"))
         self.assertGreater(tcp_st["remote_hits"], 0)
         self.assertEqual(tcp_st["rdma_hits"], 0)
-        configure_ckpt_cache("none", "rtp_llm_ckpt_cache", 15.0)
+        configure_ckpt_cache("")
         stop_daemons(self.daemons)
 
         sockets_rdma, nodes_rdma, _ = _start_cluster(
@@ -308,11 +325,11 @@ class CkptCacheRdmaHwTest(unittest.TestCase):
             sub_chunk_bytes=128 << 20,
             prefix="qrdma",
         )
-        configure_ckpt_cache("distributed", sockets_rdma[0], 15.0)
+        configure_ckpt_cache(sockets_rdma[0], 15.0)
         rdma_cold_ms, rdma_cold_s = run_load()
         rdma_warm_ms, rdma_warm_s = run_load()
         self.assertEqual((rdma_cold_s, rdma_warm_s), (base_sigs, base_sigs))
-        configure_ckpt_cache("none", "rtp_llm_ckpt_cache", 15.0)
+        configure_ckpt_cache("")
 
         st = sum_pool_stats(nodes_rdma, ("rdma_hits", "rdma_bytes"))
         self.assertGreater(st["rdma_hits"], 0)

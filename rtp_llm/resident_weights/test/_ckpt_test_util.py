@@ -1,6 +1,7 @@
 """Shared test helpers for Host-RAM checkpoint cache tests (pure-stdlib at import time)."""
 
 import os
+import secrets
 import time
 import uuid
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -37,9 +38,13 @@ def start_4node_cluster(
     sub_chunk_bytes: int,
     prefix: str = "n",
     peer_dead_timeout_s: float = 0.8,
+    auth_token: str = "",
+    allowed_roots: Optional[Sequence[str]] = None,
 ) -> Tuple[List[str], List[CkptCacheDaemon], str]:
     peers_file = os.path.join(tmpdir, f"peers_{prefix}_{uuid.uuid4().hex[:6]}.txt")
     write_bytes(peers_file, b"")
+    tok = auth_token or secrets.token_hex(16)
+    roots = tuple(allowed_roots) if allowed_roots is not None else (tmpdir, "/mnt/nas1")
     sockets = [unique_socket(f"{prefix}{i}") for i in range(4)]
     nodes: List[CkptCacheDaemon] = []
     for i in range(4):
@@ -49,6 +54,8 @@ def start_4node_cluster(
             0,
             advertise_host="127.0.0.1",
             peers_file=peers_file,
+            auth_token=tok,
+            allowed_roots=roots,
             max_cache_bytes=max_cache_bytes,
             chunk_threshold_bytes=chunk_threshold_bytes,
             sub_chunk_bytes=sub_chunk_bytes,
@@ -68,7 +75,13 @@ def start_4node_cluster(
 def sum_pool_stats(
     nodes: Sequence[CkptCacheDaemon], keys: Sequence[str]
 ) -> Dict[str, int]:
-    return {k: sum(int(n.pool.stats().get(k, 0)) for n in nodes) for k in keys}
+    out = {k: 0 for k in keys}
+    for n in nodes:
+        st = n.pool.stats()
+        for k in keys:
+            if k in st:
+                out[k] += int(st[k])
+    return out
 
 
 def stop_daemons(
@@ -108,10 +121,11 @@ def build_torch_sample_shards(ckpt_dir: str, embed_shape: Tuple[int, int]):
             4, 32, 32
         ),
     }
-    if getattr(torch, "float8_e4m3fn", None) is not None:
-        tensors["w_fp8"] = torch.randn(64, 64, dtype=torch.float32).to(
-            torch.float8_e4m3fn
-        )
+    try:
+        fp8_dt = torch.float8_e4m3fn
+        tensors["w_fp8"] = torch.randn(64, 64, dtype=torch.float32).to(fp8_dt)
+    except AttributeError:
+        pass
     keys = list(tensors.keys())
     split = 4
     s0 = {k: tensors[k] for k in keys[:split]}

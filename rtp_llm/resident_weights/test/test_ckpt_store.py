@@ -183,7 +183,7 @@ class DistributedClusterTest(unittest.TestCase):
         blobs = [
             (
                 write_bytes(
-                    os.path.join(self.tmpdir, f"s{i}.bin"),
+                    os.path.join(self.tmpdir, f"s{i}.safetensors"),
                     (bytes([70 + i]) * 1024) * 600,
                 ),
                 (bytes([70 + i]) * 1024) * 600,
@@ -191,10 +191,10 @@ class DistributedClusterTest(unittest.TestCase):
             for i in range(4)
         ]
         big_data = b"".join(bytes([97 + (k % 26)]) * 4096 for k in range(384))
-        big_p = write_bytes(os.path.join(self.tmpdir, "big.bin"), big_data)
+        big_p = write_bytes(os.path.join(self.tmpdir, "big.safetensors"), big_data)
         blobs.append((big_p, big_data))
 
-        client = CkptCacheClient(sockets[0], mode="distributed", timeout_s=5.0)
+        client = CkptCacheClient(sockets[0], timeout_s=5.0)
         owners = set()
         for round_idx in range(2):
             for path, expected in blobs:
@@ -215,8 +215,8 @@ class DistributedClusterTest(unittest.TestCase):
                                 0,
                                 c.length,
                                 lambda mv=mv: mv,
-                                lambda off, n, out=part, b=buf: out.__setitem__(
-                                    slice(off, off + n), b[:n]
+                                lambda boff, doff, n, out=part, b=buf: out.__setitem__(
+                                    slice(doff, doff + n), b[boff : boff + n]
                                 ),
                             )
                             self.assertTrue(ok)
@@ -243,6 +243,8 @@ class DistributedClusterTest(unittest.TestCase):
             victim_port,
             advertise_host="127.0.0.1",
             peers_file=peers_file,
+            auth_token=nodes[0]._auth_token,
+            allowed_roots=(self.tmpdir,),
             max_cache_bytes=2048 * 1024,
             chunk_threshold_bytes=1 << 20,
             sub_chunk_bytes=512 * 1024,
@@ -255,7 +257,7 @@ class DistributedClusterTest(unittest.TestCase):
         self.assertEqual(len(nodes[0]._active_ring(True)), 4)
 
         self.assertIsNone(
-            CkptCacheClient(unique_socket("missing"), "local", 1.0).lookup_shard(big_p)
+            CkptCacheClient(unique_socket("missing"), 1.0).lookup_shard(big_p)
         )
         tiny = CkptCacheDaemon(
             unique_socket("tiny"), "127.0.0.1", 0, max_cache_bytes=64 * 1024
@@ -263,7 +265,7 @@ class DistributedClusterTest(unittest.TestCase):
         tiny.start()
         self.daemons.append(tiny)
         self.assertIsNone(
-            CkptCacheClient(tiny._socket_name, "local", 1.0).lookup_shard(blobs[0][0])
+            CkptCacheClient(tiny._socket_name, 1.0).lookup_shard(blobs[0][0])
         )
 
     def test_redis_zset_peer_auto_discovery_and_pool_isolation(self):
@@ -308,7 +310,7 @@ class DistributedClusterTest(unittest.TestCase):
                     elif cmd == "ZREMRANGEBYSCORE":
                         lo = float(args[3].lstrip("("))
                         with zlock:
-                            cur = zsets.get(args[1], {})
+                            cur = zsets[args[1]] if args[1] in zsets else {}
                             dead = [m for m, sc in cur.items() if sc < lo]
                             for m in dead:
                                 cur.pop(m, None)
@@ -318,11 +320,8 @@ class DistributedClusterTest(unittest.TestCase):
                     elif cmd == "ZRANGEBYSCORE":
                         lo = float(args[2].lstrip("("))
                         with zlock:
-                            members = sorted(
-                                m
-                                for m, sc in zsets.get(args[1], {}).items()
-                                if sc >= lo
-                            )
+                            cur = zsets[args[1]] if args[1] in zsets else {}
+                            members = sorted(m for m, sc in cur.items() if sc >= lo)
                         out = [f"*{len(members)}\r\n".encode()]
                         for m in members:
                             mb = m.encode()
@@ -330,7 +329,7 @@ class DistributedClusterTest(unittest.TestCase):
                         conn.sendall(b"".join(out))
                     elif cmd == "ZREM":
                         with zlock:
-                            cur = zsets.get(args[1], {})
+                            cur = zsets[args[1]] if args[1] in zsets else {}
                             cnt = sum(
                                 1 for m in args[2:] if cur.pop(m, None) is not None
                             )
@@ -360,6 +359,8 @@ class DistributedClusterTest(unittest.TestCase):
                     "127.0.0.1",
                     0,
                     advertise_host="127.0.0.1",
+                    auth_token="ut_redis_tok",
+                    allowed_roots=(self.tmpdir,),
                     redis_uri_env="UT_CKPT_REDIS_URI",
                     redis_pool_env="UT_CKPT_POOL_A",
                     heartbeat_interval_s=0.15,
@@ -374,6 +375,8 @@ class DistributedClusterTest(unittest.TestCase):
                 "127.0.0.1",
                 0,
                 advertise_host="127.0.0.1",
+                auth_token="ut_redis_tok",
+                allowed_roots=(self.tmpdir,),
                 redis_uri_env="UT_CKPT_REDIS_URI",
                 redis_pool_env="UT_CKPT_POOL_B",
                 heartbeat_interval_s=0.15,
@@ -399,6 +402,243 @@ class DistributedClusterTest(unittest.TestCase):
             srv.close()
             for k in ("UT_CKPT_REDIS_URI", "UT_CKPT_POOL_A", "UT_CKPT_POOL_B"):
                 os.environ.pop(k, None)
+
+    def test_security_auth_allowlist_path_and_digest_gates(self):
+        # 1. Local-only mode (no auth_token) never binds a TCP listener.
+        local_only = CkptCacheDaemon(
+            unique_socket("local_notcp"), max_cache_bytes=1 << 20
+        )
+        local_only.start()
+        self.daemons.append(local_only)
+        self.assertEqual(local_only.bound_port, 0)
+        self.assertIsNone(local_only._tcp_sock)
+        self.assertEqual(local_only._listen_host, "127.0.0.1")
+
+        root_dir = os.path.join(self.tmpdir, "allowed_root")
+        outside_dir = os.path.join(self.tmpdir, "outside_root")
+        os.makedirs(root_dir, exist_ok=True)
+        os.makedirs(outside_dir, exist_ok=True)
+        good_data = os.urandom(64 * 1024)
+        good_path = write_bytes(os.path.join(root_dir, "good.safetensors"), good_data)
+        txt_path = write_bytes(os.path.join(root_dir, "secret.txt"), b"secret")
+        out_path = write_bytes(os.path.join(outside_dir, "evil.safetensors"), b"evil")
+        sym_escape = os.path.join(root_dir, "escape.safetensors")
+        os.symlink(out_path, sym_escape)
+
+        tok = "cluster-shared-secret"
+        srv = CkptCacheDaemon(
+            unique_socket("sec_srv"),
+            "127.0.0.1",
+            0,
+            advertise_host="127.0.0.1",
+            auth_token=tok,
+            allowed_roots=(root_dir,),
+            peers=("127.0.0.1:61239",),
+            peer_dead_timeout_s=0.3,
+            max_cache_bytes=4 << 20,
+        )
+        srv.start()
+        self.daemons.append(srv)
+
+        def tcp_call(req: dict, call_tok: str = "") -> dict:
+            with socket.create_connection(
+                ("127.0.0.1", srv.bound_port), timeout=2.0
+            ) as s:
+                cs.write_tcp_frame(s, req, token=call_tok)
+                hdr, _ = cs.read_tcp_frame(s)
+                return hdr
+
+        # 2. Unauthenticated, wrong token, wrong protocol, and stale timestamp rejected.
+        self.assertEqual(
+            tcp_call({"op": "GET_RANGE", "path": good_path})["error"], "unauthorized"
+        )
+        self.assertEqual(
+            tcp_call({"op": "HEARTBEAT", "peer": {}}, call_tok="wrong-tok")["error"],
+            "unauthorized",
+        )
+        bad_proto = cs._sign_frame({"op": "HEARTBEAT", "peer": {}}, tok)
+        bad_proto["protocol"] = 999
+        self.assertEqual(tcp_call(bad_proto)["error"], "unauthorized")
+        stale = {
+            "op": "HEARTBEAT",
+            "peer": {},
+            "protocol": cs.PROTOCOL_VERSION,
+            "auth_ts": time.time() - 3600.0,
+            "auth_nonce": "stale",
+        }
+        stale["auth"] = cs._frame_mac(stale, tok)
+        self.assertEqual(tcp_call(stale)["error"], "unauthorized")
+
+        # 3. Authenticated HEARTBEAT from unlisted peer or spoofed source IP/port rejected.
+        spoof_peer = {
+            "peer_id": "127.0.0.1:61999",
+            "host": "127.0.0.1",
+            "port": 61999,
+            "max_bytes": 100,
+            "used_bytes": 0,
+            "free_bytes": 100,
+        }
+        self.assertEqual(
+            tcp_call({"op": "HEARTBEAT", "peer": spoof_peer}, call_tok=tok)["error"],
+            "peer_not_allowed",
+        )
+        ip_mismatch = {
+            "peer_id": "10.9.9.9:61239",
+            "host": "10.9.9.9",
+            "port": 61239,
+            "max_bytes": 100,
+            "used_bytes": 0,
+            "free_bytes": 100,
+        }
+        self.assertEqual(
+            tcp_call({"op": "HEARTBEAT", "peer": ip_mismatch}, call_tok=tok)["error"],
+            "peer_not_allowed",
+        )
+        id_mismatch = {
+            "peer_id": "127.0.0.1:69999",
+            "host": "127.0.0.1",
+            "port": 61239,
+            "max_bytes": 100,
+            "used_bytes": 0,
+            "free_bytes": 100,
+        }
+        self.assertEqual(
+            tcp_call({"op": "HEARTBEAT", "peer": id_mismatch}, call_tok=tok)["error"],
+            "peer_not_allowed",
+        )
+        ok_peer = {
+            "peer_id": "127.0.0.1:61239",
+            "host": "127.0.0.1",
+            "port": 61239,
+            "max_bytes": 100,
+            "used_bytes": 0,
+            "free_bytes": 100,
+        }
+        self.assertEqual(
+            tcp_call({"op": "HEARTBEAT", "peer": ok_peer}, call_tok=tok)["status"],
+            "OK",
+        )
+        self.assertEqual(len(srv._live_peers), 1)
+        time.sleep(0.4)
+        self.assertEqual(len(srv._active_ring(True)), 1)
+
+        # Verify _live_peers enforces _MAX_LIVE_PEERS bound.
+        srv2 = CkptCacheDaemon(
+            unique_socket("sec_cap"),
+            "127.0.0.1",
+            0,
+            advertise_host="127.0.0.1",
+            auth_token=tok,
+            allowed_roots=(root_dir,),
+            peer_dead_timeout_s=60.0,
+            max_cache_bytes=1 << 20,
+        )
+        srv2.start()
+        self.daemons.append(srv2)
+        for idx in range(cs._MAX_LIVE_PEERS + 15):
+            srv2._record_peer(
+                {
+                    "peer_id": f"127.0.0.1:{20000 + idx}",
+                    "host": "127.0.0.1",
+                    "port": 20000 + idx,
+                    "max_bytes": 100,
+                    "used_bytes": 0,
+                    "free_bytes": 100,
+                }
+            )
+        self.assertEqual(len(srv2._live_peers), cs._MAX_LIVE_PEERS)
+
+        # 4. Traversal, symlink escape, and non-safetensors files rejected on GET_RANGE & UDS.
+        for bad_path in (
+            os.path.join(root_dir, "..", "outside_root", "evil.safetensors"),
+            sym_escape,
+            out_path,
+            txt_path,
+        ):
+            r = tcp_call(
+                {
+                    "op": "GET_RANGE",
+                    "path": bad_path,
+                    "chunk_index": 0,
+                    "rel_offset": 0,
+                    "length": 4,
+                },
+                call_tok=tok,
+            )
+            self.assertEqual(r["status"], "BYPASS", bad_path)
+            self.assertIsNone(
+                CkptCacheClient(srv._socket_name, 2.0).lookup_shard(bad_path)
+            )
+
+        # 5. Valid in-root safetensors chunk succeeds with verified block digests.
+        ident = cs.stat_file_identity(good_path)
+        fkey = cs.make_file_key(*ident)
+        c = CkptCacheClient(unique_socket("sec_cli"), 2.0, False, auth_token=tok)
+        ref = cs.ChunkRef(
+            f"{fkey}:0",
+            0,
+            len(good_data),
+            host="127.0.0.1",
+            port=srv.bound_port,
+            index=0,
+        )
+        plan = cs.ShardPlan(fkey, good_path, ident[1], ident[2], [ref])
+        buf, got = bytearray(8192), bytearray(len(good_data))
+        ok = c.stream_remote_range(
+            ref,
+            plan,
+            0,
+            len(good_data),
+            lambda mv=memoryview(buf): mv,
+            lambda boff, doff, n, out=got, b=buf: out.__setitem__(
+                slice(doff, doff + n), b[boff : boff + n]
+            ),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(bytes(got), good_data)
+
+    def test_unavailable_daemon_logs_once_skips_with_cooldown_and_recovers(self):
+        sock = unique_socket("unavail_cd")
+        p = write_bytes(os.path.join(self.tmpdir, "w.safetensors"), b"hello-ckpt")
+        cli = cs.CkptCacheClient(sock, timeout_s=1.0, unavailable_cooldown_s=0.35)
+        calls = 0
+        orig_call = cli._uds_call
+
+        def counted_call(req):
+            nonlocal calls
+            calls += 1
+            return orig_call(req)
+
+        cli._uds_call = counted_call
+        with self.assertLogs(level="WARNING") as cm:
+            self.assertFalse(cli.probe())
+            self.assertFalse(cli.probe())
+            self.assertIsNone(cli.lookup_shard(p))
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("falling back to direct file loading", cm.output[0])
+        self.assertEqual(calls, 1)
+
+        # After cooldown elapses and daemon comes up, client probes and accelerates again.
+        time.sleep(0.4)
+        d = CkptCacheDaemon(sock, max_cache_bytes=1 << 20)
+        d.start()
+        self.daemons.append(d)
+        self.assertTrue(cli.probe())
+        with cli.lookup_shard(p) as plan:
+            self.assertIsNotNone(plan)
+            self.assertEqual(len(plan.chunks), 1)
+            self.assertTrue(plan.chunks[0].is_local)
+
+        # Protocol mismatch triggers warning once + cooldown skip without crashing.
+        mismatch_cli = cs.CkptCacheClient(
+            unique_socket("proto_mm"), timeout_s=1.0, unavailable_cooldown_s=5.0
+        )
+        mismatch_cli._uds_call = lambda _req: ({"status": "OK", "protocol": 999}, [])
+        with self.assertLogs(level="WARNING") as mm_logs:
+            self.assertFalse(mismatch_cli.probe())
+            self.assertIsNone(mismatch_cli.lookup_shard(p))
+        self.assertEqual(len(mm_logs.output), 1)
+        self.assertIn("protocol mismatch", mm_logs.output[0])
 
 
 if __name__ == "__main__":

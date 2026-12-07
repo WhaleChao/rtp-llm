@@ -31,7 +31,7 @@ def __getattr__(name: str) -> Any:
     if name == "GLOBAL_SCOPE":
         val = importlib.import_module("rtp_llm.resident_weights.store").GLOBAL_SCOPE
     elif name in _WEIGHTS_EXPORTS:
-        val = getattr(importlib.import_module("rtp_llm.resident_weights.weights"), name)
+        val = vars(importlib.import_module("rtp_llm.resident_weights.weights"))[name]
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     globals()[name] = val

@@ -323,20 +323,14 @@ class ResidentWeightsConfig:
 class CkptCacheConfig:
     """Host-RAM sealed memfd checkpoint shard cache configuration."""
 
-    mode: str = "none"
     socket: str = "rtp_llm_ckpt_cache"
-    timeout_s: float = 15.0
 
     @property
     def enable(self) -> bool:
-        return self.mode != "none"
+        return bool(self.socket)
 
     def to_string(self):
-        return (
-            f"mode: {self.mode}\n"
-            f"socket: {self.socket}\n"
-            f"timeout_s: {self.timeout_s:g}"
-        )
+        return f"socket: {self.socket}"
 
 
 class LoadConfig:
@@ -364,9 +358,7 @@ class LoadConfig:
             f"resident_weights_mode: {self.resident_weights_config.mode}\n"
             f"resident_weights_verify: {self.resident_weights_config.verify}\n"
             f"resident_weights_role: {self.resident_weights_config.role}\n"
-            f"ckpt_cache_mode: {self.ckpt_cache_config.mode}\n"
-            f"ckpt_cache_socket: {self.ckpt_cache_config.socket}\n"
-            f"ckpt_cache_timeout_s: {self.ckpt_cache_config.timeout_s:g}"
+            f"ckpt_cache_socket: {self.ckpt_cache_config.socket}"
         )
 
 
@@ -996,7 +988,9 @@ class PyEnvConfigs:
             + "[hot_hook_config]\n"
             + self.hot_hook_config.to_string()
             + "\n\n"
-            + "[kernel_tuning_config]\n" + self.kernel_tuning_config.to_string() + "\n\n"
+            + "[kernel_tuning_config]\n"
+            + self.kernel_tuning_config.to_string()
+            + "\n\n"
             "[py_hw_kernel_config]\n" + self.py_hw_kernel_config.to_string() + "\n\n"
             "[sp_config]\n" + self.sp_config.to_string() + "\n\n"
             "[sampler_config]\n" + self.sampler_config.to_string() + "\n\n"

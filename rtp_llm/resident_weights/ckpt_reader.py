@@ -10,6 +10,8 @@ import warnings
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Set, Tuple, Union
 
 import torch
+from safetensors import safe_open
+
 from rtp_llm.resident_weights import ckpt_rdma
 from rtp_llm.resident_weights.ckpt_store import (
     DEFAULT_RPC_TIMEOUT_S,
@@ -19,11 +21,9 @@ from rtp_llm.resident_weights.ckpt_store import (
     ShardPlan,
     stat_file_identity,
 )
-from safetensors import safe_open
 
-_VALID_MODES = ("none", "local", "distributed")
 _BOUNCE_COUNT, _BOUNCE_BYTES = 4, 8 << 20
-_ST_DTYPE_MAP: Dict[str, Optional[torch.dtype]] = {
+_ST_DTYPE_MAP: Dict[str, torch.dtype] = {
     "F64": torch.float64,
     "F32": torch.float32,
     "F16": torch.float16,
@@ -32,52 +32,49 @@ _ST_DTYPE_MAP: Dict[str, Optional[torch.dtype]] = {
     "I32": torch.int32,
     "I16": torch.int16,
     "I8": torch.int8,
-    "U64": getattr(torch, "uint64", None),
-    "U32": getattr(torch, "uint32", None),
-    "U16": getattr(torch, "uint16", None),
     "U8": torch.uint8,
     "BOOL": torch.bool,
-    "F8_E4M3": getattr(torch, "float8_e4m3fn", None),
-    "F8_E5M2": getattr(torch, "float8_e5m2", None),
-    "F8_E8M0": getattr(torch, "float8_e8m0fnu", None),
 }
+for _st_name, _loader in (
+    ("U64", lambda: torch.uint64),
+    ("U32", lambda: torch.uint32),
+    ("U16", lambda: torch.uint16),
+    ("F8_E4M3", lambda: torch.float8_e4m3fn),
+    ("F8_E5M2", lambda: torch.float8_e5m2),
+    ("F8_E8M0", lambda: torch.float8_e8m0fnu),
+):
+    try:
+        _ST_DTYPE_MAP[_st_name] = _loader()
+    except AttributeError:
+        pass
+
+
+def _env_str(key: str, default: str) -> str:
+    return os.environ[key] if key in os.environ else default
+
 
 _CONFIG_LOCK = threading.Lock()
-_MODE = os.environ.get("CKPT_CACHE_MODE", "none").strip().lower()
-_MODE = _MODE if _MODE in _VALID_MODES else "none"
-_SOCKET = os.environ.get("CKPT_CACHE_SOCKET", DEFAULT_SOCKET).strip() or DEFAULT_SOCKET
-try:
-    _TIMEOUT_S = max(
-        0.2, float(os.environ.get("CKPT_CACHE_TIMEOUT_S", str(DEFAULT_RPC_TIMEOUT_S)))
-    )
-except ValueError:
-    _TIMEOUT_S = DEFAULT_RPC_TIMEOUT_S
+_SOCKET = _env_str("CKPT_CACHE_SOCKET", DEFAULT_SOCKET).strip()
+_TIMEOUT_S = DEFAULT_RPC_TIMEOUT_S
 _READER: Optional["LocalFileSource"] = None
 
 
-def configure_ckpt_cache(mode: str, socket_name: str, timeout_s: float) -> None:
-    global _MODE, _SOCKET, _TIMEOUT_S, _READER
-    nm = (mode or "none").strip().lower()
-    if nm not in _VALID_MODES:
-        raise ValueError(f"invalid ckpt_cache_mode {mode!r}; expected {_VALID_MODES}")
-    ns = (socket_name or DEFAULT_SOCKET).strip() or DEFAULT_SOCKET
+def configure_ckpt_cache(
+    socket_name: str, timeout_s: float = DEFAULT_RPC_TIMEOUT_S
+) -> None:
+    global _SOCKET, _TIMEOUT_S, _READER
+    ns = (socket_name or "").strip()
     nt = max(0.2, float(timeout_s))
     with _CONFIG_LOCK:
         old = _READER
-        _MODE, _SOCKET, _TIMEOUT_S, _READER = nm, ns, nt, None
-        os.environ.update(
-            {
-                "CKPT_CACHE_MODE": nm,
-                "CKPT_CACHE_SOCKET": ns,
-                "CKPT_CACHE_TIMEOUT_S": str(nt),
-            }
-        )
+        _SOCKET, _TIMEOUT_S, _READER = ns, nt, None
+        os.environ["CKPT_CACHE_SOCKET"] = ns
     if old is not None:
         old.close_all()
 
 
 def is_ckpt_cache_enabled() -> bool:
-    return _MODE != "none"
+    return bool(_SOCKET)
 
 
 def get_shard_reader() -> "LocalFileSource":
@@ -85,18 +82,17 @@ def get_shard_reader() -> "LocalFileSource":
     with _CONFIG_LOCK:
         if _READER is None:
             _READER = (
-                LocalFileSource()
-                if _MODE == "none"
-                else CachedShardSource(CkptCacheClient(_SOCKET, _MODE, _TIMEOUT_S))
+                CachedShardSource(CkptCacheClient(_SOCKET, _TIMEOUT_S))
+                if _SOCKET
+                else LocalFileSource()
             )
         return _READER
 
 
 def _resolve_st_dtype(name: str) -> torch.dtype:
-    dt = _ST_DTYPE_MAP.get(name)
-    if dt is None:
+    if name not in _ST_DTYPE_MAP:
         raise ValueError(f"unsupported safetensors dtype: {name!r}")
-    return dt
+    return _ST_DTYPE_MAP[name]
 
 
 def parse_safetensors_header(raw: bytes) -> Tuple[int, Dict[str, Any]]:
@@ -104,7 +100,7 @@ def parse_safetensors_header(raw: bytes) -> Tuple[int, Dict[str, Any]]:
     if not hlen or len(raw) < 8 + hlen:
         raise ValueError("invalid safetensors header")
     header = json.loads(raw[8 : 8 + hlen].decode("utf-8"))
-    if not isinstance(header, dict):
+    if type(header) is not dict:
         raise ValueError("safetensors header must be a JSON object")
     return 8 + hlen, header
 
@@ -114,16 +110,16 @@ def _contiguous_dim0_slice(
 ) -> Optional[Tuple[int, int, Tuple[int, ...]]]:
     if not shape or elem_bytes <= 0 or not sl or any(x in (Ellipsis, None) for x in sl):
         return None
-    if any(not isinstance(t, slice) or t != slice(None) for t in sl[1:]):
+    if any(type(t) is not slice or t != slice(None) for t in sl[1:]):
         return None
     dim0, tail, row_bytes = shape[0], tuple(shape[1:]), elem_bytes
     for d in tail:
         row_bytes *= d
     head = sl[0]
-    if isinstance(head, int):
+    if type(head) is int:
         idx = head if head >= 0 else dim0 + head
         return (idx * row_bytes, row_bytes, tail) if 0 <= idx < dim0 else None
-    if isinstance(head, slice):
+    if type(head) is slice:
         start, stop, step = head.indices(dim0)
         if step == 1:
             cnt = max(0, stop - start)
@@ -136,8 +132,9 @@ def _noop(*_a: Any, **_kw: Any) -> Any:
 
 
 class LocalFileSource:
-    """Default no-op ShardReader; `ckpt_cache_mode=none` falls straight through."""
+    """Default no-op ShardReader; `--ckpt_cache_socket=""` falls straight through."""
 
+    is_available = staticmethod(lambda: False)
     read_file_meta_offsets = get_tensor_shape = get_tensor_type = _noop
     load_tensor = load_tensor_slice = load_file_tensors = iter_safetensors = _noop
     close_file = close_all = _noop
@@ -154,7 +151,7 @@ class _OpenShard:
         self._mmaps: Dict[int, mmap.mmap] = {}
 
     def get_local_mmap(self, chunk: ChunkRef) -> mmap.mmap:
-        mm = self._mmaps.get(chunk.fd)
+        mm = self._mmaps[chunk.fd] if chunk.fd in self._mmaps else None
         if mm is None:
             mm = mmap.mmap(
                 chunk.fd, chunk.length, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ
@@ -230,13 +227,16 @@ class CachedShardSource(LocalFileSource):
         self._lock = threading.Lock()
         self._open_shards: Dict[str, _OpenShard] = {}
 
+    def is_available(self) -> bool:
+        return self._client.probe()
+
     def _get_or_open_shard(self, file_path: str) -> Optional[_OpenShard]:
         key, ident = os.path.abspath(file_path), stat_file_identity(file_path)
         if ident is None:
             return None
         _r, mtime_ns, size_bytes = ident
         with self._lock:
-            cur = self._open_shards.get(key)
+            cur = self._open_shards[key] if key in self._open_shards else None
             if cur is not None and (cur.plan.mtime_ns, cur.plan.size_bytes) == (
                 mtime_ns,
                 size_bytes,
@@ -256,7 +256,7 @@ class CachedShardSource(LocalFileSource):
 
         opened = _OpenShard(plan, data_base, header)
         with self._lock:
-            prev = self._open_shards.get(key)
+            prev = self._open_shards[key] if key in self._open_shards else None
             if prev is not None and (prev.plan.mtime_ns, prev.plan.size_bytes) == (
                 mtime_ns,
                 size_bytes,
@@ -346,15 +346,15 @@ class CachedShardSource(LocalFileSource):
                 active[0] = pool.next_slot()
                 return active[0][1]
 
-            def acquire_mr() -> Tuple[int, int, int]:
+            def acquire_mr() -> Tuple[int, int, memoryview]:
                 active[0] = pool.next_slot()
                 buf_t, _mv, _ev, mr = active[0]
-                return buf_t.data_ptr(), mr.lkey, len(_mv)
+                return buf_t.data_ptr(), mr.lkey, _mv
 
-            def on_pkt(written: int, n: int) -> None:
+            def on_pkt(buf_off: int, written: int, n: int) -> None:
                 buf_t, _mv, ev, _mr = active[0]
                 dst_u8[pos + written : pos + written + n].copy_(
-                    buf_t[:n], non_blocking=pool.is_cuda
+                    buf_t[buf_off : buf_off + n], non_blocking=pool.is_cuda
                 )
                 pool._dirty = pool.is_cuda
                 if ev is not None:
@@ -440,9 +440,9 @@ class CachedShardSource(LocalFileSource):
     ) -> Optional[torch.Tensor]:
         try:
             opened = self._get_or_open_shard(file_path)
-            meta = opened.header.get(name) if opened is not None else None
-            if opened is None or meta is None:
+            if opened is None or name not in opened.header:
                 return None
+            meta = opened.header[name]
             dt, shape = _resolve_st_dtype(meta["dtype"]), [
                 int(d) for d in meta["shape"]
             ]
@@ -490,7 +490,7 @@ class CachedShardSource(LocalFileSource):
         datatype: Optional[torch.dtype],
         copy_out: bool = False,
     ) -> Optional[torch.Tensor]:
-        sl = tensor_slice if isinstance(tensor_slice, tuple) else (tensor_slice,)
+        sl = tensor_slice if type(tensor_slice) is tuple else (tensor_slice,)
         return self._load_single(file_path, name, sl, datatype, copy_out)
 
     def _iter_shard_entries(
@@ -580,7 +580,7 @@ class CachedShardSource(LocalFileSource):
                             yield name, getter().to(dev)
 
         def _iterator() -> Iterator[Tuple[str, torch.Tensor]]:
-            sp = _StreamPool(dev, self._client.rdma_context())
+            sp: Optional[_StreamPool] = None
             try:
                 for path in sorted(files):
                     yielded: Set[str] = set()
@@ -588,6 +588,8 @@ class CachedShardSource(LocalFileSource):
                     if opened is None:
                         yield from _fallback(path, yielded)
                         continue
+                    if sp is None:
+                        sp = _StreamPool(dev, self._client.rdma_context())
                     failed = False
                     try:
                         for name, tensor in self._iter_shard_entries(
@@ -604,6 +606,7 @@ class CachedShardSource(LocalFileSource):
                     if failed:
                         yield from _fallback(path, yielded)
             finally:
-                sp.close()
+                if sp is not None:
+                    sp.close()
 
         return _iterator()

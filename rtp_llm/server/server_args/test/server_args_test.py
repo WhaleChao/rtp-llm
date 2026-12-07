@@ -219,20 +219,26 @@ class Glm5EnvironmentArgumentsTest(TestCase):
     def test_independent_glm5_rollbacks_and_service_limits(self):
         from rtp_llm.server.server_args.server_args import setup_args
 
-        with patch.dict(os.environ, {
-            "RTP_LLM_FUSED_ROUTER_PAD": "0",
-            "RTP_LLM_GLM5_CMP_MOE_DUAL_STREAM": "0",
-            "RTP_LLM_INDEXER_NATIVE_MTP": "0",
-            "RTP_LLM_GRPC_KEEPALIVE_TIME_MS": "1234",
-            "RTP_LLM_GRPC_KEEPALIVE_TIMEOUT_MS": "-1",
-            "RTP_LLM_PREFILL_CORE_TIMEOUT_S": "4.5",
-        }, clear=True):
+        with patch.dict(
+            os.environ,
+            {
+                "RTP_LLM_FUSED_ROUTER_PAD": "0",
+                "RTP_LLM_GLM5_CMP_MOE_DUAL_STREAM": "0",
+                "RTP_LLM_INDEXER_NATIVE_MTP": "0",
+                "RTP_LLM_GRPC_KEEPALIVE_TIME_MS": "1234",
+                "RTP_LLM_GRPC_KEEPALIVE_TIMEOUT_MS": "-1",
+                "RTP_LLM_PREFILL_CORE_TIMEOUT_S": "4.5",
+            },
+            clear=True,
+        ):
             config = setup_args([])
             hw = pickle.loads(pickle.dumps(config.py_hw_kernel_config))
             self.assertTrue(hw.glm5_eh_fusion)
             self.assertFalse(hw.fused_router_pad)
             self.assertFalse(hw.glm5_cmp_moe_dual_stream)
-            self.assertFalse(pickle.loads(pickle.dumps(config.fmha_config)).indexer_native_mtp)
+            self.assertFalse(
+                pickle.loads(pickle.dumps(config.fmha_config)).indexer_native_mtp
+            )
             grpc = pickle.loads(pickle.dumps(config.grpc_config))
             self.assertEqual(grpc.grpc_keepalive_time_ms, 1234)
             self.assertEqual(grpc.grpc_keepalive_timeout_ms, 5000)
@@ -1678,7 +1684,10 @@ class ServerArgsSetTest(TestCase):
             (override, [flag, "16384"], 16384),
             ({}, [flag, "0"], 0),
         ):
-            with self.subTest(env=env, cli=cli), patch.dict(os.environ, env, clear=True):
+            with (
+                self.subTest(env=env, cli=cli),
+                patch.dict(os.environ, env, clear=True),
+            ):
                 admission = setup_args(cli).grammar_admission_config
                 self.assertEqual(admission.sandbox_process_memory_limit_mb, expected)
 
@@ -3407,7 +3416,7 @@ class ResidentWeightsArgsTest(TestCase):
 
 
 class CkptCacheArgsTest(TestCase):
-    """--ckpt_cache_* arguments bind to LoadConfig.ckpt_cache_config cleanly."""
+    """--ckpt_cache_socket binds to LoadConfig.ckpt_cache_config cleanly."""
 
     def parse_load_config(self, args, env):
         from rtp_llm.config.py_config_modules import PyEnvConfigs
@@ -3422,47 +3431,30 @@ class CkptCacheArgsTest(TestCase):
             parser.parse_args(args)
         return cfgs.load_config
 
-    def test_defaults_keep_ckpt_cache_off(self):
+    def test_defaults_enable_ckpt_cache(self):
         cfg = self.parse_load_config([], {}).ckpt_cache_config
-        self.assertEqual(cfg.mode, "none")
-        self.assertFalse(cfg.enable)
+        self.assertTrue(cfg.enable)
         self.assertEqual(cfg.socket, "rtp_llm_ckpt_cache")
-        self.assertEqual(cfg.timeout_s, 15.0)
 
     def test_cli_and_env_binding_and_precedence(self):
         cfg = self.parse_load_config(
-            [],
-            {
-                "CKPT_CACHE_MODE": "local",
-                "CKPT_CACHE_SOCKET": "env_sock",
-                "CKPT_CACHE_TIMEOUT_S": "9.5",
-            },
+            [], {"CKPT_CACHE_SOCKET": "env_sock"}
         ).ckpt_cache_config
-        self.assertEqual(cfg.mode, "local")
         self.assertTrue(cfg.enable)
         self.assertEqual(cfg.socket, "env_sock")
-        self.assertEqual(cfg.timeout_s, 9.5)
+
+        disabled = self.parse_load_config(
+            ["--ckpt_cache_socket", ""], {}
+        ).ckpt_cache_config
+        self.assertFalse(disabled.enable)
+        self.assertEqual(disabled.socket, "")
 
         override = self.parse_load_config(
-            [
-                "--ckpt_cache_mode",
-                "distributed",
-                "--ckpt_cache_socket",
-                "cli_sock",
-                "--ckpt_cache_timeout_s",
-                "22.0",
-            ],
-            {"CKPT_CACHE_MODE": "local", "CKPT_CACHE_SOCKET": "env_sock"},
+            ["--ckpt_cache_socket", "cli_sock"],
+            {"CKPT_CACHE_SOCKET": "env_sock"},
         ).ckpt_cache_config
-        self.assertEqual(override.mode, "distributed")
+        self.assertTrue(override.enable)
         self.assertEqual(override.socket, "cli_sock")
-        self.assertEqual(override.timeout_s, 22.0)
-
-    def test_invalid_mode_is_rejected(self):
-        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
-            with self.assertRaises(SystemExit):
-                self.parse_load_config(["--ckpt_cache_mode", "gpu_vmm"], {})
-            self.assertIn("--ckpt_cache_mode", stderr.getvalue())
 
     def test_to_string_and_setup_args_configure_reader(self):
         from rtp_llm.resident_weights.ckpt_reader import (
@@ -3474,30 +3466,28 @@ class CkptCacheArgsTest(TestCase):
         )
         from rtp_llm.server.server_args.server_args import setup_args
 
-        load_cfg = self.parse_load_config(
-            ["--ckpt_cache_mode", "distributed", "--ckpt_cache_socket", "s1"], {}
-        )
+        load_cfg = self.parse_load_config(["--ckpt_cache_socket", "s1"], {})
         text = load_cfg.to_string()
-        self.assertIn("ckpt_cache_mode: distributed", text)
         self.assertIn("ckpt_cache_socket: s1", text)
-        self.assertIn("ckpt_cache_timeout_s: 15", text)
 
         try:
             with patch.dict(os.environ, {}, clear=True):
-                setup_args(
-                    ["--ckpt_cache_mode", "local", "--ckpt_cache_socket", "ut_sock"]
-                )
+                setup_args(["--ckpt_cache_socket", "ut_sock"])
                 self.assertTrue(is_ckpt_cache_enabled())
                 self.assertIsInstance(get_shard_reader(), CachedShardSource)
-                self.assertEqual(os.environ.get("CKPT_CACHE_MODE"), "local")
-                self.assertEqual(os.environ.get("CKPT_CACHE_SOCKET"), "ut_sock")
+                self.assertEqual(os.environ["CKPT_CACHE_SOCKET"], "ut_sock")
+
+            with patch.dict(os.environ, {}, clear=True):
+                setup_args(["--ckpt_cache_socket", ""])
+                self.assertFalse(is_ckpt_cache_enabled())
+                self.assertIsInstance(get_shard_reader(), LocalFileSource)
 
             with patch.dict(os.environ, {}, clear=True):
                 setup_args([])
-                self.assertFalse(is_ckpt_cache_enabled())
-                self.assertIsInstance(get_shard_reader(), LocalFileSource)
+                self.assertTrue(is_ckpt_cache_enabled())
+                self.assertIsInstance(get_shard_reader(), CachedShardSource)
         finally:
-            configure_ckpt_cache("none", "rtp_llm_ckpt_cache", 15.0)
+            configure_ckpt_cache("rtp_llm_ckpt_cache")
 
 
 if __name__ == "__main__":

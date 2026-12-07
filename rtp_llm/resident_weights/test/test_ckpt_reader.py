@@ -9,6 +9,7 @@ import unittest
 
 import safetensors.torch
 import torch
+
 from rtp_llm.resident_weights.ckpt_reader import (
     CachedShardSource,
     LocalFileSource,
@@ -34,10 +35,10 @@ class CkptCacheReaderTest(unittest.TestCase):
         self.daemons = []
         ckpt_file_info._FILE_META_CACHE.clear()
         database_module._INDEX_CACHE.clear()
-        configure_ckpt_cache("none", "rtp_llm_ckpt_cache", 15.0)
+        configure_ckpt_cache("")
 
     def tearDown(self) -> None:
-        configure_ckpt_cache("none", "rtp_llm_ckpt_cache", 15.0)
+        configure_ckpt_cache("")
         stop_daemons(self.daemons)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
@@ -50,7 +51,7 @@ class CkptCacheReaderTest(unittest.TestCase):
 
         ckpt_dir = os.path.join(self.tmpdir, "ckpt_dir")
         expected, files = build_torch_sample_shards(ckpt_dir, (4, 6))
-        configure_ckpt_cache("local", daemon._socket_name, 5.0)
+        configure_ckpt_cache(daemon._socket_name, 5.0)
         self.assertIsInstance(get_shard_reader(), CachedShardSource)
 
         db = CkptDatabase(ckpt_dir)
@@ -154,13 +155,13 @@ class CkptCacheReaderTest(unittest.TestCase):
         safetensors.torch.save_file({"moe.w": moe_w}, s_b)
         torch.save({"legacy": torch.tensor([1, 2, 3])}, pt_file)
 
-        configure_ckpt_cache("none", sockets[0], 5.0)
+        configure_ckpt_cache("")
         self.assertIsInstance(get_shard_reader(), LocalFileSource)
         self.assertTrue(
             torch.equal(CkptFileInfo(s_a).load_tensors("cpu")["embed"], large_t)
         )
 
-        configure_ckpt_cache("distributed", sockets[0], 5.0)
+        configure_ckpt_cache(sockets[0], 5.0)
         out = dict(
             CkptDatabase(dist_dir).fastsafetensors_weights_iterator(
                 "cpu",
@@ -190,8 +191,9 @@ class CkptCacheReaderTest(unittest.TestCase):
         )
 
     def test_f8_e8m0_scale_round_trip(self):
-        e8m0 = getattr(torch, "float8_e8m0fnu", None)
-        if e8m0 is None:
+        try:
+            e8m0 = torch.float8_e8m0fnu
+        except AttributeError:
             self.skipTest("torch.float8_e8m0fnu unavailable in this torch build")
         daemon = CkptCacheDaemon(
             unique_socket("e8m0"), "127.0.0.1", 0, max_cache_bytes=64 << 20
@@ -215,7 +217,7 @@ class CkptCacheReaderTest(unittest.TestCase):
         with open(st_path, "wb") as f:
             f.write(struct.pack("<Q", len(hdr)) + hdr + raw)
 
-        configure_ckpt_cache("local", daemon._socket_name, 5.0)
+        configure_ckpt_cache(daemon._socket_name, 5.0)
         db = CkptDatabase(ckpt_dir)
         got_load = db.load_tensor("moe.scale", data_type=None)[0]
         got_iter = dict(
@@ -226,6 +228,111 @@ class CkptCacheReaderTest(unittest.TestCase):
             self.assertEqual((got.dtype, got.shape), (e8m0, (4, 6)))
             self.assertTrue(torch.equal(got.view(torch.uint8), exp))
         self.assertEqual(daemon.pool.stats()["bypasses"], 0)
+
+    def test_corrupted_remote_chunk_fails_open_without_tainting_tensor(self):
+        import base64
+        import socket
+        import threading
+
+        from rtp_llm.resident_weights import ckpt_store as cs
+
+        ckpt_dir = os.path.join(self.tmpdir, "corrupt_ckpt")
+        os.makedirs(ckpt_dir, exist_ok=True)
+        expected = torch.arange(4096, dtype=torch.float32).reshape(64, 64)
+        st_path = os.path.join(ckpt_dir, "model.safetensors")
+        safetensors.torch.save_file({"w": expected}, st_path)
+        ident = cs.stat_file_identity(st_path)
+        self.assertIsNotNone(ident)
+        real, mtime_ns, size_bytes = ident
+        tok = "tamper_tok"
+        stop_ev = threading.Event()
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        srv.settimeout(0.2)
+        port = srv.getsockname()[1]
+
+        def serve_bad() -> None:
+            while not stop_ev.is_set():
+                try:
+                    c, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with c:
+                    req, _ = cs.read_tcp_header(c, token=tok)
+                    if req["op"] == "GET_RANGE":
+                        bad_payload = b"\xff" * size_bytes
+                        good_digest = b"\x00" * 16
+                        cs.write_tcp_frame(
+                            c,
+                            {
+                                "status": "OK",
+                                "payload_len": len(bad_payload),
+                                "aligned_start": 0,
+                                "digest_block_bytes": size_bytes,
+                                "block_digests": base64.b64encode(good_digest).decode(
+                                    "ascii"
+                                ),
+                            },
+                            payload=bad_payload,
+                            token=tok,
+                        )
+
+        th = threading.Thread(target=serve_bad, daemon=True)
+        th.start()
+        try:
+            client = cs.CkptCacheClient(
+                unique_socket("corrupt_unused"),
+                timeout_s=2.0,
+                allow_rdma=False,
+                auth_token=tok,
+            )
+            fkey = cs.make_file_key(real, mtime_ns, size_bytes)
+            bad_ref = cs.ChunkRef(
+                f"{fkey}:0", 0, size_bytes, host="127.0.0.1", port=port, index=0
+            )
+            bad_plan = cs.ShardPlan(fkey, real, mtime_ns, size_bytes, [bad_ref])
+            buf = bytearray(size_bytes)
+            copied = []
+            ok = client.stream_remote_range(
+                bad_ref,
+                bad_plan,
+                0,
+                size_bytes,
+                lambda mv=memoryview(buf): mv,
+                lambda _boff, _doff, n: copied.append(n),
+            )
+            self.assertFalse(ok)
+            self.assertEqual(copied, [])
+
+            # Also verify fail-open end-to-end when CachedShardSource falls back to local file.
+            client.lookup_shard = lambda _p: cs.ShardPlan(
+                fkey,
+                real,
+                mtime_ns,
+                size_bytes,
+                [
+                    cs.ChunkRef(
+                        f"{fkey}:0",
+                        0,
+                        size_bytes,
+                        host="127.0.0.1",
+                        port=port,
+                        index=0,
+                    )
+                ],
+            )
+            reader = CachedShardSource(client)
+            got = dict(reader.iter_safetensors([st_path], "cpu"))
+            self.assertTrue(torch.equal(got["w"], expected))
+            reader.close_all()
+        finally:
+            stop_ev.set()
+            srv.close()
 
 
 if __name__ == "__main__":
