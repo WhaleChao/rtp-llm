@@ -446,7 +446,7 @@ TEST_F(TcpTransferServiceTest, C3_CancelDuringBlockedH2d_KeepsTaskInflightUntilP
 
 // C4: Service destructor synchronously cancels all pending contexts.
 TEST_F(TcpTransferServiceTest, C4_ServiceDestruction_CancelsPendingContexts) {
-    // No task registered → context stays in wait_tasks_ indefinitely.
+    // The unmatched context must be cancelled before its deadline.
     auto                                          req = makeRequest("k_c4", currentTimeMs() + 60000);
     ::tcp_transfer::TcpLayerBlockTransferResponse resp;
     auto                                          closure = issueTransfer(&req, &resp);

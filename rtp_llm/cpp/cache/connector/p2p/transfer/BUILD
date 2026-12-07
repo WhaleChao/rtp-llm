@@ -48,6 +48,7 @@ cc_library(
         "IKVCacheSender.h",
         "IKVCacheReceiver.h",
         "TransferTask.h",
+        "TransferMatcher.h",
     ],
     srcs = [
         "TransferTask.cc",

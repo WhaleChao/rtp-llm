@@ -428,7 +428,7 @@ TEST_F(TcpSenderReceiverTest, B1_SenderTimeout_ReceiverHasNoMatchingTask) {
 // ===========================================================================
 
 // C1: Receiver registers a task then immediately cancels it; the RPC arrives,
-//     waitCheckProc finds the already-done task and responds CANCELLED.
+//     The matcher finds the already-done task and responds CANCELLED.
 TEST_F(TcpSenderReceiverTest, C1_RecvCancelledBeforeRpcArrives_Integration) {
     if (!device_initialized_) {
         GTEST_SKIP() << "No GPU device";

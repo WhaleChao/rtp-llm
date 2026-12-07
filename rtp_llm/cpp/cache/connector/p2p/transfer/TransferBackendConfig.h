@@ -27,7 +27,7 @@ struct TransferBackendConfig {
     int64_t tcp_channel_idle_ttl_ms = 0;
     /// 0: 关闭每 N 次 getChannel 的全表清扫，仅 miss 时清扫；大于 0 为间隔
     int64_t tcp_channel_sweep_interval_calls = 0;
-    /// Tcp/Rdma TransferService::waitCheckProc 轮询间隔（微秒）；<=0 时实现侧按 1000（1ms）处理
+    /// Legacy polling interval. TCP and RDMA now match on arrival and registration.
     int64_t transfer_wait_check_interval_us = 1000;
 };
 
