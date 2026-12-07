@@ -14,9 +14,8 @@ import uuid
 from typing import List, Tuple
 
 import torch
-
 from rtp_llm.resident_weights import ckpt_rdma, store
-from rtp_llm.resident_weights.ckpt_reader import CachedShardSource, configure_ckpt_cache
+from rtp_llm.resident_weights.ckpt_reader import CachedShardSource, create_shard_reader
 from rtp_llm.resident_weights.ckpt_store import (
     ChunkRef,
     CkptCacheClient,
@@ -101,11 +100,9 @@ class CkptCacheRdmaHwTest(unittest.TestCase):
         self.daemons: List[CkptCacheDaemon] = []
         ckpt_file_info._FILE_META_CACHE.clear()
         database_module._INDEX_CACHE.clear()
-        configure_ckpt_cache("")
         torch.cuda.empty_cache()
 
     def tearDown(self) -> None:
-        configure_ckpt_cache("")
         stop_daemons(self.daemons)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
         gc.collect()
@@ -283,19 +280,22 @@ class CkptCacheRdmaHwTest(unittest.TestCase):
         if not os.path.isdir(_QWEN25_PATH):
             self.skipTest(f"{_QWEN25_PATH} not mounted")
 
-        def run_load():
+        def run_load(sr):
             ckpt_file_info._FILE_META_CACHE.clear()
             database_module._INDEX_CACHE.clear()
             t0 = time.perf_counter()
-            it = CkptDatabase(_QWEN25_PATH).fastsafetensors_weights_iterator(
-                "cuda:0", use_tqdm_on_load=False
-            )
-            sigs = {k: _sig(t) for k, t in it}
+            db = CkptDatabase(_QWEN25_PATH, shard_reader=sr)
+            try:
+                it = db.fastsafetensors_weights_iterator(
+                    "cuda:0", use_tqdm_on_load=False
+                )
+                sigs = {k: _sig(t) for k, t in it}
+            finally:
+                db.close()
             torch.cuda.synchronize()
             return (time.perf_counter() - t0) * 1000.0, sigs
 
-        configure_ckpt_cache("")
-        nas_ms, base_sigs = run_load()
+        nas_ms, base_sigs = run_load(create_shard_reader(socket_name=""))
 
         sockets_tcp, nodes_tcp, _ = _start_cluster(
             self.tmpdir,
@@ -306,14 +306,16 @@ class CkptCacheRdmaHwTest(unittest.TestCase):
             sub_chunk_bytes=128 << 20,
             prefix="qtcp",
         )
-        configure_ckpt_cache(sockets_tcp[0], 15.0)
-        tcp_cold_ms, tcp_cold_s = run_load()
-        tcp_warm_ms, tcp_warm_s = run_load()
+        tcp_sr = create_shard_reader(socket_name=sockets_tcp[0], timeout_s=15.0)
+        try:
+            tcp_cold_ms, tcp_cold_s = run_load(tcp_sr)
+            tcp_warm_ms, tcp_warm_s = run_load(tcp_sr)
+        finally:
+            tcp_sr.close_all()
         self.assertEqual((tcp_cold_s, tcp_warm_s), (base_sigs, base_sigs))
         tcp_st = sum_pool_stats(nodes_tcp, ("remote_hits", "rdma_hits"))
         self.assertGreater(tcp_st["remote_hits"], 0)
         self.assertEqual(tcp_st["rdma_hits"], 0)
-        configure_ckpt_cache("")
         stop_daemons(self.daemons)
 
         sockets_rdma, nodes_rdma, _ = _start_cluster(
@@ -325,11 +327,13 @@ class CkptCacheRdmaHwTest(unittest.TestCase):
             sub_chunk_bytes=128 << 20,
             prefix="qrdma",
         )
-        configure_ckpt_cache(sockets_rdma[0], 15.0)
-        rdma_cold_ms, rdma_cold_s = run_load()
-        rdma_warm_ms, rdma_warm_s = run_load()
+        rdma_sr = create_shard_reader(socket_name=sockets_rdma[0], timeout_s=15.0)
+        try:
+            rdma_cold_ms, rdma_cold_s = run_load(rdma_sr)
+            rdma_warm_ms, rdma_warm_s = run_load(rdma_sr)
+        finally:
+            rdma_sr.close_all()
         self.assertEqual((rdma_cold_s, rdma_warm_s), (base_sigs, base_sigs))
-        configure_ckpt_cache("")
 
         st = sum_pool_stats(nodes_rdma, ("rdma_hits", "rdma_bytes"))
         self.assertGreater(st["rdma_hits"], 0)

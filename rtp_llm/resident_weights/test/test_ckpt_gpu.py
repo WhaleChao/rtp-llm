@@ -17,13 +17,11 @@ from typing import List, Optional, Tuple
 
 import safetensors.torch
 import torch
-
 from rtp_llm.resident_weights import ckpt_store as ckpt_store_mod
 from rtp_llm.resident_weights.ckpt_reader import (
     CachedShardSource,
     _resolve_st_dtype,
-    configure_ckpt_cache,
-    get_shard_reader,
+    create_shard_reader,
 )
 from rtp_llm.resident_weights.ckpt_store import CkptCacheClient, CkptCacheDaemon
 from rtp_llm.resident_weights.test._ckpt_test_util import (
@@ -130,7 +128,6 @@ class CkptCacheGpuTest(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix="ckpt_gpu_ut_")
         self.daemons, self.subprocs = [], []
         self._clear_caches()
-        configure_ckpt_cache("")
         torch.cuda.empty_cache()
 
     def _clear_caches(self) -> None:
@@ -138,7 +135,6 @@ class CkptCacheGpuTest(unittest.TestCase):
         database_module._INDEX_CACHE.clear()
 
     def tearDown(self) -> None:
-        configure_ckpt_cache("")
         for p in self.subprocs:
             if p.poll() is None:
                 p.terminate()
@@ -159,19 +155,24 @@ class CkptCacheGpuTest(unittest.TestCase):
         torch.cuda.empty_cache()
         self.assertEqual(torch.cuda.memory_allocated(), alloc_before)
 
-    def _iter_sigs(self, reader, src, filt=None, stacked=None):
+    def _iter_sigs(self, reader, src, filt=None, stacked=None, db_reader=None):
         self._clear_caches()
-        it = (
-            CkptDatabase(src).fastsafetensors_weights_iterator(
-                "cuda:0",
-                use_tqdm_on_load=False,
-                stacked_key_config=stacked,
-                local_copyout_filter=filt,
+        db = CkptDatabase(src, shard_reader=db_reader) if reader is None else None
+        try:
+            it = (
+                db.fastsafetensors_weights_iterator(
+                    "cuda:0",
+                    use_tqdm_on_load=False,
+                    stacked_key_config=stacked,
+                    local_copyout_filter=filt,
+                )
+                if reader is None
+                else reader.iter_safetensors(src, "cuda:0", filt, stacked)
             )
-            if reader is None
-            else reader.iter_safetensors(src, "cuda:0", filt, stacked)
-        )
-        sigs = {k: _sig(t) for k, t in it}
+            sigs = {k: _sig(t) for k, t in it}
+        finally:
+            if db is not None:
+                db.close()
         torch.cuda.synchronize()
         return sigs
 
@@ -305,36 +306,47 @@ class CkptCacheGpuTest(unittest.TestCase):
             flush=True,
         )
 
-        # Verify global CkptDatabase hook, peer-kill resilience, and zero VRAM leak.
-        configure_ckpt_cache(sockets[0], 10.0)
-        self.assertIsInstance(get_shard_reader(), CachedShardSource)
+        # Verify CkptDatabase reader injection, peer-kill resilience, and zero VRAM leak.
+        db_reader = create_shard_reader(socket_name=sockets[0], timeout_s=10.0)
+        self.assertTrue(type(db_reader) is CachedShardSource)
         nodes[2].stop()
         time.sleep(0.2)
-        self.assertEqual(self._iter_sigs(None, ckpt_dir)["embed"], dense["embed"])
+        try:
+            self.assertEqual(
+                self._iter_sigs(None, ckpt_dir, db_reader=db_reader)["embed"],
+                dense["embed"],
+            )
+        finally:
+            db_reader.close_all()
         self._assert_vram_clean(alloc_before)
 
     def test_real_qwen25_checkpoint_parity_and_warm_speedup(self):
         if not os.path.isdir(_QWEN25_PATH):
             self.skipTest(f"{_QWEN25_PATH} not mounted")
 
-        def run_load():
+        def run_load(db_reader):
             t0 = time.perf_counter()
-            sigs = self._iter_sigs(None, _QWEN25_PATH)
+            sigs = self._iter_sigs(None, _QWEN25_PATH, db_reader=db_reader)
             ms = (time.perf_counter() - t0) * 1000.0
             self._assert_vram_clean(0)
             return ms, sigs
 
-        configure_ckpt_cache("")
-        base_ms, base_sigs = run_load()
+        no_reader = create_shard_reader(socket_name="")
+        base_ms, base_sigs = run_load(no_reader)
 
         local_d = CkptCacheDaemon(
             unique_socket("qloc"), "127.0.0.1", 0, max_cache_bytes=2 << 30
         )
         local_d.start()
         self.daemons.append(local_d)
-        configure_ckpt_cache(local_d._socket_name, 15.0)
-        l_cold, l_cold_s = run_load()
-        l_warm, l_warm_s = run_load()
+        local_reader = create_shard_reader(
+            socket_name=local_d._socket_name, timeout_s=15.0
+        )
+        try:
+            l_cold, l_cold_s = run_load(local_reader)
+            l_warm, l_warm_s = run_load(local_reader)
+        finally:
+            local_reader.close_all()
         self.assertEqual((l_cold_s, l_warm_s), (base_sigs, base_sigs))
         self.assertGreater(local_d.pool.stats()["local_hits"], 0)
         local_d.stop()
@@ -347,9 +359,12 @@ class CkptCacheGpuTest(unittest.TestCase):
             sub_chunk_bytes=128 << 20,
             prefix="q",
         )
-        configure_ckpt_cache(sockets[0], 15.0)
-        d_cold, d_cold_s = run_load()
-        d_warm, d_warm_s = run_load()
+        dist_reader = create_shard_reader(socket_name=sockets[0], timeout_s=15.0)
+        try:
+            d_cold, d_cold_s = run_load(dist_reader)
+            d_warm, d_warm_s = run_load(dist_reader)
+        finally:
+            dist_reader.close_all()
         remote_hits = sum_pool_stats(nodes, ("remote_hits",))["remote_hits"]
         self.assertEqual((d_cold_s, d_warm_s), (base_sigs, base_sigs))
         self.assertGreater(remote_hits, 0)
@@ -373,32 +388,37 @@ class CkptCacheGpuTest(unittest.TestCase):
             alloc_before = torch.cuda.memory_allocated()
 
             def _eval(sock: str):
-                configure_ckpt_cache(sock, 15.0)
-                sigs = self._iter_sigs(None, sub_dir, set(sample_keys).__contains__)
-                info = CkptFileInfo(link_shard)
-                s_key = next(
-                    (
-                        k
-                        for k in sample_keys
-                        if len(info.get_tensor_shape(k)) >= 2
-                        and info.get_tensor_shape(k)[0] > 1
-                    ),
-                    None,
-                )
-                s_meta = None
-                if s_key is not None:
-                    dt = info.get_tensor_type(s_key)
-                    s_meta = (
-                        dt,
-                        info.get_tensor_shape(s_key),
-                        _sig(
-                            info.load_tensor_slice(
-                                s_key, (slice(0, 1), slice(None)), dt
-                            )
-                        ),
+                sr = create_shard_reader(socket_name=sock, timeout_s=15.0)
+                try:
+                    sigs = self._iter_sigs(
+                        None, sub_dir, set(sample_keys).__contains__, db_reader=sr
                     )
-                info.close_safetensor_handle()
-                return sigs, s_key, s_meta
+                    info = CkptFileInfo(link_shard, shard_reader=sr)
+                    s_key = next(
+                        (
+                            k
+                            for k in sample_keys
+                            if len(info.get_tensor_shape(k)) >= 2
+                            and info.get_tensor_shape(k)[0] > 1
+                        ),
+                        None,
+                    )
+                    s_meta = None
+                    if s_key is not None:
+                        dt = info.get_tensor_type(s_key)
+                        s_meta = (
+                            dt,
+                            info.get_tensor_shape(s_key),
+                            _sig(
+                                info.load_tensor_slice(
+                                    s_key, (slice(0, 1), slice(None)), dt
+                                )
+                            ),
+                        )
+                    info.close_safetensor_handle()
+                    return sigs, s_key, s_meta
+                finally:
+                    sr.close_all()
 
             base_sigs, slice_key, base_slice = _eval("")
             sockets, nodes, _ = start_4node_cluster(

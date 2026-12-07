@@ -604,10 +604,10 @@ class DistributedClusterTest(unittest.TestCase):
         calls = 0
         orig_call = cli._uds_call
 
-        def counted_call(req):
+        def counted_call(req, timeout_s=None):
             nonlocal calls
             calls += 1
-            return orig_call(req)
+            return orig_call(req, timeout_s=timeout_s)
 
         cli._uds_call = counted_call
         with self.assertLogs(level="WARNING") as cm:
@@ -633,7 +633,10 @@ class DistributedClusterTest(unittest.TestCase):
         mismatch_cli = cs.CkptCacheClient(
             unique_socket("proto_mm"), timeout_s=1.0, unavailable_cooldown_s=5.0
         )
-        mismatch_cli._uds_call = lambda _req: ({"status": "OK", "protocol": 999}, [])
+        mismatch_cli._uds_call = lambda _req, timeout_s=None: (
+            {"status": "OK", "protocol": 999},
+            [],
+        )
         with self.assertLogs(level="WARNING") as mm_logs:
             self.assertFalse(mismatch_cli.probe())
             self.assertIsNone(mismatch_cli.lookup_shard(p))

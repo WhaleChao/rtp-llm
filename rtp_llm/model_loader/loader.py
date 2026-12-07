@@ -789,6 +789,8 @@ class ModelLoader:
         if database.lora_ckpt is not None:
             database.lora_ckpt = None
 
+        database.close()
+
         logging.info("Cleaned up database resources to release host memory")
 
     def _create_model_weights(self, device):

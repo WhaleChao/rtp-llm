@@ -46,7 +46,8 @@ DEFAULT_CHUNK_THRESHOLD_BYTES = 8 << 30
 DEFAULT_SUB_CHUNK_BYTES = 256 << 20
 DIGEST_BLOCK_BYTES = 1 << 20
 CONNECT_TIMEOUT_S = 0.1
-DEFAULT_RPC_TIMEOUT_S = 15.0
+PROBE_TIMEOUT_S = 2.0
+DEFAULT_RPC_TIMEOUT_S = 60.0
 UNAVAILABLE_COOLDOWN_S = 60.0
 HEARTBEAT_INTERVAL_S = 5.0
 PEER_DEAD_TIMEOUT_S = 15.0
@@ -915,7 +916,10 @@ class CkptCacheClient:
             if time.monotonic() < self._unavailable_until:
                 return False
         try:
-            reply, fds = self._uds_call({"op": "STATUS", "protocol": PROTOCOL_VERSION})
+            reply, fds = self._uds_call(
+                {"op": "STATUS", "protocol": PROTOCOL_VERSION},
+                timeout_s=min(PROBE_TIMEOUT_S, self._timeout_s),
+            )
         except (OSError, store.StoreError, EOFError, TimeoutError) as exc:
             self._mark_unavailable(exc)
             return False
@@ -1008,11 +1012,15 @@ class CkptCacheClient:
         if target is not None:
             target.close()
 
-    def _uds_call(self, req: Dict[str, Any]) -> Tuple[Dict[str, Any], List[int]]:
+    def _uds_call(
+        self, req: Dict[str, Any], timeout_s: Optional[float] = None
+    ) -> Tuple[Dict[str, Any], List[int]]:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(CONNECT_TIMEOUT_S)
             s.connect(store._address(self._socket_name))
-            dl = time.monotonic() + self._timeout_s
+            dl = time.monotonic() + (
+                self._timeout_s if timeout_s is None else max(0.2, float(timeout_s))
+            )
             store.send_message(s, req, deadline=dl)
             return store.recv_message(s, deadline=dl)
 
@@ -1038,7 +1046,16 @@ class CkptCacheClient:
                     "size_bytes": size_bytes,
                 }
             )
-        except (OSError, store.StoreError, EOFError, TimeoutError) as exc:
+        except TimeoutError as exc:
+            logging.warning(
+                "ckpt_cache LOOKUP_SHARD timed out for %s after %.1fs (%s); "
+                "falling back to direct file read for this shard",
+                real,
+                self._timeout_s,
+                exc,
+            )
+            return None
+        except (OSError, store.StoreError, EOFError) as exc:
             self._mark_unavailable(exc)
             return None
         if _opt(reply, "protocol") != PROTOCOL_VERSION:

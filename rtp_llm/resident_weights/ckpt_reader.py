@@ -10,17 +10,17 @@ import warnings
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Set, Tuple, Union
 
 import torch
-from safetensors import safe_open
-
 from rtp_llm.resident_weights import ckpt_rdma
 from rtp_llm.resident_weights.ckpt_store import (
     DEFAULT_RPC_TIMEOUT_S,
     DEFAULT_SOCKET,
+    UNAVAILABLE_COOLDOWN_S,
     ChunkRef,
     CkptCacheClient,
     ShardPlan,
     stat_file_identity,
 )
+from safetensors import safe_open
 
 _BOUNCE_COUNT, _BOUNCE_BYTES = 4, 8 << 20
 _ST_DTYPE_MAP: Dict[str, torch.dtype] = {
@@ -53,40 +53,40 @@ def _env_str(key: str, default: str) -> str:
     return os.environ[key] if key in os.environ else default
 
 
-_CONFIG_LOCK = threading.Lock()
-_SOCKET = _env_str("CKPT_CACHE_SOCKET", DEFAULT_SOCKET).strip()
-_TIMEOUT_S = DEFAULT_RPC_TIMEOUT_S
-_READER: Optional["LocalFileSource"] = None
+def all_ranks_true(value: bool, device: str) -> bool:
+    """Agree before entering or skipping checkpoint-loader WORLD collectives."""
+    dist = torch.distributed
+    if not dist.is_initialized() or dist.get_world_size() <= 1:
+        return bool(value)
+    tensor_device = device if dist.get_backend() == "nccl" else "cpu"
+    flag = torch.tensor(int(bool(value)), dtype=torch.int32, device=tensor_device)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+    return bool(int(flag.item()))
 
 
-def configure_ckpt_cache(
-    socket_name: str, timeout_s: float = DEFAULT_RPC_TIMEOUT_S
-) -> None:
-    global _SOCKET, _TIMEOUT_S, _READER
-    ns = (socket_name or "").strip()
-    nt = max(0.2, float(timeout_s))
-    with _CONFIG_LOCK:
-        old = _READER
-        _SOCKET, _TIMEOUT_S, _READER = ns, nt, None
-        os.environ["CKPT_CACHE_SOCKET"] = ns
-    if old is not None:
-        old.close_all()
-
-
-def is_ckpt_cache_enabled() -> bool:
-    return bool(_SOCKET)
-
-
-def get_shard_reader() -> "LocalFileSource":
-    global _READER
-    with _CONFIG_LOCK:
-        if _READER is None:
-            _READER = (
-                CachedShardSource(CkptCacheClient(_SOCKET, _TIMEOUT_S))
-                if _SOCKET
-                else LocalFileSource()
-            )
-        return _READER
+def create_shard_reader(
+    ckpt_cache_config: Optional[Any] = None,
+    *,
+    socket_name: Optional[str] = None,
+    timeout_s: float = DEFAULT_RPC_TIMEOUT_S,
+    unavailable_cooldown_s: float = UNAVAILABLE_COOLDOWN_S,
+) -> "LocalFileSource":
+    """Create a ShardReader from explicit config or CKPT_CACHE_SOCKET default."""
+    if socket_name is not None:
+        sock = socket_name.strip()
+    elif ckpt_cache_config is not None:
+        sock = (ckpt_cache_config.socket or "").strip()
+    else:
+        sock = _env_str("CKPT_CACHE_SOCKET", DEFAULT_SOCKET).strip()
+    if not sock:
+        return LocalFileSource()
+    return CachedShardSource(
+        CkptCacheClient(
+            sock,
+            timeout_s=max(0.2, float(timeout_s)),
+            unavailable_cooldown_s=max(0.0, float(unavailable_cooldown_s)),
+        )
+    )
 
 
 def _resolve_st_dtype(name: str) -> torch.dtype:
@@ -134,6 +134,7 @@ def _noop(*_a: Any, **_kw: Any) -> Any:
 class LocalFileSource:
     """Default no-op ShardReader; `--ckpt_cache_socket=""` falls straight through."""
 
+    is_cache_backed = staticmethod(lambda: False)
     is_available = staticmethod(lambda: False)
     read_file_meta_offsets = get_tensor_shape = get_tensor_type = _noop
     load_tensor = load_tensor_slice = load_file_tensors = iter_safetensors = _noop
@@ -226,6 +227,9 @@ class CachedShardSource(LocalFileSource):
         self._client = client
         self._lock = threading.Lock()
         self._open_shards: Dict[str, _OpenShard] = {}
+
+    def is_cache_backed(self) -> bool:
+        return True
 
     def is_available(self) -> bool:
         return self._client.probe()

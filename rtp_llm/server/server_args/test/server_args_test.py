@@ -3456,38 +3456,26 @@ class CkptCacheArgsTest(TestCase):
         self.assertTrue(override.enable)
         self.assertEqual(override.socket, "cli_sock")
 
-    def test_to_string_and_setup_args_configure_reader(self):
-        from rtp_llm.resident_weights.ckpt_reader import (
-            CachedShardSource,
-            LocalFileSource,
-            configure_ckpt_cache,
-            get_shard_reader,
-            is_ckpt_cache_enabled,
-        )
-        from rtp_llm.server.server_args.server_args import setup_args
+    def test_to_string_and_config_creates_reader(self):
+        from rtp_llm.resident_weights.ckpt_reader import create_shard_reader
 
         load_cfg = self.parse_load_config(["--ckpt_cache_socket", "s1"], {})
         text = load_cfg.to_string()
         self.assertIn("ckpt_cache_socket: s1", text)
+        enabled_reader = create_shard_reader(load_cfg.ckpt_cache_config)
+        self.assertTrue(enabled_reader.is_cache_backed())
+        enabled_reader.close_all()
 
-        try:
-            with patch.dict(os.environ, {}, clear=True):
-                setup_args(["--ckpt_cache_socket", "ut_sock"])
-                self.assertTrue(is_ckpt_cache_enabled())
-                self.assertIsInstance(get_shard_reader(), CachedShardSource)
-                self.assertEqual(os.environ["CKPT_CACHE_SOCKET"], "ut_sock")
+        disabled_cfg = self.parse_load_config(["--ckpt_cache_socket", ""], {})
+        disabled_reader = create_shard_reader(disabled_cfg.ckpt_cache_config)
+        self.assertFalse(disabled_reader.is_cache_backed())
+        disabled_reader.close_all()
 
-            with patch.dict(os.environ, {}, clear=True):
-                setup_args(["--ckpt_cache_socket", ""])
-                self.assertFalse(is_ckpt_cache_enabled())
-                self.assertIsInstance(get_shard_reader(), LocalFileSource)
-
-            with patch.dict(os.environ, {}, clear=True):
-                setup_args([])
-                self.assertTrue(is_ckpt_cache_enabled())
-                self.assertIsInstance(get_shard_reader(), CachedShardSource)
-        finally:
-            configure_ckpt_cache("rtp_llm_ckpt_cache")
+        with patch.dict(os.environ, {}, clear=True):
+            default_cfg = self.parse_load_config([], {})
+            default_reader = create_shard_reader(default_cfg.ckpt_cache_config)
+            self.assertTrue(default_reader.is_cache_backed())
+            default_reader.close_all()
 
 
 if __name__ == "__main__":

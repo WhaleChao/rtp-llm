@@ -8,11 +8,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, Union
 
 import torch
-from tqdm.auto import tqdm
-
 from rtp_llm.lora.lora_file import LoraCkpt
 from rtp_llm.utils import ckpt_file_info
 from rtp_llm.utils.ckpt_file_info import CkptFileInfo, CkptMetaCache, FinetuneType
+from tqdm.auto import tqdm
 
 _LAYER_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks|layer)\.(\d+)\.")
 
@@ -73,6 +72,9 @@ class BaseDatabase:
     def ft_weight_params(self) -> Optional[Dict[str, Any]]:
         return None
 
+    def close(self) -> None:
+        pass
+
 
 class CkptDatabase(BaseDatabase):
 
@@ -87,8 +89,18 @@ class CkptDatabase(BaseDatabase):
         path: Optional[str],
         ptuning_path: Optional[str] = None,
         recycle_handles: bool = False,
+        ckpt_cache_config: Optional[Any] = None,
+        shard_reader: Optional[Any] = None,
     ) -> None:
+        from rtp_llm.resident_weights.ckpt_reader import create_shard_reader
+
         self.path: Optional[str] = path
+        self._shard_reader = (
+            shard_reader
+            if shard_reader is not None
+            else create_shard_reader(ckpt_cache_config)
+        )
+        self._owns_shard_reader = shard_reader is None
 
         if path is None:
             return
@@ -249,6 +261,7 @@ class CkptDatabase(BaseDatabase):
                 ckpt = CkptFileInfo(
                     file_name=os.path.join(path, shard_name),
                     tensor_names=tensor_names,
+                    shard_reader=self._shard_reader,
                 )
                 self.pretrain_file_list.append(ckpt)
             return hf_index
@@ -267,7 +280,9 @@ class CkptDatabase(BaseDatabase):
                 )
                 for f in value:
                     if not exclude_pattern.match(f.name):
-                        ckpt = CkptFileInfo(file_name=str(f))
+                        ckpt = CkptFileInfo(
+                            file_name=str(f), shard_reader=self._shard_reader
+                        )
                         self.pretrain_file_list.append(ckpt)
                 break
         return None
@@ -278,7 +293,9 @@ class CkptDatabase(BaseDatabase):
         for f in Path(ptuning_path).glob("pytorch_model.bin"):
             if not self._contains(f):
                 ckpt = CkptFileInfo(
-                    file_name=str(f), finetune_type=FinetuneType.ptuning
+                    file_name=str(f),
+                    finetune_type=FinetuneType.ptuning,
+                    shard_reader=self._shard_reader,
                 )
                 self.finetune_file_list.append(ckpt)
 
@@ -471,6 +488,10 @@ class CkptDatabase(BaseDatabase):
         shared_names = {name for name, keep in zip(names, needed) if keep}
         return shared_names.__contains__
 
+    def close(self) -> None:
+        if self._owns_shard_reader:
+            self._shard_reader.close_all()
+
     def fastsafetensors_weights_iterator(
         self,
         device: str,
@@ -478,24 +499,31 @@ class CkptDatabase(BaseDatabase):
         stacked_key_config: Optional[Dict[str, str]] = None,
         local_copyout_filter: Optional[Callable[[str], bool]] = None,
     ):
-        from rtp_llm.resident_weights.ckpt_reader import (
-            get_shard_reader,
-            is_ckpt_cache_enabled,
-        )
+        from rtp_llm.resident_weights.ckpt_reader import all_ranks_true
+        from rtp_llm.resident_weights.ckpt_store import stat_file_identity
 
-        if is_ckpt_cache_enabled() and self.is_safetensor:
-            reader = get_shard_reader()
-            if reader.is_available():
-                hf_weights_files = sorted(
-                    [file.file_name for file in self.pretrain_file_list]
+        if self._shard_reader.is_cache_backed():
+            target_device = device
+            if target_device == "cuda":
+                if torch.cuda.is_available():
+                    target_device = f"cuda:{torch.cuda.current_device()}"
+                else:
+                    target_device = "cuda:0"
+            hf_weights_files = sorted(
+                [file.file_name for file in self.pretrain_file_list]
+            )
+            local_ready = (
+                bool(
+                    hf_weights_files
+                    and all(
+                        f.endswith(".safetensors") and stat_file_identity(f) is not None
+                        for f in hf_weights_files
+                    )
                 )
-                target_device = device
-                if target_device == "cuda":
-                    if torch.cuda.is_available():
-                        target_device = f"cuda:{torch.cuda.current_device()}"
-                    else:
-                        target_device = "cuda:0"
-                cached_iter = reader.iter_safetensors(
+                and self._shard_reader.is_available()
+            )
+            if all_ranks_true(local_ready, target_device):
+                cached_iter = self._shard_reader.iter_safetensors(
                     hf_weights_files,
                     device=target_device,
                     local_copyout_filter=local_copyout_filter,

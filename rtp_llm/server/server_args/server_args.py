@@ -596,12 +596,6 @@ def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
         py_env_configs.load_config.loader_drop_page_cache_threshold_mb,
     )
 
-    from rtp_llm.resident_weights.ckpt_reader import configure_ckpt_cache
-
-    configure_ckpt_cache(
-        py_env_configs.load_config.ckpt_cache_config.socket,
-    )
-
     from rtp_llm.utils.fastsafetensors_config import configure_fastsafetensors
 
     configure_fastsafetensors(

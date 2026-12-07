@@ -18,13 +18,16 @@ from typing import (
 )
 
 import torch
-
 from rtp_llm.config.generate_config import GenerateConfig
 from rtp_llm.config.grammar_tokenizer_info import build_grammar_tokenizer_info_json
 from rtp_llm.config.kv_cache_config import KVCacheConfig
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.output_vocab_config import load_output_vocab_ids
-from rtp_llm.config.py_config_modules import ResidentWeightsConfig, VitConfig
+from rtp_llm.config.py_config_modules import (
+    CkptCacheConfig,
+    ResidentWeightsConfig,
+    VitConfig,
+)
 from rtp_llm.frontend.tokenizer_factory.tokenizer_factory import (
     BaseTokenizer,
     TokenizerFactory,
@@ -102,6 +105,7 @@ class BaseModel(object):
         loader_recycle_handles: bool = False,
         moe_pure_tp_preshard: bool = False,
         resident_weights_config: Optional[ResidentWeightsConfig] = None,
+        ckpt_cache_config: Optional[CkptCacheConfig] = None,
     ) -> None:
         """Initialize BaseModel with independent configuration objects.
         Args:
@@ -132,6 +136,7 @@ class BaseModel(object):
         self.resident_weights_config = (
             resident_weights_config or ResidentWeightsConfig()
         )
+        self.ckpt_cache_config = ckpt_cache_config
         self._resident_weights: Optional[ResidentWeights] = None
         self.weight = None
         self.weight_manager = None
@@ -501,6 +506,7 @@ class BaseModel(object):
         loader_recycle_handles: bool = False,
         moe_pure_tp_preshard: bool = False,
         resident_weights_config: Optional[ResidentWeightsConfig] = None,
+        ckpt_cache_config: Optional[CkptCacheConfig] = None,
         weight_alias_owner: Optional["BaseModel"] = None,
         weight_alias_names: Sequence[str] = (),
     ) -> "BaseModel":
@@ -532,6 +538,7 @@ class BaseModel(object):
             loader_recycle_handles=loader_recycle_handles,
             moe_pure_tp_preshard=moe_pure_tp_preshard,
             resident_weights_config=resident_weights_config,
+            ckpt_cache_config=ckpt_cache_config,
         )
         if weight_alias_names and weight_alias_owner is None:
             raise ValueError(
@@ -675,6 +682,7 @@ class BaseModel(object):
             self.model_config.ckpt_path,
             self.model_config.ptuning_path,
             recycle_handles=self.loader_recycle_handles,
+            ckpt_cache_config=self.ckpt_cache_config,
         )
         lora_infos = self.model_config.lora_infos
         static_lora: bool = len(lora_infos) == 1
