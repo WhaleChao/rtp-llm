@@ -1,68 +1,54 @@
 """Pure-stdlib unit, multi-NIC RDMA ABI/MR, security & 4-node chaos tests."""
 
-from contextlib import ExitStack
-import ctypes
-import fcntl
-import importlib
-import os
-import socket
-import sys
-import threading
-import time
-import types
-import unittest
+import ctypes, fcntl, importlib, os, socket, sys, threading, time, types, unittest
 from unittest.mock import patch
-
 from rtp_llm.resident_weights import ckpt_rdma, ckpt_store as cs, store
 from rtp_llm.resident_weights.test import _ckpt_test_util as tu
 
-join = os.path.join
-
 
 def _fake_redis(zs, lock):
-    class _P:
-        ops = None
-
-        def __init__(self):
-            self.ops = []
-
-        __getattr__ = lambda s, op: lambda *a: s.ops.append((op, *a))
-
-        def execute(self):
-            with lock:
-                out = []
-                for op, k, *a in self.ops:
-                    c = zs.setdefault(k, {})
-                    if op == "zadd":
-                        c.update({m: float(s) for m, s in a[0].items()})
-                        out.append(len(a[0]))
-                    elif op == "zremrangebyscore":
-                        cut = float(a[1][1:])
-                        dead = [m for m, s in c.items() if s < cut]
-                        [c.pop(m, None) for m in dead]
-                        out.append(len(dead))
-                    else:
-                        lo = float(a[0][1:]) if op == "zrangebyscore" else None
-                        out.append(
-                            True
-                            if lo is None
-                            else sorted(m for m, s in c.items() if s >= lo)
-                        )
-                return out
-
     class _R:
         from_url = classmethod(lambda c, _u, **_k: c())
-        pipeline, close = (lambda s: _P()), (lambda s: None)
+        pipeline, close = (lambda s: s), (lambda s: None)
+        __init__ = lambda s: setattr(s, "ops", [])
 
-        def zrem(self, k, *ms):
+        def _q(s, op, *a):
+            s.ops.append((op, *a))
+            return s
+
+        zadd = lambda s, k, m: s._q("zadd", k, m)
+        zremrangebyscore = lambda s, k, _a, b: s._q("rem", k, float(b[1:]))
+        expire = lambda s, k, _t: s._q("exp", k)
+        zrangebyscore = lambda s, k, a, _b: s._q("rng", k, float(a[1:]))
+
+        def zrem(s, k, *ms):
             with lock:
                 c = zs[k] if k in zs else {}
                 return sum(1 for m in ms if c.pop(m, None) is not None)
 
+        def execute(s):
+            ops, s.ops, out = s.ops, [], []
+            with lock:
+                for op, k, *a in ops:
+                    c = zs.setdefault(k, {})
+                    if op == "zadd":
+                        c.update({m: float(v) for m, v in a[0].items()})
+                        out.append(len(a[0]))
+                    elif op == "rem":
+                        [c.pop(m, None) for m in [m for m, v in c.items() if v < a[0]]]
+                        out.append(0)
+                    else:
+                        out.append(
+                            sorted(m for m, v in c.items() if v >= a[0])
+                            if op == "rng"
+                            else True
+                        )
+            return out
+
     return types.SimpleNamespace(Redis=_R)
 
 
-def _read_plan(cli, pl, owners=None) -> bytes:
+def _read_plan(cli, pl, owners=None):
     out = bytearray()
     for c in pl.chunks:
         if c.is_local:
@@ -87,10 +73,8 @@ class ProtocolPoolAndRdmaTest(tu.CkptTestBase):
         self.assertIs(type(ckpt_rdma.is_library_loaded()), bool)
         if ckpt_rdma._LIB is not None:
             self.assertIs(ckpt_rdma._LIB.ckpt_rdma_open.restype, ctypes.c_void_p)
-        self.assertIs(
-            importlib.import_module("rtp_llm.resident_weights.ckpt_store").MemfdPool,
-            cs.MemfdPool,
-        )
+        mod = importlib.import_module("rtp_llm.resident_weights.ckpt_store")
+        self.assertIs(mod.MemfdPool, cs.MemfdPool)
         c1, c2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         rfd, wfd = os.pipe()
         try:
@@ -112,19 +96,14 @@ class ProtocolPoolAndRdmaTest(tu.CkptTestBase):
             c2.close()
         ps = [cs.make_peer(f"p{i}", "127.0.0.1", 61000 + i, 9, 9, 0) for i in range(4)]
         ow = {cs.select_owner(f"k-{i}", ps, 9)["peer_id"] for i in range(64)}
-        a, b = (
-            cs.select_owner("k-10", s, 9)["peer_id"] for s in (ps, list(reversed(ps)))
-        )
+        a = cs.select_owner("k-10", ps, 9)["peer_id"]
+        b = cs.select_owner("k-10", list(reversed(ps)), 9)["peer_id"]
         self.assertEqual((len(ow), a), (4, b))
 
     def test_sealed_lru_single_flight_watermark_and_deferred_mr(self):
         high = False
-        wm = cs.MemfdPool(
-            4096,
-            0.80,
-            0.60,
-            sample_fn=lambda u: (850 if high and u > 600 else 400, 1000),
-        )
+        sfn = lambda u: (850 if high and u > 600 else 400, 1000)
+        wm = cs.MemfdPool(4096, 0.80, 0.60, sample_fn=sfn)
         try:
             for i in range(3):
                 idn = cs.stat_file_identity(self.wb(f"w{i}.bin", bytes([65 + i]) * 300))
@@ -138,13 +117,13 @@ class ProtocolPoolAndRdmaTest(tu.CkptTestBase):
         idns = [
             cs.stat_file_identity(self.wb(f"{c}.bin", c.encode() * 1024)) for c in "abc"
         ]
-        with patch.object(ckpt_rdma, "mmap_ro", lambda _f, l: 0x1000 + l), patch.object(
-            ckpt_rdma, "munmap", lambda a, l: unmap.append((a, l))
-        ), patch.object(
-            ckpt_rdma, "reg_mr", lambda c, *_a, **_k: (c + 1, 9, 100, 0)
-        ), patch.object(
-            ckpt_rdma, "dereg_mr", closed.append
-        ):
+        pm = dict(
+            mmap_ro=lambda _f, l: 0x1000 + l,
+            munmap=lambda a, l: unmap.append((a, l)),
+            reg_mr=lambda c, *_a, **_k: (c + 1, 9, 100, 0),
+            dereg_mr=closed.append,
+        )
+        with patch.multiple(ckpt_rdma, **pm):
             loads, lk, bar, res = 0, threading.Lock(), threading.Barrier(6), []
 
             def loader(p, m, s, off, ln):
@@ -154,17 +133,11 @@ class ProtocolPoolAndRdmaTest(tu.CkptTestBase):
                 time.sleep(0.03)
                 return cs.create_sealed_memfd_from_file(p, m, s, off, ln)
 
-            ths = [
-                threading.Thread(
-                    target=lambda: (
-                        bar.wait(),
-                        res.append(
-                            pool.fill_from_file("k1", *idns[0], 0, 1024, loader)
-                        ),
-                    )
-                )
-                for _ in range(6)
-            ]
+            go = lambda: (
+                bar.wait(),
+                res.append(pool.fill_from_file("k1", *idns[0], 0, 1024, loader)),
+            )
+            ths = [threading.Thread(target=go) for _ in range(6)]
             [t.start() for t in ths]
             [t.join() for t in ths]
             self.assertEqual((res, loads), ([True] * 6, 1))
@@ -173,10 +146,8 @@ class ProtocolPoolAndRdmaTest(tu.CkptTestBase):
             self.assertEqual((sz1, fcntl.fcntl(fd1, 1034) & 0xF), (1024, 0xF))
             with self.assertRaises(OSError):
                 os.write(fd1, b"X")
-            self.assertTrue(
-                pool.fill_from_file("k2", *idns[1], 0, 1024)
-                and pool.fill_from_file("k3", *idns[2], 0, 1024)
-            )
+            self.assertTrue(pool.fill_from_file("k2", *idns[1], 0, 1024))
+            self.assertTrue(pool.fill_from_file("k3", *idns[2], 0, 1024))
             self.assertIsNone(pool.dup_for_read("k1"))
             self.assertEqual((os.pread(fd1, 1024, 0), closed), (b"a" * 1024, []))
             os.close(fd1)
@@ -185,106 +156,90 @@ class ProtocolPoolAndRdmaTest(tu.CkptTestBase):
             pool.close()
 
     def test_multi_nic_4rail_striping_and_legacy_1rail_fallback(self):
-        sz = 4 << 20
-        blob = os.urandom(sz)
-        real, mt, fsz = cs.stat_file_identity(self.wb("m.safetensors", blob))
-        fk, tok, s_infs = cs.make_file_key(real, mt, fsz), "m_tok", []
+        sz, calls = 4 << 20, []
+        blob, tok, s_infs, c_infs = os.urandom(sz), "m_tok", [], []
+        fp = self.wb("m.safetensors", blob)
+        vmap = {}
         for i in range(4):
-            inf = ckpt_rdma.RdmaInfo()
-            inf.dev_name = f"mlx5_bond_{i}".encode()
-            inf.gid = (ctypes.c_uint8 * 16)(*([1] * 15 + [i + 1]))
-            s_infs.append((100 + i, inf))
-        c_infs = [(200 + i, s_infs[i][1]) for i in range(4)]
-        rmem, src, calls = bytearray(blob), bytearray(sz), []
+            si, ci = ckpt_rdma.RdmaInfo(), ckpt_rdma.RdmaInfo()
+            sd, cd = f"mlx5_{10 + i}".encode(), f"mlx5_{20 + i}".encode()
+            si.dev_name, ci.dev_name = sd, cd
+            si.gid = (ctypes.c_uint8 * 16)(*([1] * 15 + [i + 1]))
+            ci.gid = (ctypes.c_uint8 * 16)(*([2] * 15 + [i + 1]))
+            s_infs.append((100 + i, si))
+            c_infs.append((200 + i, ci))
+            vmap[cd.decode()] = f"eth{i}"
+            vmap[sd.decode()] = f"eth{(i + 2) % 4}"
+        rmem, src = bytearray(blob), bytearray(sz)
         rb = ctypes.addressof((ctypes.c_char * sz).from_buffer(rmem))
         la = ctypes.addressof((ctypes.c_char * sz).from_buffer(src))
         lks = {cp: 500 + cp for cp, _ in c_infs}
-        fqpc = lambda cp, inf: (
-            9000 + cp,
-            {
-                "qpn": cp,
-                "psn": 1,
-                "lid": 0,
-                "gid": inf.gid_hex,
-                "mtu": 3,
-                "dev": inf.device_name,
-            },
+        fmul = lambda ops, _t: (
+            calls.append(list(ops)),
+            [ctypes.memmove(d, ctypes.c_void_p(r), n) for _, d, _, r, _, n in ops],
         )
-
-        def fmul(ops, _t):
-            calls.append(list(ops))
-            [ctypes.memmove(d, ctypes.c_void_p(r), n) for _, d, _, r, _, n in ops]
-
         nop = lambda *_: None
-        pm = {
-            "open_ctxs": lambda s="", **_: c_infs if not s else [c_infs[0]],
-            "close_ctx": nop,
-            "mmap_ro": lambda *_: rb,
-            "munmap": nop,
-            "reg_mr": lambda c, *_a, **_k: (300 + c, 11, 700 + c, 0),
-            "dereg_mr": nop,
-            "qp_create": fqpc,
-            "qp_connect": nop,
-            "qp_destroy": nop,
-            "qp_read": lambda q, d, lk, r, rk, n, t: fmul([(q, d, lk, r, rk, n)], t),
-            "qp_read_multi": fmul,
-        }
-        with ExitStack() as es:
-            [es.enter_context(patch.object(ckpt_rdma, k, fn)) for k, fn in pm.items()]
-            kw = dict(auth_token=tok, allowed_roots=(self.tmpdir,), transport="rdma")
-            try:
-                srv = tu.make_daemon(tu.unique_socket("mn"), **kw)
-                srv.start()
-                self.daemons.append(srv)
-                cli = cs.CkptCacheClient(
-                    tu.unique_socket("mc"), 5.0, True, auth_token=tok
-                )
-                ref = cs.ChunkRef(
-                    f"{fk}:0", 0, fsz, host="127.0.0.1", port=srv.bound_port
-                )
-                pl, got, mv = (
-                    cs.ShardPlan(fk, real, mt, fsz, [ref]),
-                    bytearray(),
-                    memoryview(src),
-                )
-                ok = cli.read_remote_range_rdma(
-                    ref,
-                    pl,
-                    0,
-                    sz,
-                    lambda: (la, lks, mv),
-                    lambda b, _d, n: got.extend(src[b : b + n]),
-                )
-                self.assertTrue(ok and bytes(got) == blob)
-                self.assertEqual(
-                    (len(calls), len(calls[0]), len({x[0] for x in calls[0]})),
-                    (1, 4, 4),
-                )
-                cli.release_shard_leases(pl)
-                cli.close()
-                srv1 = tu.make_daemon(tu.unique_socket("mn1"), **kw)
-                with patch.object(ckpt_rdma, "open_ctxs", return_value=[s_infs[0]]):
-                    srv1.start()
-                self.daemons.append(srv1)
-                c1 = cs.CkptCacheClient(
-                    tu.unique_socket("mo"), 5.0, True, auth_token=tok
-                )
-                r1 = cs.ChunkRef(
-                    f"{fk}:0", 0, fsz, host="127.0.0.1", port=srv1.bound_port
-                )
-                pl1 = cs.ShardPlan(fk, real, mt, fsz, [r1])
-                g1, lk0 = bytearray(), lks[c_infs[0][0]]
-                cb1 = lambda b, _d, n: g1.extend(src[b : b + n])
-                ok1 = c1.read_remote_range_rdma(
-                    r1, pl1, 0, sz, lambda: (la, lk0, mv), cb1
-                )
-                self.assertTrue(ok1 and bytes(g1) == blob)
-                c1.release_shard_leases(pl1)
-                c1.close()
-                pl1.close()
-                pl.close()
-            finally:
-                tu.stop_daemons(self.daemons)
+        pm = dict(
+            close_ctx=nop,
+            mmap_ro=lambda *_: rb,
+            munmap=nop,
+            reg_mr=lambda c, *_a, **_k: (300 + c, 11, 700 + c, 0),
+            dereg_mr=nop,
+            rail_key=lambda inf: vmap[inf.device_name],
+            qp_create=lambda cp, inf: (
+                9000 + cp,
+                {
+                    "qpn": cp,
+                    "psn": 1,
+                    "lid": 0,
+                    "gid": inf.gid_hex,
+                    "mtu": 3,
+                    "dev": vmap[inf.device_name],
+                },
+            ),
+            qp_connect=nop,
+            qp_destroy=nop,
+            qp_read=lambda q, d, lk, r, rk, n, t: fmul([(q, d, lk, r, rk, n)], t),
+            qp_read_multi=fmul,
+        )
+        with patch.multiple(ckpt_rdma, **pm):
+            for idx, (sc, cl, lk) in enumerate(
+                ((s_infs, c_infs, lks), ([s_infs[0]], [c_infs[0]], lks[c_infs[0][0]]))
+            ):
+                calls.clear()
+                with patch.object(ckpt_rdma, "open_ctxs", side_effect=[sc, cl]):
+                    srv = tu.make_daemon(
+                        tu.unique_socket(f"mn{idx}"),
+                        auth_token=tok,
+                        allowed_roots=(self.tmpdir,),
+                        transport="rdma",
+                    )
+                    srv.start()
+                    self.daemons.append(srv)
+                    cli = cs.CkptCacheClient(
+                        tu.unique_socket(f"mc{idx}"), 5.0, True, auth_token=tok
+                    )
+                    _fk, ref, pl = tu.make_remote_plan(fp, "127.0.0.1", srv.bound_port)
+                    got, mv = bytearray(), memoryview(src)
+                    cb = lambda b, _d, n: got.extend(src[b : b + n])
+                    ok = cli.read_remote_range_rdma(
+                        ref, pl, 0, sz, lambda: (la, lk, mv), cb
+                    )
+                    self.assertTrue(ok and bytes(got) == blob)
+                    if idx == 0:
+                        self.assertEqual(
+                            (len(calls), len(calls[0]), len({x[0] for x in calls[0]})),
+                            (1, 4, 4),
+                        )
+                        self.assertEqual(
+                            {(q, rk) for q, _, _, _, rk, _ in calls[0]},
+                            {(9200, 802), (9201, 803), (9202, 800), (9203, 801)},
+                        )
+                    cli.release_shard_leases(pl)
+                    cli.close()
+                    pl.close()
+                    srv.stop()
+                    self.daemons.remove(srv)
 
 
 class DistributedClusterTest(tu.CkptTestBase):
@@ -315,8 +270,7 @@ class DistributedClusterTest(tu.CkptTestBase):
         tsrv.start()
         self.daemons.append(tsrv)
         rcli, p0 = cs.CkptCacheClient(socks[0], 5.0, True, auth_token=tok), blobs[0][0]
-        fr = cs.ChunkRef("missing", 0, 16, host="127.0.0.1", port=tsrv.bound_port)
-        fpl = cs.ShardPlan("fk", p0, *cs.stat_file_identity(p0)[1:], [fr])
+        _fk, fr, fpl = tu.make_remote_plan(p0, "127.0.0.1", tsrv.bound_port)
         self.assertFalse(
             rcli.read_remote_range_rdma(
                 fr, fpl, 0, 16, lambda: (0, 0, memoryview(b"")), lambda *_: 0
@@ -333,7 +287,6 @@ class DistributedClusterTest(tu.CkptTestBase):
         ps_s = [",".join(f"127.0.0.1:{n.bound_port}" for n in nodes)]
         re = tu.make_daemon(
             socks[2],
-            advertise_host="127.0.0.1",
             auth_token=tok,
             listen_port=vp,
             allowed_roots=(self.tmpdir,),
@@ -391,12 +344,14 @@ class DistributedClusterTest(tu.CkptTestBase):
         self.assertEqual(
             (loc.bound_port, loc._tcp_sock, loc._listen_host), (0, None, "127.0.0.1")
         )
-        rd, od = join(self.tmpdir, "allowed"), join(self.tmpdir, "outside")
+        rd, od = os.path.join(self.tmpdir, "allowed"), os.path.join(
+            self.tmpdir, "outside"
+        )
         os.makedirs(rd)
         os.makedirs(od)
         gd = os.urandom(64 * 1024)
         gp, tp = self.wb("allowed/good.safetensors", gd), self.wb("allowed/s.txt", b"s")
-        ep, sp = self.wb("outside/evil.safetensors", b"evil"), join(
+        ep, sp = self.wb("outside/evil.safetensors", b"evil"), os.path.join(
             rd, "escape.safetensors"
         )
         os.symlink(ep, sp)
@@ -424,26 +379,27 @@ class DistributedClusterTest(tu.CkptTestBase):
             "auth_nonce": "s",
         }
         stale["auth"] = cs._frame_mac(stale, tok)
-        bp = cs._sign_frame({"op": "HEARTBEAT", "peer": {}}, tok)
-        bp["protocol"] = 999
+        bp = {**cs._sign_frame({"op": "HEARTBEAT", "peer": {}}, tok), "protocol": 999}
         for req, ct in (
             ({"op": "GET_RANGE", "path": gp}, ""),
             ({"op": "HEARTBEAT", "peer": {}}, "bad"),
             (bp, ""),
             (stale, ""),
         ):
-            self.assertEqual(tcall(req, ct)["error"], "unauthorized")
-        for pid, h, port in (
+            with self.subTest(op=req["op"], tok=ct):
+                self.assertEqual(tcall(req, ct)["error"], "unauthorized")
+        for pid, h, pt in (
             ("127.0.0.1:61999", "127.0.0.1", 61999),
             ("10.9.9.9:61239", "10.9.9.9", 61239),
             ("127.0.0.1:69999", "127.0.0.1", 61239),
         ):
-            self.assertEqual(
-                tcall({"op": "HEARTBEAT", "peer": tu.peer_dict(h, port, pid)}, tok)[
-                    "error"
-                ],
-                "peer_not_allowed",
-            )
+            with self.subTest(pid=pid):
+                self.assertEqual(
+                    tcall({"op": "HEARTBEAT", "peer": tu.peer_dict(h, pt, pid)}, tok)[
+                        "error"
+                    ],
+                    "peer_not_allowed",
+                )
         self.assertEqual(
             tcall({"op": "HEARTBEAT", "peer": tu.peer_dict("127.0.0.1", 61239)}, tok)[
                 "status"
@@ -457,27 +413,25 @@ class DistributedClusterTest(tu.CkptTestBase):
             for i in range(cs._MAX_LIVE_PEERS + 10)
         ]
         self.assertEqual(len(srv._live_peers), cs._MAX_LIVE_PEERS)
-        for bad in (join(rd, "..", "outside", "evil.safetensors"), sp, ep, tp):
-            req = {
-                "op": "GET_RANGE",
-                "path": bad,
-                "chunk_index": 0,
-                "rel_offset": 0,
-                "length": 4,
-            }
-            self.assertEqual(tcall(req, tok)["status"], "BYPASS")
-            self.assertIsNone(
-                cs.CkptCacheClient(srv._socket_name, 2.0).lookup_shard(bad)
-            )
-        idn = cs.stat_file_identity(gp)
-        fk = cs.make_file_key(*idn)
-        pl = cs.ShardPlan(
-            fk,
-            gp,
-            idn[1],
-            idn[2],
-            [cs.ChunkRef(f"{fk}:0", 0, len(gd), host="127.0.0.1", port=srv.bound_port)],
-        )
+        for bad in (os.path.join(rd, "..", "outside", "evil.safetensors"), sp, ep, tp):
+            with self.subTest(bad=bad):
+                self.assertEqual(
+                    tcall(
+                        {
+                            "op": "GET_RANGE",
+                            "path": bad,
+                            "chunk_index": 0,
+                            "rel_offset": 0,
+                            "length": 4,
+                        },
+                        tok,
+                    )["status"],
+                    "BYPASS",
+                )
+                self.assertIsNone(
+                    cs.CkptCacheClient(srv._socket_name, 2.0).lookup_shard(bad)
+                )
+        _fk, _ref, pl = tu.make_remote_plan(gp, "127.0.0.1", srv.bound_port)
         self.assertEqual(
             _read_plan(
                 cs.CkptCacheClient(tu.unique_socket("sc"), 2.0, False, auth_token=tok),
@@ -485,6 +439,15 @@ class DistributedClusterTest(tu.CkptTestBase):
             ),
             gd,
         )
+        ucli = cs.CkptCacheClient(srv._socket_name, 2.0, unavailable_cooldown_s=5.0)
+        with patch(
+            "rtp_llm.resident_weights.store._peer_uid", return_value=os.getuid() + 1
+        ):
+            with self.assertLogs(level="WARNING") as ul:
+                self.assertEqual(
+                    (ucli.lookup_shard(gp), ucli.lookup_shard(gp)), (None, None)
+                )
+            self.assertTrue(len(ul.output) == 1 and "peer UID differs" in ul.output[0])
 
     def test_cooldown_protocol_mismatch_and_timeout_fallback(self):
         sock, p = tu.unique_socket("unavail"), self.wb("w.safetensors", b"hello-ckpt")

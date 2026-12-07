@@ -1,14 +1,6 @@
 """Real-hardware RDMA multi-NIC & CUDA streaming, deferred MR, TCP & speed."""
 
-import ctypes
-import gc
-import mmap
-import os
-import secrets
-import threading
-import time
-import unittest
-
+import ctypes, gc, mmap, os, secrets, threading, time, unittest
 import torch
 from rtp_llm.resident_weights import ckpt_rdma, ckpt_store as cs, store
 from rtp_llm.resident_weights.ckpt_reader import CachedShardSource, create_shard_reader
@@ -20,19 +12,19 @@ _QWEN25_PATH = "/mnt/nas1/hf/Qwen2.5-0.5B-Instruct"
 
 
 class CkptCacheGpuTest(tu.CkptTestBase):
-    def setUp(self) -> None:
+    def setUp(self):
         self.assertTrue(torch.cuda.is_available(), "CUDA GPU is required")
         super().setUp()
         cfi._FILE_META_CACHE.clear()
         db_mod._INDEX_CACHE.clear()
         torch.cuda.empty_cache()
 
-    def tearDown(self) -> None:
+    def tearDown(self):
         super().tearDown()
         gc.collect()
         torch.cuda.empty_cache()
 
-    def _vram_ok(self, alloc0: int) -> None:
+    def _vram_ok(self, alloc0):
         gc.collect()
         torch.cuda.empty_cache()
         self.assertEqual(torch.cuda.memory_allocated(), alloc0)
@@ -45,7 +37,6 @@ class CkptCacheGpuTest(tu.CkptTestBase):
         devs, mtu = [i.device_name for _, i in ctxs], ctxs[0][1].active_mtu
         print(f"[ckpt_rdma] devs={devs} mtu={mtu} mem={ht>>30}/{ha>>30}G", flush=True)
         [ckpt_rdma.close_ctx(p) for p, _ in ctxs]
-
         cdir = os.path.join(self.tmpdir, "syn")
         ts, files = tu.build_torch_sample_shards(cdir, (4096, 5120))
         moe = ts["layers.0.moe.w"]
@@ -92,10 +83,10 @@ class CkptCacheGpuTest(tu.CkptTestBase):
             (99, tu.unique_socket("d"), (), True),
         )
         ths = [threading.Thread(target=run_rank, args=a, daemon=True) for a in args]
-        [th.start() for th in ths]
-        for th in ths:
-            th.join(60.0)
-            self.assertFalse(th.is_alive())
+        [t.start() for t in ths]
+        for t in ths:
+            t.join(60.0)
+            self.assertFalse(t.is_alive())
         self.assertEqual(errs, [])
         for r, exps in ((0, (0, 1)), (1, (2, 3))):
             self.assertEqual(
@@ -111,14 +102,15 @@ class CkptCacheGpuTest(tu.CkptTestBase):
             st["rdma_hits"] > 0 and st["rdma_bytes"] > 0 and st["remote_hits"] == 0
         )
         self._vram_ok(alloc0)
-
         db_sr = create_shard_reader(socket_name=socks[0], timeout_s=10.0)
         nodes[2].stop()
         time.sleep(0.2)
         db = CkptDatabase(cdir, shard_reader=db_sr)
         try:
-            got = dict(db.fastsafetensors_weights_iterator("cuda:0", False))["embed"]
-            self.assertEqual(tu.tensor_sig(got), dense["embed"])
+            sig = tu.tensor_sig(
+                dict(db.fastsafetensors_weights_iterator("cuda:0", False))["embed"]
+            )
+            self.assertEqual(sig, dense["embed"])
         finally:
             db.close()
             db_sr.close_all()
@@ -128,14 +120,14 @@ class CkptCacheGpuTest(tu.CkptTestBase):
         d0, d1 = os.urandom(2 << 20), os.urandom(2 << 20)
         p0, p1 = self.wb("c0.safetensors", d0), self.wb("c1.safetensors", d1)
         tok = secrets.token_hex(16)
-        skw = dict(
+        srv = tu.make_daemon(
+            tu.unique_socket("ev"),
             auth_token=tok,
             allowed_roots=(self.tmpdir,),
             transport="rdma",
             max_cache_bytes=2 << 20,
             high_watermark=0.98,
         )
-        srv = tu.make_daemon(tu.unique_socket("ev"), **skw)
         srv.start()
         self.daemons.append(srv)
         cli = cs.CkptCacheClient(
@@ -148,13 +140,7 @@ class CkptCacheGpuTest(tu.CkptTestBase):
         )
         self.assertGreater(mr_ptr, 0)
         try:
-            r0 = os.path.realpath(p0)
-            st0 = os.stat(r0)
-            fk0 = cs.make_file_key(r0, st0.st_mtime_ns, st0.st_size)
-            ref0 = cs.ChunkRef(
-                f"{fk0}:0", 0, len(d0), host="127.0.0.1", port=srv.bound_port
-            )
-            pl0 = cs.ShardPlan(fk0, r0, st0.st_mtime_ns, st0.st_size, [ref0])
+            _fk, ref0, pl0 = tu.make_remote_plan(p0, "127.0.0.1", srv.bound_port)
             o0, o1 = bytearray(), bytearray()
             acq = lambda: (addr, lk, memoryview(buf))
             self.assertTrue(
@@ -200,8 +186,7 @@ class CkptCacheGpuTest(tu.CkptTestBase):
         def run_load(sr):
             cfi._FILE_META_CACHE.clear()
             db_mod._INDEX_CACHE.clear()
-            t0 = time.perf_counter()
-            db = CkptDatabase(_QWEN25_PATH, shard_reader=sr)
+            t0, db = time.perf_counter(), CkptDatabase(_QWEN25_PATH, shard_reader=sr)
             try:
                 sigs = {
                     k: tu.tensor_sig(t)
@@ -216,14 +201,29 @@ class CkptCacheGpuTest(tu.CkptTestBase):
         nas_ms, base = run_load(create_shard_reader(socket_name=""))
         res = {}
         for mode in ("tcp", "rdma"):
-            socks, nodes = self.c4(
+            opts = dict(
                 transport=mode,
                 high_watermark=0.98,
                 low_watermark=0.85,
                 max_cache_bytes=1 << 30,
                 prefix=f"q{mode}",
             )
-            sr = create_shard_reader(socket_name=socks[0], timeout_s=15.0)
+            socks, nodes = self.c4(**opts)
+            mf = os.path.join(_QWEN25_PATH, "model.safetensors")
+            ident = cs.stat_file_identity(mf)
+            own = (
+                cs.select_owner(
+                    f"{cs.make_file_key(*ident)}:0",
+                    nodes[0]._active_ring(True),
+                    ident[2],
+                )
+                if ident
+                else None
+            )
+            use_sock = (
+                socks[1] if (own and own["peer_id"] == nodes[0].peer_id) else socks[0]
+            )
+            sr = create_shard_reader(socket_name=use_sock, timeout_s=15.0)
             try:
                 cms, csig = run_load(sr)
                 wms, wsig = run_load(sr)

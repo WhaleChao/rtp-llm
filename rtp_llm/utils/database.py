@@ -95,12 +95,12 @@ class CkptDatabase(BaseDatabase):
         from rtp_llm.resident_weights.ckpt_reader import create_shard_reader
 
         self.path: Optional[str] = path
+        self._owns_shard_reader = shard_reader is None
         self._shard_reader = (
             shard_reader
-            if shard_reader is not None
+            if not self._owns_shard_reader
             else create_shard_reader(ckpt_cache_config)
         )
-        self._owns_shard_reader = shard_reader is None
 
         if path is None:
             return
@@ -502,23 +502,16 @@ class CkptDatabase(BaseDatabase):
         if self._shard_reader.is_cache_backed():
             from rtp_llm.resident_weights.ckpt_store import stat_file_identity
 
-            hf_weights_files = sorted(f.file_name for f in self.pretrain_file_list)
-            if hf_weights_files and all(
+            files = sorted(f.file_name for f in self.pretrain_file_list)
+            if files and all(
                 f.endswith(".safetensors") and stat_file_identity(f) is not None
-                for f in hf_weights_files
+                for f in files
             ):
+                dev = device
                 if device == "cuda":
-                    idx = (
-                        torch.cuda.current_device() if torch.cuda.is_available() else 0
-                    )
-                    target_device = f"cuda:{idx}"
-                else:
-                    target_device = device
+                    dev = f"cuda:{torch.cuda.current_device() if torch.cuda.is_available() else 0}"
                 return self._shard_reader.iter_safetensors(
-                    hf_weights_files,
-                    target_device,
-                    local_copyout_filter,
-                    stacked_key_config,
+                    files, dev, local_copyout_filter, stacked_key_config
                 )
 
         if os.environ.get("FASTSAFETENSORS_NOGDS", "0") == "1":

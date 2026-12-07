@@ -3409,33 +3409,39 @@ class ResidentWeightsArgsTest(TestCase):
 class CkptCacheArgsTest(TestCase):
     """--ckpt_cache_socket binds to LoadConfig.ckpt_cache_config cleanly."""
 
-    def _parse(self, args, env):
+    def test_ckpt_cache_socket_defaults_precedence_and_reader(self):
         from rtp_llm.config.py_config_modules import PyEnvConfigs
+        from rtp_llm.resident_weights.ckpt_reader import create_shard_reader
         from rtp_llm.server.server_args.load_group_args import init_load_group_args
         from rtp_llm.server.server_args.server_args import EnvArgumentParser
 
-        cfgs = PyEnvConfigs()
-        parser = EnvArgumentParser()
-        parser.set_root_config(cfgs)
-        init_load_group_args(parser, cfgs.load_config, cfgs.model_args)
-        with patch.dict(os.environ, env, clear=True):
-            parser.parse_args(args)
-        return cfgs.load_config
+        def parse(args, env):
+            cfgs, p = PyEnvConfigs(), EnvArgumentParser()
+            p.set_root_config(cfgs)
+            init_load_group_args(p, cfgs.load_config, cfgs.model_args)
+            with patch.dict(os.environ, env, clear=True):
+                p.parse_args(args)
+            return cfgs.load_config
 
-    def test_ckpt_cache_socket_defaults_precedence_and_reader(self):
-        from rtp_llm.resident_weights.ckpt_reader import create_shard_reader
-
-        dflt = self._parse([], {}).ckpt_cache_config
-        self.assertEqual((dflt.enable, dflt.socket), (True, "rtp_llm_ckpt_cache"))
-        self.assertTrue(create_shard_reader(dflt).is_cache_backed())
-        env_cfg = self._parse([], {"CKPT_CACHE_SOCKET": "env_sock"}).ckpt_cache_config
-        self.assertEqual((env_cfg.enable, env_cfg.socket), (True, "env_sock"))
-        cli_cfg = self._parse(["--ckpt_cache_socket", "cli_sock"], {"CKPT_CACHE_SOCKET": "env_sock"}).ckpt_cache_config
-        self.assertEqual((cli_cfg.enable, cli_cfg.socket), (True, "cli_sock"))
-        off = self._parse(["--ckpt_cache_socket", ""], {})
-        self.assertEqual((off.ckpt_cache_config.enable, off.ckpt_cache_config.socket), (False, ""))
-        self.assertFalse(create_shard_reader(off.ckpt_cache_config).is_cache_backed())
-        self.assertIn("ckpt_cache_socket: s1", self._parse(["--ckpt_cache_socket", "s1"], {}).to_string())
+        cases = (
+            ([], {}, True, "rtp_llm_ckpt_cache"),
+            ([], {"CKPT_CACHE_SOCKET": "env_sock"}, True, "env_sock"),
+            (
+                ["--ckpt_cache_socket", "cli_sock"],
+                {"CKPT_CACHE_SOCKET": "env_sock"},
+                True,
+                "cli_sock",
+            ),
+            (["--ckpt_cache_socket", ""], {}, False, ""),
+        )
+        for args, env, en, s in cases:
+            cfg = parse(args, env).ckpt_cache_config
+            self.assertEqual((cfg.enable, cfg.socket), (en, s))
+            self.assertEqual(create_shard_reader(cfg).is_cache_backed(), en)
+        self.assertIn(
+            "ckpt_cache_socket: s1",
+            parse(["--ckpt_cache_socket", "s1"], {}).to_string(),
+        )
 
 
 if __name__ == "__main__":
