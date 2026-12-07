@@ -894,52 +894,28 @@ class SparseOffloadRuntimeTest(_CudaStreamTestCase):
                 )
         self.assert_padding(allocations)
 
-    def test_paced_fetch_plan_signature_and_env_override(self):
+    def test_paced_fetch_plan_signature(self):
         base, _, _ = self.make_runtime(layers=2, planes=((torch.uint8, 16, 0),))
         storages = {(layer, "default"): base.storages[layer] for layer in range(2)}
         descs = offload_descs({0: (0, 1)}, "default")
         cache = SimpleNamespace(
             get_offload_storage=lambda layer, tag: storages[(layer, tag)]
         )
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH", None)
-            sig_off = offload_plan_signature(cache, descs, paced_fetch=False)
-            sig_on = offload_plan_signature(cache, descs, paced_fetch=True)
-            self.assertNotEqual(sig_off, sig_on)
-            plans_off = build_offload_plans(cache, descs, paced_fetch=False)
-            plans_on = build_offload_plans(cache, descs, paced_fetch=True)
-            self.assertFalse(plans_off[0, "default"].runtime.paced_fetch)
-            self.assertEqual(
-                plans_off[0, "default"].runtime.layout.max_fetch_ctas,
-                DEFAULT_MAX_FETCH_CTAS,
-            )
-            self.assertTrue(plans_on[0, "default"].runtime.paced_fetch)
-            self.assertEqual(
-                plans_on[0, "default"].runtime.layout.max_fetch_ctas,
-                PACED_MAX_FETCH_CTAS,
-            )
-        with patch.dict(
-            os.environ, {"RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH": "0"}, clear=False
-        ):
-            plans = build_offload_plans(cache, descs, paced_fetch=True)
-            self.assertFalse(plans[0, "default"].runtime.paced_fetch)
-        with patch.dict(
-            os.environ, {"RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH": "1"}, clear=False
-        ):
-            plans = build_offload_plans(cache, descs, paced_fetch=False)
-            self.assertTrue(plans[0, "default"].runtime.paced_fetch)
-        with patch.dict(
-            os.environ, {"RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH": "auto"}, clear=False
-        ):
-            plans = build_offload_plans(cache, descs, paced_fetch=True)
-            self.assertTrue(plans[0, "default"].runtime.paced_fetch)
-            plans = build_offload_plans(cache, descs, paced_fetch=False)
-            self.assertFalse(plans[0, "default"].runtime.paced_fetch)
-        with patch.dict(
-            os.environ, {"RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH": "invalid"}, clear=False
-        ):
-            with self.assertRaisesRegex(ValueError, "RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH"):
-                build_offload_plans(cache, descs, paced_fetch=False)
+        sig_off = offload_plan_signature(cache, descs, paced_fetch=False)
+        sig_on = offload_plan_signature(cache, descs, paced_fetch=True)
+        self.assertNotEqual(sig_off, sig_on)
+        plans_off = build_offload_plans(cache, descs, paced_fetch=False)
+        plans_on = build_offload_plans(cache, descs, paced_fetch=True)
+        self.assertFalse(plans_off[0, "default"].runtime.paced_fetch)
+        self.assertEqual(
+            plans_off[0, "default"].runtime.layout.max_fetch_ctas,
+            DEFAULT_MAX_FETCH_CTAS,
+        )
+        self.assertTrue(plans_on[0, "default"].runtime.paced_fetch)
+        self.assertEqual(
+            plans_on[0, "default"].runtime.layout.max_fetch_ctas,
+            PACED_MAX_FETCH_CTAS,
+        )
         # P2-03: LRU policy guards per-request quota against CTA SMEM overflow.
         with self.assertRaisesRegex(ValueError, "sparse_kv_offload_policy='lru'"):
             self.make_runtime(capacity=16384, requests=1, policy="lru")

@@ -73,7 +73,7 @@ class SparseKVOffloadModelTest(unittest.TestCase):
         session.trust_env = False
         self.addCleanup(session.close)
 
-        def manager(role, args, label, test_hbm_blocks=0):
+        def manager(role, args, label):
             env_args = {
                 "LOAD_PYTHON_MODEL": "1",
                 "FT_SERVER_TEST": "1",
@@ -86,10 +86,6 @@ class SparseKVOffloadModelTest(unittest.TestCase):
                 "REMOTE_SERVER_PORT": ports[1 - role],
                 "MODEL_SERVICE_CONFIG": route.model_dump_json(),
             }
-            if test_hbm_blocks > 0:
-                env_args["RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS"] = str(
-                    test_hbm_blocks
-                )
             result = MagaServerManager(
                 env_args=env_args,
                 device_ids=devices[role * role_size : (role + 1) * role_size],
@@ -126,8 +122,8 @@ class SparseKVOffloadModelTest(unittest.TestCase):
             if fp8:
                 args += " --moe_strategy fp8_per_block_no_dp_masked"
             if offload:
-                args += " --enable_sparse_kv_offload 1 --sparse_kv_offload_host_mb_per_rank 32"
-            decode = manager(1, args, label, test_hbm_blocks=2 if offload else 0)
+                args += " --enable_sparse_kv_offload 1 --sparse_kv_offload_host_mb_per_rank 64 --test_block_num 48"
+            decode = manager(1, args, label)
             try:
                 servers = [decode] if baseline is not None else [prefill, decode]
                 with ThreadPoolExecutor(max_workers=2) as executor:

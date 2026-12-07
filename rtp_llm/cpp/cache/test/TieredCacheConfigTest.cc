@@ -94,24 +94,16 @@ TEST(TieredCacheConfigTest, SupportsOver4GiBHostCapacityWithout32BitWrap) {
 }
 
 TEST(TieredCacheConfigTest, TwoHbmBlocksIncludeSentinel) {
-    auto b            = budget();
-    b.test_hbm_blocks = 1;
+    auto b       = budget();
+    b.max_blocks = 1;
     EXPECT_THROW(solveTieredCacheCapacity(b), std::invalid_argument);
-    b.test_hbm_blocks = 0;
-    b.gpu_bytes       = 303;
+    b.max_blocks = 100;
+    b.gpu_bytes  = 303;
     EXPECT_THROW(solveTieredCacheCapacity(b), std::invalid_argument);
     b.gpu_bytes            = 304;
     const auto [hbm, host] = solveTieredCacheCapacity(b);
     EXPECT_EQ(hbm, 2u);
     EXPECT_EQ(host, 0u);
-}
-
-TEST(TieredCacheConfigTest, TestHbmOverrideIsExact) {
-    auto b                 = budget();
-    b.test_hbm_blocks      = 3;
-    const auto [hbm, host] = solveTieredCacheCapacity(b);
-    EXPECT_EQ(hbm, 3u);
-    EXPECT_EQ(host, 10u);
 }
 
 TEST(TieredCacheConfigTest, CountsAndProductsDoNotOverflow) {

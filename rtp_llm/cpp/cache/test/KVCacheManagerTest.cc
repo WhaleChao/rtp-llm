@@ -4036,7 +4036,6 @@ TEST_F(KVCacheManagerTest, AllocationWaitBackoffBoundsRepeatedPrefixRollback) {
 }
 
 TEST_F(KVCacheManagerTest, OffloadCapacityChargesEveryPhysicalOwner) {
-    autil::EnvGuard test_hbm_guard("RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS", "2");
     auto            config =
         makeSingleGroupCacheConfig(makeResolvedMlaSpec(TYPE_BF16, 16, 8, 4, "default"), CacheGroupType::FULL, 2, 6);
     auto policy    = config.group("default").policy;
@@ -4059,7 +4058,6 @@ TEST_F(KVCacheManagerTest, OffloadCapacityChargesEveryPhysicalOwner) {
 }
 
 TEST_F(KVCacheManagerTest, DisabledOffloadKeepsLegacyCapacityAndNoTieredStorage) {
-    autil::EnvGuard test_hbm_guard("RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS", "2");
     auto            config =
         makeSingleGroupCacheConfig(makeResolvedMlaSpec(TYPE_BF16, 16, 8, 4, "default"), CacheGroupType::FULL, 2, 6);
     KVCacheConfig options;
@@ -4073,7 +4071,6 @@ TEST_F(KVCacheManagerTest, DisabledOffloadKeepsLegacyCapacityAndNoTieredStorage)
 }
 
 TEST_F(KVCacheManagerTest, OffloadCapacityChargesSharedRuntimeOnceButKeepsBothStorages) {
-    autil::EnvGuard test_hbm_guard("RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS", "2");
     ModelConfig     model;
     model.num_layers                   = 2;
     model.data_type                    = TYPE_BF16;
@@ -4108,7 +4105,6 @@ TEST_F(KVCacheManagerTest, OffloadCapacityChargesSharedRuntimeOnceButKeepsBothSt
 }
 
 TEST_F(KVCacheManagerTest, WarmupOffloadPublishesRealStorageWithDeploymentSelectionCapacity) {
-    autil::EnvGuard test_hbm_guard("RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS", "100");
     ModelConfig     model;
     model.num_layers                          = 2;
     model.data_type                           = TYPE_BF16;
@@ -4148,7 +4144,6 @@ TEST_F(KVCacheManagerTest, WarmupOffloadPublishesRealStorageWithDeploymentSelect
 }
 
 TEST_F(KVCacheManagerTest, OffloadMtpBudgetsDraftAndProjectsItsStorageToLocalLayer) {
-    autil::EnvGuard test_hbm_guard("RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS", "2");
     ModelConfig     model;
     model.num_layers                   = 2;
     model.data_type                    = TYPE_BF16;
@@ -4197,7 +4192,6 @@ TEST_F(KVCacheManagerTest, OffloadMtpBudgetsDraftAndProjectsItsStorageToLocalLay
 }
 
 TEST_F(KVCacheManagerTest, OffloadPropagatesToMtpSubConfigsWithIsolationAndNullSafety) {
-    autil::EnvGuard test_hbm_guard("RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS", "2");
     const auto      default_spec = makeResolvedMlaSpec(TYPE_BF16, 16, 8, 4, "default");
     const auto      extra_spec   = makeResolvedMlaSpec(TYPE_BF16, 16, 8, 4, "target_only");
     CacheGroupPolicy main_default_policy;
@@ -4245,7 +4239,9 @@ TEST_F(KVCacheManagerTest, OffloadPropagatesToMtpSubConfigsWithIsolationAndNullS
     EXPECT_EQ(sub->tiered_cache_configs.count("target_only"), 0u);
     const auto& sub_default = sub->tiered_cache_configs.at("default");
     EXPECT_EQ(sub_default.total_blocks, local_blocks);
-    EXPECT_EQ(sub_default.hbm_blocks, 2u);
+    EXPECT_EQ(sub_default.hbm_blocks, config.tiered_cache_configs.at("default").hbm_blocks);
+    EXPECT_GE(sub_default.hbm_blocks, 2u);
+    EXPECT_GT(sub_default.total_blocks, sub_default.hbm_blocks);
     EXPECT_EQ(sub_default.max_selected_rows, 8u);
     EXPECT_EQ(sub->group("default").block_num, local_blocks);
 

@@ -1,4 +1,3 @@
-import os
 from dataclasses import dataclass
 
 import torch
@@ -16,22 +15,6 @@ class LayerOffloadPlan:
     @property
     def storage(self):
         return self.runtime.storages[self.storage_index]
-
-
-def _paced_fetch_enabled(default: bool) -> bool:
-    try:
-        raw = os.environ["RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH"].strip().lower()
-    except KeyError:
-        raw = ""
-    if not raw or raw == "auto":
-        return bool(default)
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    raise ValueError(
-        f"invalid RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH={raw!r}; expected auto, true, or false"
-    )
 
 
 def offload_plan_signature(
@@ -71,7 +54,7 @@ def offload_plan_signature(
                     desc.offload.eviction_policy,
                     storage.hbm_blocks,
                     storage.rows_per_block,
-                    _paced_fetch_enabled(paced_fetch),
+                    bool(paced_fetch),
                     tensor_signature(storage.generations),
                     tuple(tensor_signature(p) for p in storage.host_planes),
                     tuple(tensor_signature(p) for p in storage.resident_planes),
@@ -150,7 +133,7 @@ def build_offload_plans(
             owners=owners,
             error=error,
             transfer_stream=stream,
-            paced_fetch=_paced_fetch_enabled(paced_fetch),
+            paced_fetch=bool(paced_fetch),
         )
         for index, (layer, _, _) in enumerate(entries):
             plans[layer, tag] = LayerOffloadPlan(

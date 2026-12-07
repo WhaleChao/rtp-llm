@@ -262,8 +262,7 @@ TEST(CacheConfigTest, DSV4OffloadRespectsHostBudgetAndRejectsNonDevicePools) {
             }
         }
     }
-    autil::EnvGuard test_hbm_guard("RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS", "2");
-    KVCacheConfig   options;
+    KVCacheConfig options;
     options.enable_sparse_kv_offload           = true;
     options.sparse_kv_offload_host_mb_per_rank = 1024;
     auto       config                          = CacheConfigCreator::createConfig(model, {}, options);
@@ -276,12 +275,12 @@ TEST(CacheConfigTest, DSV4OffloadRespectsHostBudgetAndRejectsNonDevicePools) {
     EXPECT_LE(host_bytes, host_limit);
     EXPECT_GT(host_bytes + csa_bytes, host_limit);
 
-    config.pool_block_weights["csa_kv"] = 2;
+    config.tier_pools[Tier::DEVICE].push_back(CacheConfig::PoolConfig{"csa_kv", {"csa_kv"}, 2});
     EXPECT_ANY_THROW(CacheConfigCreator::configureOffloadCapacity(config, options, size_t{1} << 40, 1));
-    config.pool_block_weights.clear();
+    config.tier_pools.erase(Tier::DEVICE);
 
     std::vector<CacheGroupPolicy> non_device;
-    for (const auto& group : config.groups()) {
+    for (const GroupBase& group : config.groups()) {
         auto policy = group.policy;
         if (!policy.offload.enabled) {
             policy.memory_placement       = CacheMemoryPlacement::HOST_PINNED;

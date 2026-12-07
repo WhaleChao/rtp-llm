@@ -466,8 +466,8 @@ std::pair<uint32_t, uint32_t> solveTieredCacheCapacity(const TieredCacheBudget& 
     if (budget.offload_block_bytes == 0) {
         throw std::invalid_argument("invalid sparse KV offload block size");
     }
-    const uint32_t min_hbm = budget.test_hbm_blocks == 0 ? 2 : budget.test_hbm_blocks;
-    if (min_hbm < 2 || min_hbm > budget.max_blocks) {
+    constexpr uint32_t min_hbm = 2;
+    if (min_hbm > budget.max_blocks) {
         throw std::invalid_argument("sparse KV offload requires at least two HBM blocks, including sentinel 0");
     }
     if (budget.offload_block_bytes > std::numeric_limits<size_t>::max() - budget.common_gpu_block_bytes
@@ -490,9 +490,7 @@ std::pair<uint32_t, uint32_t> solveTieredCacheCapacity(const TieredCacheBudget& 
     remaining_gpu -= static_cast<size_t>(host) * gpu_per_host;
 
     const uint32_t extra_hbm =
-        budget.test_hbm_blocks != 0 ?
-            0 :
-            static_cast<uint32_t>(std::min<size_t>(remaining_gpu / gpu_per_hbm, budget.max_blocks - min_hbm - host));
+        static_cast<uint32_t>(std::min<size_t>(remaining_gpu / gpu_per_hbm, budget.max_blocks - min_hbm - host));
     return {min_hbm + extra_hbm, host};
 }
 

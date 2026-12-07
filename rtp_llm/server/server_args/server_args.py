@@ -587,12 +587,6 @@ def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
                 "allocates 0 pinned host blocks; set --sparse_kv_offload_host_mb_per_rank > 0 "
                 "to offload KV to host memory"
             )
-    if parsed_args.sparse_kv_offload_paced_fetch == "auto":
-        os.environ.pop("RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH", None)
-    else:
-        os.environ["RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH"] = (
-            "1" if parsed_args.sparse_kv_offload_paced_fetch == "true" else "0"
-        )
 
     # Native metrics and spawned workers must observe the CLI-resolved switch
     # before model construction and service imports.

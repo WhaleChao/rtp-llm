@@ -98,7 +98,6 @@ class Dsv4SparseKVOffloadAccuracyTest(unittest.TestCase):
                     + f" --role_type DECODE --tp_size 1 --dp_size 2 --cp_rotate_method PREFILL_CP --prefill_cp_size 2 --use_deepep_low_latency 1 --enable_cuda_graph {int(graph)} --decode_capture_config 1,2"
                 )
                 if offload:
-                    env["RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS"] = "2"
                     cli += " --enable_sparse_kv_offload 1 --sparse_kv_offload_host_mb_per_rank 1024"
             result = MagaServerManager(
                 env_args=env,

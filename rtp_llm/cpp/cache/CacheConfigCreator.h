@@ -39,7 +39,6 @@ struct TieredCacheBudget {
     size_t   offload_block_bytes     = 0;  // Offloaded KV per block (on HBM or Host).
     size_t   common_gpu_block_bytes  = 0;  // Non-offloaded GPU KV + generations per total block.
     size_t   host_gpu_metadata_bytes = 0;  // Hot-cache mapping/owners per Host block.
-    uint32_t test_hbm_blocks         = 0;
     uint32_t max_blocks              = std::numeric_limits<int32_t>::max();
 };
 

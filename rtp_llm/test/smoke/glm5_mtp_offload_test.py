@@ -163,8 +163,7 @@ class Glm5MtpOffloadTest(unittest.TestCase):
                     " --sp_quantization FP8_PER_BLOCK"
                 )
             if offload:
-                env["RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS"] = "2"
-                cli += " --enable_sparse_kv_offload 1 --sparse_kv_offload_host_mb_per_rank 1024"
+                cli += " --enable_sparse_kv_offload 1 --sparse_kv_offload_host_mb_per_rank 1024 --test_block_num 64"
             manager = MagaServerManager(
                 env_args=env,
                 device_ids=devices[role * role_size : (role + 1) * role_size],

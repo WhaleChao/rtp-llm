@@ -115,8 +115,8 @@ export ENABLE_REMOTE_CACHE=0
 ```
 
   例如并发 32、每轮 draft 3 token、`hot_rows=2048`，每个物理 KV storage 的热行上限为 `32 × 4 × 2048 = 262144`。V4 Flash（top-K=512）显存受限时可显式配置 `--sparse_kv_offload_hot_rows 512`（以并发 192、gamma=3、21 个 CSA 层为例，热缓存 plane 较 2048 可省约 `13.47 GiB/rank`，不含 draft 与 scratch）；GLM/DSA（top-K=2048）不能降到 512。
-- **MegaMoE 分层搬运开关**：`GenericMoeModel` 使用整卡协同 `MegaMoE`（`mega_moe` / `mega_moe_se`）时默认自动启用 `paced_fetch`（16-CTA High-MLP + 分层延迟 `prefetch` + MoE 前 `quiesce`）；调试或压测对照时可通过 `--sparse_kv_offload_paced_fetch auto|true|false`（或环境变量 `RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH=0/1`）显式覆盖。
-- **测试参数与 BatchDecodeScheduler**：`RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS` 和 `--test_block_num` 仅用于测试定容，生产保留默认 `0`。启用 `--use_batch_decode_scheduler` 时，`--batch_decode_scheduler_batch_size` 必须在 `1..concurrency_limit` 范围内（启动与运行时 `UpdateSchedulerInfo` 均会校验，超限返回 `INVALID_ARGUMENT`）。
+- **MegaMoE 分层搬运**：`GenericMoeModel` 使用全卡协同 `MegaMoE`（`is_mega_moe_strategy()`）时自动启用 `paced_fetch=True`（16-CTA High-MLP + 分层延迟 `prefetch` + MoE 前 `quiesce`），无需手动配置环境变量（新模型适配层的选择规范见第 5.5 节）。
+- **测试参数与 BatchDecodeScheduler**：`--test_block_num` 仅用于测试定容，生产保留默认 `0`。启用 `--use_batch_decode_scheduler` 时，`--batch_decode_scheduler_batch_size` 必须在 `1..concurrency_limit` 范围内（启动与运行时 `UpdateSchedulerInfo` 均会校验，超限返回 `INVALID_ARGUMENT`）。
 
 ### 2.4 驱逐策略切换
 
@@ -453,7 +453,16 @@ if plan.drain:
 - **释放与失败清理**：实现 `release_model_offload_resources()`（及必要的 `release_model_kv_cache_resources()`）。继承 `GptModelBase` 的模型会自动通过 `__init_subclass__` 为 `forward()` 挂载异常清理（`cleanup_sparse_kv_offload_after_forward_error()`）：在非 graph capture 状态下先 `reset()` 并等待计算流，再允许引擎释放 backing；自定义 forward 入口同样不能仅清空 Python 引用。
 - **CUDA Graph 与 block 版本**：捕获前完成 plan/staging 初始化，`reset()` 在 capture 外执行，保留 replay 后错误检查；复用现有 allocator、P/D load 和 speculative cache swap 的 generation 发布链路，新加覆盖/copy 路径也须使旧热副本失效。
 
-### 5.5 接入完成的验收
+### 5.5 决定是否开启 `paced_fetch`（模型适配层契约）
+
+`paced_fetch` 是模型适配层调用 `offload_plan_signature(..., paced_fetch=...)` 和 `build_offload_plans(..., paced_fetch=...)` 时的内部参数，**不暴露为对外环境变量或 CLI 开关**。编写新模型 runtime 适配时按以下规则决策：
+
+| 模式 | 何时选用 | 行为与必接桥接点 | 参考实现 |
+|---|---|---|---|
+| **`paced_fetch=True`** | **同时满足**：(1) 多层共享同一个 runtime（相同 `policy.runtime_group`，组内下一层可与当前层计算重叠）；(2) FFN/MoE 使用全卡协同算子（如 `MegaMoE`，全 SM `grid_sync` 且满占单 SM 寄存器，无法与并发 fetch CTA 共存） | 搬运切换为 `16-CTA` High-MLP（`PACED_MAX_FETCH_CTAS=16`，保留大部分 SM 给 Attention/Shared Expert）；**必须同步接入**：① 组首层 `acquire(0)` 后、后续层 `fused_qkv_a_proj`（或等效入口投影）后调用 `plan.runtime.prefetch(plan.storage_index + 1)`；② 进入 routed MoE 前经 `set_before_routed_moe_hook(plan.runtime.quiesce)` 汇合在途搬运（若层实现自定义 `clone_for_cuda_graph()`，须同步保留 `_before_routed_moe_hook`） | [generic_moe.py](../rtp_llm/models_py/model_desc/generic_moe.py)、[glm5.py](../rtp_llm/models_py/model_desc/glm5.py)、[mla_attention.py](../rtp_llm/models_py/modules/hybrid/mla_attention.py)、[flashmla_sparse_impl.py](../rtp_llm/models_py/modules/factory/attention/cuda_mla_impl/flashmla_sparse_impl.py) |
+| **`paced_fetch=False`（默认）** | **满足任一**：(1) 每层独立 runtime / 单层独占搬运（组内无下一层可重叠，如 DeepSeek-V4 FP8 CSA）；(2) FFN/MoE 为常规非全卡 `grid_sync` 算子，并发 fetch 不会触发屏障自旋争用 | 搬运保持 `128-CTA` High-MLP（`DEFAULT_MAX_FETCH_CTAS=128`）以跑满 PCIe 带宽；`begin()` 一次发射组内各层搬运，不需要调用 `prefetch()` 与 `quiesce()`。**切勿对单层独占搬运模型误开 `True`**，否则压到 `16-CTA` 会导致单层搬运带宽明显回落（见 §6.5 实测） | [deepseek_v4_model.py](../rtp_llm/models_py/model_desc/deepseek_v4_model.py)、[dsv4/fp8/attention.py](../rtp_llm/models_py/modules/dsv4/fp8/attention.py) |
+
+### 5.6 接入完成的验收
 
 先补布局/runtime 单元测试，再补真实模型 P/D smoke（第 3 节的 GLM/V4 命令不能代替新模型验收）：
 
@@ -553,7 +562,7 @@ GLM 在 48 请求/rank 时，RR 从 1× 增到 2× 多用 4.68 GiB/卡，TPOT �
 
 在 SM100（B200）上，`MegaMoE`（`mega_moe` / `mega_moe_se`）以全卡 `grid_sync<148>` 协同运行且满占单 SM 寄存器，无法与并发 fetch CTA 共存：若在 `MegaMoE` 期间仍有 fetch 在途，其余等待屏障的 SM 会自旋争用 L2（例如此前验证的 CUDA Green Context 方案在 GLM-5.3 B48 下反而退化 28.4%，已弃用）；同时 `fused_qkv_a_proj` 与全卡 fetch 重叠也会被显著拖慢。
 
-因此运行时采用两项协同优化（`paced_fetch=True` 时对 `GenericMoeModel` + `MegaMoE` 默认开启，支持 `--sparse_kv_offload_paced_fetch true|false|auto` 或 `RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH=0/1` 覆盖）：
+因此运行时采用两项协同优化（`GenericMoeModel` + `MegaMoE` 自动启用 `paced_fetch=True`，接入规范见 §5.5）：
 
 1. **按场景分流的 High-MLP + `evict_first` fetch**：`paced_fetch=True`（多组层与计算重叠）采用 `16-CTA`（`rows=32, warps=16, evict_first`）为 Attention/Shared Expert 保留 132/148 SM；`paced_fetch=False`（如 V4 Pro 单层独占搬运）保持 `128-CTA` + `High-MLP` + `evict_first` 以跑满 PCIe Gen5 带宽。
 2. **分层延迟 `prefetch` + `MegaMoE` 前 `quiesce()`**：仅在组首层 `acquire(0)` 后、后续层 `fused_qkv_a_proj` 后发起下一层搬运，并在 `_route()` 后、`fused_moe()` 前汇合在途搬运，使搬运精准落在 Attention / Shared Expert 窗口内。
