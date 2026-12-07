@@ -49,10 +49,23 @@ static TransferErrorCode copyBlocks(const std::vector<CopyTask>& tasks,
         return TransferErrorCode::TIMEOUT;
     }
     if (!params.multi_src.empty()) {
-        if (before_no_block_copy) {
-            before_no_block_copy();
+        const auto direction = to_host ? DeviceHostCopyDirection::D2H : DeviceHostCopyDirection::H2D;
+        const int  device    = (to_host ? params.multi_src.front() : params.multi_dst.front()).get_device();
+        try {
+            // The TCP workers survive across RPCs. Hold the stream owner so a
+            // burst of sequential transfers doesn't recreate CUDA streams.
+            static thread_local std::shared_ptr<DeviceHostCopyStreams> streams;
+            if (!streams || streams->device_index != device) {
+                streams = acquireDeviceHostCopyStreams(device);
+            }
+            if (before_no_block_copy) {
+                before_no_block_copy();
+            }
+            execNoBlockCopy(params, DeviceHostCopyExecutionContext{streams, direction});
+        } catch (const std::exception& error) {
+            RTP_LLM_LOG_WARNING("TCP copy failed on device %d: %s", device, error.what());
+            return TransferErrorCode::COPY_FAILED;
         }
-        execNoBlockCopy(params);
     }
     for (const auto& task : tasks) {
         if (!task.is_cuda) {

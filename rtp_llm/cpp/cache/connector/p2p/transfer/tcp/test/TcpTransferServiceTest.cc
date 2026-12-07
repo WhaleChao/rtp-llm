@@ -22,7 +22,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 
-#include "rtp_llm/models_py/bindings/cuda/cuda_host_utils.h"
+#include "rtp_llm/models_py/bindings/NoBlockCopy.h"
 
 namespace rtp_llm {
 namespace transfer {
@@ -387,16 +387,9 @@ TEST_F(TcpTransferServiceTest, C3_CancelDuringBlockedH2d_KeepsTaskInflightUntilP
     const std::string content(size, 'H');
     auto              gpu_buf = allocDevice(size);
 
-    // Initialize PyTorch's CUDA allocator and stream pool (plus this worker's
-    // thread-local copy stream) before CudaEventGate::init() launches a blocking
-    // cudaLaunchHostFunc, so standalone execution never stalls stream creation.
-    auto copy_stream_promise = std::make_shared<std::promise<cudaStream_t>>();
-    auto copy_stream_future  = copy_stream_promise->get_future();
-    ASSERT_EQ(service_->getWorkerThreadPool()->pushTask(
-                  [copy_stream_promise]() { copy_stream_promise->set_value(getNoBlockCopyStream(0).stream()); }),
-              autil::ThreadPoolBase::ERROR_NONE);
-    ASSERT_EQ(copy_stream_future.wait_for(kWait), std::future_status::ready);
-    const cudaStream_t copy_stream = copy_stream_future.get();
+    // Create and retain the worker's per-device copy streams before blocking CUDA in the gate.
+    const auto streams = acquireDeviceHostCopyStreams(gpu_buf.get_device());
+    const auto copy_stream = reinterpret_cast<cudaStream_t>(streams->h2d_stream);
 
     CudaEventGate gate;
     ASSERT_TRUE(gate.init());
