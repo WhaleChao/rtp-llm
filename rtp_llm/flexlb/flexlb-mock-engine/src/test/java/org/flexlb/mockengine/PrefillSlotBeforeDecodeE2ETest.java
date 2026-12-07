@@ -1,15 +1,12 @@
 package org.flexlb.mockengine;
 
 import org.flexlb.balance.scheduler.CancelReason;
-import org.flexlb.config.DecisionPolicyConfig;
-import org.flexlb.config.DispatcherConfig;
-import org.flexlb.config.FlexlbConfig;
-import org.flexlb.config.QueueOrderingConfig;
 import org.flexlb.config.RoutingConfig;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.route.RoleType;
 import org.flexlb.engine.grpc.EngineRpcService;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -24,6 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 
+/**
+ * Holds the preferred Prefill slot and checks that independent work can still acquire Decode capacity.
+ */
 class PrefillSlotBeforeDecodeE2ETest {
     private static final int INPUT_TOKENS = 2048;
     private static final int OUTPUT_TOKENS = 8;
@@ -31,15 +31,12 @@ class PrefillSlotBeforeDecodeE2ETest {
     @Test
     @Timeout(20)
     void waitingForPreferredPrefillSlotLeavesDecodeFreeForIndependentWork() throws Exception {
-        var config = new FlexlbConfig();
-        var decision = DecisionPolicyConfig.single();
-        config.queueScheduler().setDecision(decision);
-        config.queueScheduler().setOrdering(QueueOrderingConfig.priority());
-        config.setDispatcher(DispatcherConfig.nonBatch());
-        config.getDispatcher().setPrefillCostOrder(true);
+        var config = PriorityQueueFixture.create();
+        var decision = config.queueScheduler().getDecision();
         config.getDispatcher().setMaxInflightPerPrefillWorker(1);
         config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(2L);
         var affinity = new RoutingConfig.CacheAffinityConfig();
+        affinity.setEnabled(true);
         affinity.setMaxExtraTtftMs(1_000_000L);
         config.getRouter().getRoles().getPrefill().setCacheAffinity(affinity);
 

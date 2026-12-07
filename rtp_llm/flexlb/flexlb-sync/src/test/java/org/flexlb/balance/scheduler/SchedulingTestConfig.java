@@ -10,6 +10,7 @@ import org.flexlb.config.VictimStage;
 
 import java.util.EnumSet;
 import org.flexlb.testfixture.BatchSchedulingFixture;
+import org.flexlb.testfixture.PriorityQueueFixture;
 
 
 /**
@@ -129,7 +130,7 @@ public final class SchedulingTestConfig {
 
     private static SchedulerConfig activeQueueOrNew(FlexlbConfig config) {
         configureRequiredValues(config);
-        return config.isQueue() ? config.getScheduler() : new SchedulerConfig();
+        return config.isQueue() ? config.getScheduler() : PriorityQueueFixture.singlePriorityQueue();
     }
 
 public static SchedulerConfig usePrefillCostOrder(FlexlbConfig config) {

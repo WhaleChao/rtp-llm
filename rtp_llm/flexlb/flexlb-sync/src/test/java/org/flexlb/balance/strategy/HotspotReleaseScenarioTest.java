@@ -1,11 +1,11 @@
 package org.flexlb.balance.strategy;
 
+import org.flexlb.testfixture.BatchSchedulingFixture;
 import org.flexlb.balance.PlacementResult;
 import org.flexlb.balance.endpoint.EndpointRegistry;
 import org.flexlb.balance.endpoint.PrefillEndpoint;
 import org.flexlb.cache.match.CacheAwareService;
 import org.flexlb.config.ConfigService;
-import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.RoutingConfig;
 import org.flexlb.config.SchedulerConfig;
@@ -46,7 +46,9 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/** Hotspot selection and recovery with real endpoints and committed status reports. */
+/**
+ * Hotspot selection and recovery with real endpoints and committed status reports.
+ */
 class HotspotReleaseScenarioTest {
 
     private static final String LEADER_IP = "10.0.0.2";
@@ -67,7 +69,7 @@ class HotspotReleaseScenarioTest {
     void setUp() {
         config = StrategyTestSupport.config();
         config.getRouter().getRoles().getPrefill().getExecutionTimeEstimator().setExpression("sum(computeTokens)");
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
         config.getScheduler().setType(SchedulerConfig.Type.DIRECT);
         // The hotspot's 30 running streams count as unknown Engine work and
         // would trip both the queue-admission gate (threshold 10) and the
@@ -163,7 +165,9 @@ class HotspotReleaseScenarioTest {
             if (migrate) {
                 sampledHotspots();
                 governorTimeMs += 100L;
-                prefill.setCacheAffinity(new RoutingConfig.CacheAffinityConfig());
+                var affinity = new RoutingConfig.CacheAffinityConfig();
+                affinity.setEnabled(true);
+                prefill.setCacheAffinity(affinity);
                 // 30 observed at the source, 0 at target. One more target plan reaches the sampled mean of 15.
                 for (int i = 0; i < 14; i++) { initial.add(idle.planTokenWork(0)); }
             } else {

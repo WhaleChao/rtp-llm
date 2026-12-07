@@ -29,7 +29,6 @@ import org.flexlb.cache.domain.CacheMatchSource;
 import org.flexlb.cache.match.CacheAwareService;
 import org.flexlb.cache.telemetry.CacheMetricsReporter;
 import org.flexlb.config.DecisionPolicyConfig;
-import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.ModelMetaConfig;
 import org.flexlb.consistency.MasterElectService;
@@ -54,6 +53,7 @@ import org.flexlb.service.monitor.BatchSchedulerReporter;
 import org.flexlb.service.monitor.EngineHealthReporter;
 import org.flexlb.service.monitor.RequestSchedulerReporter;
 import org.flexlb.sync.status.WorkerDirectory;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -263,7 +263,7 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
         }
         cfg.queueScheduler().setDecision(decision);
         if (DELIVERY_MODE == DeliveryMode.NON_BATCH) {
-            cfg.setDispatcher(DispatcherConfig.nonBatch());
+            cfg.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
             cfg.getDispatcher().setMaxInflightPerPrefillWorker(64);
         }
         return cfg;

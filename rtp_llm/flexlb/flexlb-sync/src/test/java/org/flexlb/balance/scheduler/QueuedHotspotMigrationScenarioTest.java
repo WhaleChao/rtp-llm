@@ -37,6 +37,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
+/**
+ * Builds a Prefill backlog and checks migration and delivery under each queued-request policy.
+ */
 class QueuedHotspotMigrationScenarioTest {
     private static final String SOURCE = "127.0.0.1";
     private static final String RECEIVER = "127.0.0.2";
@@ -49,6 +52,8 @@ class QueuedHotspotMigrationScenarioTest {
         SchedulingTestConfig.usePrefillCostOrder(config);
         config.getRouter().getRoles().getPrefill().getCacheAffinity().setEnabled(true);
         var release = config.getRouter().getRoles().getPrefill().getHotspotRelease();
+        release.setEnabled(true);
+        release.setSustainedPressureMs(0L);
         release.setQueuedRequestPolicy(policy);
         release.setSourceTopK(0);
         // With eight requests across two workers, both 8:0 and 7:1 must trigger migration.

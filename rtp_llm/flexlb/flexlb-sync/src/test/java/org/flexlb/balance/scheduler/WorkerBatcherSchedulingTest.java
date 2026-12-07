@@ -14,6 +14,7 @@ import org.flexlb.dao.loadbalance.Request;
 import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RoleType;
+import org.flexlb.testfixture.BatchSchedulingFixture;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -361,7 +362,7 @@ class WorkerBatcherSchedulingTest {
             throws Exception {
         FlexlbConfig config = singleConfig();
         if (dispatcher.equals("NON_BATCH")) {
-            config.setDispatcher(org.flexlb.config.DispatcherConfig.nonBatch());
+            config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
         }
         if (policy.equals("FIXED_WINDOW")) {
             var decision = SchedulingTestConfig.useFixedWindowDecision(config);
@@ -790,7 +791,7 @@ class WorkerBatcherSchedulingTest {
             available.set(true);
             listeners.forEach(Runnable::run);
         }
-    
+
 @Override
         public RoleType exhaustedRole() { return role; }
 

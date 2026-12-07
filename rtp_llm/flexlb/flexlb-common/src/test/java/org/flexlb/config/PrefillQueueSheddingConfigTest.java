@@ -96,7 +96,10 @@ class PrefillQueueSheddingConfigTest {
     }
 
     @Test void mergedSourcesRespectDisableAndApplyDefaultsOnlyInCompatibleModes() {
-        var disabled = FlexlbConfigMerger.merge(ConfigTestFixtures.parse("{}"),
+        var queue = ConfigTestFixtures.parse("""
+                {"scheduler":{"type":"QUEUE","decision":{"type":"SINGLE"}},"dispatcher":{"type":"NON_BATCH"}}
+                """);
+        var disabled = FlexlbConfigMerger.merge(queue,
                 "{\"scheduler\":{\"prefillQueueShedding\":{\"enable\":false}}}", "test");
         var updated = FlexlbConfigMerger.merge(disabled, "{\"scheduler\":{\"queueTimeoutMs\":70000}}", "test");
         assertNull(updated.queueScheduler().activePrefillQueueShedding());

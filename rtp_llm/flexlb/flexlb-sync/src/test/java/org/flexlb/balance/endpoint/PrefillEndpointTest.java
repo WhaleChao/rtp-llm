@@ -6,7 +6,6 @@ import org.flexlb.balance.prediction.PrefillTimePredictor;
 import org.flexlb.balance.projection.WorkSnapshot;
 import org.flexlb.balance.scheduler.RequestSlot.DeliveryClaim;
 import org.flexlb.balance.scheduler.ScheduledRequest;
-import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.RoutingConfig;
 import org.flexlb.dao.BalanceContext;
@@ -21,6 +20,8 @@ import org.flexlb.dao.route.RoleType;
 import org.flexlb.enums.PriorityPreemptionProgress;
 import org.flexlb.enums.TaskPhase;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
+import org.flexlb.testfixture.BatchSchedulingFixture;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -92,7 +93,7 @@ class PrefillEndpointTest {
     @Test
     void nonBatchPublishOwnsOneExactQueuedIdentityUntilRemoval() {
         FlexlbConfig routeConfig = org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig();
-        routeConfig.setDispatcher(DispatcherConfig.nonBatch());
+        routeConfig.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
         PrefillEndpoint routeEndpoint = routeEndpoint(routeConfig, "127.0.0.4");
         try {
             assertEquals(0, routeEndpoint.queuedRequestCount());
@@ -1219,7 +1220,7 @@ class PrefillEndpointTest {
         FlexlbConfig retirementConfig =
                 org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig();
         configureBatch(retirementConfig, 1, 0, null);
-        retirementConfig.setDispatcher(DispatcherConfig.nonBatch());
+        retirementConfig.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
 
         WorkerStatus status =
                 EndpointTestSupport.workerStatus(RoleType.PREFILL, "127.0.0.5", 8080, 8090);
@@ -1279,7 +1280,7 @@ class PrefillEndpointTest {
         FlexlbConfig retirementConfig =
                 org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig();
         configureBatch(retirementConfig, 1, 0, null);
-        retirementConfig.setDispatcher(DispatcherConfig.nonBatch());
+        retirementConfig.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
         setFormula(retirementConfig, "1");
 
         WorkerStatus status =
@@ -1352,7 +1353,7 @@ class PrefillEndpointTest {
     void zeroCompletionPredictionDoesNotBlockDelivery() throws Exception {
         FlexlbConfig routeConfig = org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig();
         configureBatch(routeConfig, 1, 0, null);
-        routeConfig.setDispatcher(DispatcherConfig.nonBatch());
+        routeConfig.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
         setFormula(routeConfig, "0");
         CountDownLatch firstPreparation = new CountDownLatch(1);
         CountDownLatch delivered = new CountDownLatch(1);
@@ -1407,7 +1408,7 @@ class PrefillEndpointTest {
     void unknownCompletionTimeDoesNotBlockDelivery() throws Exception {
         FlexlbConfig routeConfig = org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig();
         configureBatch(routeConfig, 1, 0, null);
-        routeConfig.setDispatcher(DispatcherConfig.nonBatch());
+        routeConfig.setDispatcher(PriorityQueueFixture.smoothCostOrderedNonBatch());
         setFormula(routeConfig, "100");
         CountDownLatch firstPreparation = new CountDownLatch(1);
         CountDownLatch delivered = new CountDownLatch(1);
@@ -1771,7 +1772,7 @@ class PrefillEndpointTest {
 @Test
     void coldRequestsUseFreeSlotsAndQueuedRequestsCompeteByCostAtDispatch() throws Exception {
         FlexlbConfig config = org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig();
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
         org.flexlb.balance.scheduler.SchedulingTestConfig.usePrefillCostOrder(config);
         config.getDispatcher().setMaxInflightPerPrefillWorker(2);
         var deliveries = new java.util.concurrent.LinkedBlockingQueue<DeliveryResult>();

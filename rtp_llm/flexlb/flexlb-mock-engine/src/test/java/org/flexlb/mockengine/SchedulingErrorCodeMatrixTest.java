@@ -14,6 +14,8 @@ import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.pv.PvLogData;
 import org.flexlb.service.TheoryCacheHitReporter;
 import org.flexlb.service.RouteService;
+import org.flexlb.testfixture.BatchSchedulingFixture;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -39,6 +41,9 @@ import static org.mockito.Mockito.mock;
  * FlexLB codes, not HTTP or gRPC statuses. Schema v3 keeps blocked placement in
  * its global queue, and stops the request deadline once delivery is claimed.
  * Engine-owned victim settlement is covered by PreemptionPhasesE2ETest.
+ */
+/**
+ * Submits the same admission scenarios under different scheduling policies and checks their error codes.
  */
 @Timeout(15)
 class SchedulingErrorCodeMatrixTest {
@@ -233,6 +238,9 @@ class SchedulingErrorCodeMatrixTest {
         assertTrue(response.getErrorMessage().contains(message), response.getErrorMessage());
     }
 
+    /**
+     * Runs one scheduling mode against a bounded Prefill and Decode worker pair.
+     */
     private static final class Fixture implements AutoCloseable {
         final AutoTpmE2EHarness harness;
         final RouteService service;
@@ -242,13 +250,13 @@ class SchedulingErrorCodeMatrixTest {
         }
 
         Fixture(String mode, int prefillCapacity) {
-            FlexlbConfig config = new FlexlbConfig();
+            FlexlbConfig config = PriorityQueueFixture.create();
             DecisionPolicyConfig decision = DecisionPolicyConfig.fixedWindow();
             decision.setMaxRequests(1);
             decision.setMaxCollectionWaitMs(0);
             if (mode.equals("DIRECT")) {
                 config.setScheduler(SchedulerConfig.direct());
-                config.setDispatcher(DispatcherConfig.nonBatch());
+                config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
             } else {
                 String[] parts = mode.split("/");
                 config.queueScheduler().setOrdering(parts[0].equals("PRIORITY")
@@ -256,7 +264,7 @@ class SchedulingErrorCodeMatrixTest {
                 decision.setType(DecisionPolicyConfig.Type.valueOf(parts[1]));
                 config.queueScheduler().setDecision(decision);
                 config.setDispatcher(DispatcherConfig.Type.valueOf(parts[2]) == DispatcherConfig.Type.BATCH
-                        ? DispatcherConfig.batch() : DispatcherConfig.nonBatch());
+                        ? DispatcherConfig.batch() : PriorityQueueFixture.smoothCostOrderedNonBatch());
             }
             config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(1L);
             config.getDispatcher().setMaxInflightPerPrefillWorker(prefillCapacity);

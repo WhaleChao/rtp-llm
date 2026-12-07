@@ -7,6 +7,7 @@ import org.flexlb.config.FlexlbConfig;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.master.WorkerStatusResponse;
 import org.flexlb.dao.route.RoleType;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -27,7 +28,7 @@ class WorkerBatcherStatusSnapshotTest {
 
     @Test
     void configuredFallbackBacksUnpublishedEngineCapacities() {
-        FlexlbConfig config = new FlexlbConfig();
+        FlexlbConfig config = PriorityQueueFixture.create();
         config.setFallbackBatchTokenCapacity(2_097_152L);
         WorkerStatus status =
                 WorkerStatus.createDiscovered(

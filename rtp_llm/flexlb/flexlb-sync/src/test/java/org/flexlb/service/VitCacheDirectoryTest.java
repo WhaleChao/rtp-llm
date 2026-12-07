@@ -229,7 +229,7 @@ class VitCacheDirectoryTest {
     @Test
     void cacheAffinityKeepsTheDefaultGapBoundaryAndFallsBackAt33() {
         snapshot(a, "a1", "x", "y");
-        var route = context("x", "y");
+        var route = context(new FlexlbConfig(), "x", "y");
         recordLoad(b, 10);
         recordLoad(a, 42);
         assertEquals(a.getIp(), selector.select(route, null).getServerIp());
@@ -716,7 +716,11 @@ class VitCacheDirectoryTest {
     }
 
     private BalanceContext context(String... keys) {
-        return context(new FlexlbConfig(), keys);
+        FlexlbConfig config = new FlexlbConfig();
+        var vit = config.getRouter().getRoles().getVit();
+        vit.setCacheAffinityEnabled(true);
+        vit.setMaxExtraInflightInputs(32L);
+        return context(config, keys);
     }
 
     private BalanceContext context(FlexlbConfig config, String... keys) {

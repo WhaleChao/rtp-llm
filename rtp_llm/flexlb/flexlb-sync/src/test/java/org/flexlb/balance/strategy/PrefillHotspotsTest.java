@@ -4,6 +4,7 @@ import org.flexlb.balance.endpoint.EndpointRegistry.PrefillRoutingEntry;
 import org.flexlb.balance.endpoint.PrefillEndpoint;
 import org.flexlb.config.RoutingConfig.HotspotReleaseConfig;
 import org.flexlb.dao.route.RoleType;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -15,10 +16,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+/**
+ * Samples worker backlogs over time and checks which Prefill workers qualify as hotspots.
+ */
 class PrefillHotspotsTest {
     private long nowMs;
     private final PrefillHotspots hotspots = new PrefillHotspots(() -> TimeUnit.MILLISECONDS.toNanos(nowMs));
-    private final HotspotReleaseConfig config = new HotspotReleaseConfig();
+    private final HotspotReleaseConfig config = PriorityQueueFixture.hotspotRelease();
 
     @Test
     void anEmptyPoolDiscardsEarlierEvidenceEvenIfTheSameWorkersReturn() {

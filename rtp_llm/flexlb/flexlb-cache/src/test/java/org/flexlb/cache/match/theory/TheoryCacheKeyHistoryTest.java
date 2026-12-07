@@ -41,7 +41,9 @@ class TheoryCacheKeyHistoryTest {
     @Test
     void should_wait_for_prefill_capacity_before_recording_history() {
         ConfigService configService = mock(ConfigService.class);
-        when(configService.loadBalanceConfig()).thenReturn(new FlexlbConfig());
+        FlexlbConfig config = new FlexlbConfig();
+        config.getObservability().getCacheHit().getRecentKeyWindow().setMaxKeyOccurrences(100L);
+        when(configService.loadBalanceConfig()).thenReturn(config);
         WorkerStatusProvider provider = mock(WorkerStatusProvider.class);
         when(provider.getWorkerStatuses(RoleType.PREFILL, null)).thenReturn(List.of());
         TheoryCacheKeyHistory window = new TheoryCacheKeyHistory(configService, provider);

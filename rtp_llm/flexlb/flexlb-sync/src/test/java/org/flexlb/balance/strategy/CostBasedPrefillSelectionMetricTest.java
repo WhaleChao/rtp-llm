@@ -55,6 +55,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import org.flexlb.balance.prediction.FormulaPredictor;
+import org.flexlb.testfixture.PriorityQueueFixture;
 
 
 /**
@@ -74,7 +75,6 @@ class CostBasedPrefillSelectionMetricTest {
     @BeforeEach
     void setUp() {
         config = StrategyTestSupport.config();
-        config.setDispatcher(DispatcherConfig.nonBatch());
         config.getRouter()
                 .getRoles()
                 .getPrefill()
@@ -235,7 +235,7 @@ class CostBasedPrefillSelectionMetricTest {
     @ParameterizedTest
     @CsvSource({"false,NON_BATCH", "true,BATCH"})
     void everyDeliveryModeReportsItsSelectionEstimates(boolean batchDelivery, String deliveryMode) {
-        config.setDispatcher(batchDelivery ?  DispatcherConfig.batch () : DispatcherConfig.nonBatch());
+        config.setDispatcher(batchDelivery ?  DispatcherConfig.batch () : PriorityQueueFixture.smoothCostOrderedNonBatch());
 
         try (SelectedRole selected = select()) {
             ArgumentCaptor<Long> ttft = ArgumentCaptor.forClass(Long.class);
@@ -254,7 +254,7 @@ class CostBasedPrefillSelectionMetricTest {
 
     @Test
     void batchWaitsForSelectedGenerationToRefresh() {
-        config.setScheduler(new SchedulerConfig());
+        config.setScheduler(PriorityQueueFixture.singlePriorityQueue());
         config.setDispatcher(DispatcherConfig.batch());
         String address = "10.0.0.1:8080@0";
         var status = registry.get(RoleType.PREFILL, address).getStatus();
@@ -555,6 +555,7 @@ class CostBasedPrefillSelectionMetricTest {
         config.getRouter().getRoles().getPrefill().getHotspotRelease().setEnabled(false);
         RoutingConfig.CacheAffinityConfig affinity =
                 new RoutingConfig.CacheAffinityConfig();
+        affinity.setEnabled(true);
         affinity.setMaxExtraTtftMs(10L);
         affinity.setMinPrefixHitPercent(0.0);
         config.getRouter().getRoles().getPrefill().setCacheAffinity(affinity);
@@ -595,6 +596,7 @@ class CostBasedPrefillSelectionMetricTest {
                 .getExecutionTimeEstimator()
                 .setExpression("sum(computeTokens) + 2*sum(hitCacheTokens)");
         RoutingConfig.CacheAffinityConfig affinity = new RoutingConfig.CacheAffinityConfig();
+        affinity.setEnabled(true);
         affinity.setMaxExtraTtftMs(maxExtraTtftMs);
         affinity.setMinPrefixHitPercent(minPrefixHitPercent);
         config.getRouter().getRoles().getPrefill().setCacheAffinity(affinity);

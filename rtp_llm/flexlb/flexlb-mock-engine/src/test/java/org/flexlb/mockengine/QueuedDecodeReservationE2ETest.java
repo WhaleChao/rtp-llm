@@ -1,7 +1,6 @@
 package org.flexlb.mockengine;
 
 import org.flexlb.config.DecisionPolicyConfig;
-import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.QueueOrderingConfig;
 import org.flexlb.config.RoutingConfig;
 import org.flexlb.dao.BalanceContext;
@@ -20,6 +19,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 
+/**
+ * Exercises queued Decode reservations against the in-process mock engines.
+ */
 class QueuedDecodeReservationE2ETest {
     @Test
     @Timeout(20)
@@ -31,6 +33,7 @@ class QueuedDecodeReservationE2ETest {
         config.getDispatcher().setPrefillCostOrder(true);
         config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(1L);
         var affinity = new RoutingConfig.CacheAffinityConfig();
+        affinity.setEnabled(true);
         affinity.setMaxExtraTtftMs(1_000_000L);
         config.getRouter().getRoles().getPrefill().setCacheAffinity(affinity);
 

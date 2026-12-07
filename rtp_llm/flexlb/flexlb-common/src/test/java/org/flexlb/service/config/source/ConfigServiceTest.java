@@ -389,7 +389,11 @@ class ConfigServiceTest {
         FakeConfigSource source = new FakeConfigSource("Nacos", 200, """
                 {"schemaVersion":3,"scheduler":{"prefillQueueShedding":{"enable":false}}}
                 """);
-        ConfigService service = createService(List.of(environmentSource(Map.of()), source));
+        EnvironmentConfigSource queue = environmentSource(Map.of("FLEXLB_CONFIG", """
+                {"schemaVersion":3,"scheduler":{"type":"QUEUE","decision":{"type":"SINGLE"}},
+                 "dispatcher":{"type":"NON_BATCH"}}
+                """));
+        ConfigService service = createService(List.of(queue, source));
         assertThat(service.loadBalanceConfig().queueScheduler().activePrefillQueueShedding()).isNull();
 
         source.emit("""

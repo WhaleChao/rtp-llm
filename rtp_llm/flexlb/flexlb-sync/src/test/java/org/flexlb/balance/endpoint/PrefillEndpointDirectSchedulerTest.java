@@ -1,6 +1,6 @@
 package org.flexlb.balance.endpoint;
 
-import org.flexlb.config.DispatcherConfig;
+import org.flexlb.testfixture.BatchSchedulingFixture;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.SchedulerConfig;
 import org.flexlb.dao.master.WorkerStatus;
@@ -33,7 +33,7 @@ class PrefillEndpointDirectSchedulerTest {
     void directRequestLimitIsAtomicAndReusableAfterRollback(RoleType role) throws Exception {
         FlexlbConfig config = org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig();
         config.setScheduler(SchedulerConfig.direct());
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
         config.getDispatcher().setMaxInflightPerPrefillWorker(4);
         config.getDispatcher().setMaxWaitingSizePrefillWorker(2); var runtime = EndpointTestSupport.requestRuntime();
         PrefillEndpoint endpoint =
@@ -103,7 +103,7 @@ class PrefillEndpointDirectSchedulerTest {
     void directSchedulerCanConstructPrefillEndpoint() {
         FlexlbConfig config = org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig();
         config.setScheduler(SchedulerConfig.direct());
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
 
         EndpointTestSupport.TestRequestRuntime requestRuntime =
                 EndpointTestSupport.requestRuntime();

@@ -3,7 +3,6 @@ package org.flexlb.balance.endpoint;
 import org.flexlb.balance.delivery.DeliveryStrategy;
 import org.flexlb.balance.scheduler.ScheduledRequest;
 import org.flexlb.cache.match.CacheAwareService;
-import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.SchedulingMetadata;
@@ -56,7 +55,6 @@ import java.util.Map;
 
 import org.flexlb.dao.master.TaskInfo;
 
-import org.flexlb.testfixture.BatchSchedulingFixture;
 
 import org.flexlb.enums.TaskPhase;
 
@@ -65,6 +63,7 @@ import org.flexlb.balance.scheduler.RequestSlot.DeliveryClaim;
 import org.flexlb.balance.scheduler.PrefillQueueFlow;
 
 import org.flexlb.balance.delivery.DeliveryResult;
+import org.flexlb.testfixture.BatchSchedulingFixture;
 
 
 /**
@@ -129,7 +128,7 @@ class WorkerBatcherRequestCapacityTest {
     @Test
     void nonBatchQueueAndExecutionCapacityAreIndependent() {
         FlexlbConfig config = productionConfig();
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
         config.getDispatcher().setMaxInflightPerPrefillWorker(1);
         try (Fixture fixture = fixture(config)) {
             var endpoint = fixture.endpoint;
@@ -160,7 +159,7 @@ class WorkerBatcherRequestCapacityTest {
     void staleRouteDeliveryWaitsForStatusRecoveryOrEndpointRetirement(boolean retires)
             throws InterruptedException {
         FlexlbConfig config = productionConfig();
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
         config.getDispatcher().setMaxInflightPerPrefillWorker(1);
         try (Fixture fixture = fixture(config)) {
             var endpoint = fixture.endpoint;

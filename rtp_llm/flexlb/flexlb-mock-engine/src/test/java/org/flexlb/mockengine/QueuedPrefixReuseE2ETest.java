@@ -34,6 +34,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 
+/**
+ * Tracks queued requests as reusable prefixes become available on the mock workers.
+ */
 class QueuedPrefixReuseE2ETest {
     private static final List<Long> PREFIX = List.of(11L, 12L, 13L, 14L);
     private static final int BLOCK_SIZE = 1024;
@@ -263,6 +266,7 @@ class QueuedPrefixReuseE2ETest {
         config.queueScheduler().setDecision(decision);
         config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(1L);
         var affinity = new RoutingConfig.CacheAffinityConfig();
+        affinity.setEnabled(true);
         affinity.setMaxExtraTtftMs(1_000_000L);
         config.getRouter().getRoles().getPrefill().setCacheAffinity(affinity);
 

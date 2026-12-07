@@ -4,7 +4,6 @@ import org.flexlb.balance.endpoint.EndpointRegistry;
 import org.flexlb.balance.endpoint.PrefillEndpoint;
 import org.flexlb.cache.match.CacheAwareService;
 import org.flexlb.config.DispatcherConfig;
-import org.flexlb.config.FlexlbConfig;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.SchedulingMetadata;
 import org.flexlb.dao.loadbalance.AdmissionRejectReason;
@@ -13,6 +12,7 @@ import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RoleType;
 import org.flexlb.service.monitor.EngineHealthReporter;
 import org.flexlb.sync.status.WorkerDirectory;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -54,7 +54,7 @@ class CostBasedPrefillStrategyBlockerTest {
                                                     "outside", outside),
                                             new EndpointRegistry.PrefillRoutingEntry(
                                                     "second", secondEndpoint)));
-                    var config = new FlexlbConfig();
+                    var config = PriorityQueueFixture.create();
                     config.setDispatcher(DispatcherConfig.batch());
                     var context = new BalanceContext(config);
                     var request = new Request();

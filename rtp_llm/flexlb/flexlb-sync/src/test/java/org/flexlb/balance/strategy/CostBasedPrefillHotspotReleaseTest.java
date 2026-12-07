@@ -13,7 +13,6 @@ import org.flexlb.balance.scheduler.RequestRegistry;
 import org.flexlb.balance.scheduler.RouteDeliveryStrategy;
 import org.flexlb.balance.strategy.HotspotRedirectLimiter.Ticket;
 import org.flexlb.cache.match.CacheAwareService;
-import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.RoutingConfig;
 import org.flexlb.config.SchedulerConfig;
@@ -24,6 +23,8 @@ import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RoleType;
 import org.flexlb.service.monitor.EngineHealthReporter;
 import org.flexlb.sync.status.WorkerDirectory;
+import org.flexlb.testfixture.BatchSchedulingFixture;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -51,7 +52,9 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/** Shared redirect budget and hotspot selection for both Prefill ranking policies. */
+/**
+ * Shared redirect budget and hotspot selection for both Prefill ranking policies.
+ */
 class CostBasedPrefillHotspotReleaseTest {
 
     private final EngineHealthReporter reporter = mock(EngineHealthReporter.class);
@@ -59,14 +62,14 @@ class CostBasedPrefillHotspotReleaseTest {
     private final HotspotRedirectLimiter budget = new HotspotRedirectLimiter(nowNanos::get);
 
     private void recordColdArrival(long inputTokens) {
-        var context = tokenContext(new FlexlbConfig());
+        var context = tokenContext(PriorityQueueFixture.create());
         context.getRequest().setSeqLen(inputTokens);
         budget.recordPlacement(context, 0L);
     }
 
     @Test
     void bestHitBaselineIsPublishedOncePerRequestEvenAfterItsSampleExpires() {
-        var request = tokenContext(new FlexlbConfig());
+        var request = tokenContext(PriorityQueueFixture.create());
         java.util.stream.IntStream.range(0, 32).parallel()
                 .forEach(i -> budget.recordPlacement(request, 900));
         assertEquals(BUDGET_EXHAUSTED, budget.tryAcquire(101, 1000));
@@ -570,7 +573,7 @@ class CostBasedPrefillHotspotReleaseTest {
 
     @Test
     void oneBlockLimitUsesPoolMaximumEvenWhenOrdinaryWinnerHasLessCache() {
-        var config = new FlexlbConfig();
+        var config = PriorityQueueFixture.create();
         config.getRouter().getRoles().getPrefill().getCacheAffinity().setEnabled(false);
         config.getRouter().getRoles().getPrefill().getHotspotRelease().setTargetPolicy(MIN_PENDING_COMPUTE_WITHIN_ONE_BLOCK);
         var candidates = candidates(10, 20, 800, 750);
@@ -623,16 +626,16 @@ class CostBasedPrefillHotspotReleaseTest {
         }
         var clock = new AtomicLong();
         var hotspots = new PrefillHotspots(clock::get);
-        var config = new RoutingConfig.HotspotReleaseConfig();
+        var config = PriorityQueueFixture.hotspotRelease();
         hotspots.sample(RoleType.PREFILL, "g", pool, config);
         clock.set(MILLISECONDS.toNanos(100));
         survivors.setHotspots(hotspots.sample(RoleType.PREFILL, "g", pool, config));
     }
 
     private static FlexlbConfig tokenBalanceConfig(boolean hotspotRelease) {
-        FlexlbConfig config = new FlexlbConfig();
+        FlexlbConfig config = PriorityQueueFixture.create();
         config.getScheduler().setType(SchedulerConfig.Type.DIRECT);
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
         config.getRouter().getRoles().getPrefill()
                 .setTokenBalance(new RoutingConfig.TokenBalanceConfig());
         config.getRouter().getRoles().getPrefill()
@@ -667,7 +670,7 @@ class CostBasedPrefillHotspotReleaseTest {
         when(cache.findMatchingEngines(any())).thenReturn(localMatches(matches));
         var clock = new AtomicLong();
         var hotspots = new PrefillHotspots(clock::get);
-        var config = new RoutingConfig.HotspotReleaseConfig();
+        var config = PriorityQueueFixture.hotspotRelease();
         hotspots.sample(RoleType.PREFILL, null, fleet, config);
         hotspots.sample(RoleType.PREFILL, "g", fleet, config);
         clock.set(MILLISECONDS.toNanos(100));
@@ -716,9 +719,10 @@ class CostBasedPrefillHotspotReleaseTest {
     }
 
     private static FlexlbConfig affinityConfig() {
-        FlexlbConfig config = new FlexlbConfig();
+        FlexlbConfig config = PriorityQueueFixture.create();
         RoutingConfig.CacheAffinityConfig affinity =
                 new RoutingConfig.CacheAffinityConfig();
+        affinity.setEnabled(true);
         affinity.setMaxExtraTtftMs(10L);
         affinity.setMinPrefixHitPercent(0.0);
         config.getRouter().getRoles().getPrefill().setCacheAffinity(affinity);

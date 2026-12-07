@@ -1,4 +1,5 @@
 package org.flexlb.balance.scheduler;
+import org.flexlb.testfixture.BatchSchedulingFixture;
 import org.flexlb.testfixture.WorkerStatusTestFixtures;
 
 import ch.qos.logback.classic.Level;
@@ -111,7 +112,7 @@ class TransientCapacityQueueContractTest {
         assertEquals(List.of("request-a"), metrics.requestIdsFrom(0));
     }
 
-    
+
 
     @Test
     @Timeout(20)
@@ -119,7 +120,7 @@ class TransientCapacityQueueContractTest {
             throws Exception {
         FlexlbConfig config = config();
         config.queueScheduler().setOrdering(QueueOrderingConfig.fifo());
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
         verifyRetryWaitsForDecodeSettlementFence(config, 880_001L);
     }
 
@@ -299,7 +300,7 @@ class TransientCapacityQueueContractTest {
     @Timeout(20)
     void nonBatchKeepsCacheAffinityWhenTheSelectedPrefillHasNoKvYet() throws Exception {
         FlexlbConfig config = config();
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
         config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(16L);
         var affinity = new org.flexlb.config.RoutingConfig.CacheAffinityConfig();
         affinity.setMaxExtraTtftMs(5_000L);
@@ -635,7 +636,7 @@ class TransientCapacityQueueContractTest {
     @Timeout(20)
     void nonBatchDeliveryAlsoWakesWhenItsDecodeCapacityReturns() throws Exception {
         FlexlbConfig config = config();
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
         verifyCommittedDecodeCapacityWake(config, 602L);
     }
 
@@ -643,7 +644,7 @@ class TransientCapacityQueueContractTest {
     @Timeout(20)
     void workerReportedUnknownPrefillRequestsConsumeConfiguredRequestLimit() throws Exception {
         FlexlbConfig config = config();
-        DispatcherConfig dispatcher = DispatcherConfig.nonBatch();
+        DispatcherConfig dispatcher = BatchSchedulingFixture.unpacedNonBatch();
         dispatcher.setMaxInflightPerPrefillWorker(2);
         config.setDispatcher(dispatcher);
         config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(32L);
@@ -703,7 +704,7 @@ class TransientCapacityQueueContractTest {
     @Timeout(20)
     void sameVersionHeartbeatChargesEngineWorkAfterLocalTerminal() throws Exception {
         FlexlbConfig config = config();
-        DispatcherConfig dispatcher = DispatcherConfig.nonBatch();
+        DispatcherConfig dispatcher = BatchSchedulingFixture.unpacedNonBatch();
         dispatcher.setMaxInflightPerPrefillWorker(2);
         config.setDispatcher(dispatcher);
         config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(32L);
@@ -1335,7 +1336,7 @@ class TransientCapacityQueueContractTest {
                 metrics.placementFinished(startedAt);
             }
         }
-    
+
 @Override
         boolean hasBetterResidentPrefix(ScheduledRequest item, String group) {
             return delegate.hasBetterResidentPrefix(item, group);
@@ -1660,7 +1661,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
     void singleNonBatchSelectsLowestRunningEligibleDecode(String firstWorkerState, boolean chooseFirst) throws Exception {
         FlexlbConfig config = config();
         config.queueScheduler().setDecision(org.flexlb.config.DecisionPolicyConfig.single());
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.setDispatcher(BatchSchedulingFixture.unpacedNonBatch());
         var decode = config.getRouter().getRoles().getDecode();
         decode.getAvailability().setMaxEngineRequests(3L);
         decode.getCostEstimator().setExpression("running_size");

@@ -15,6 +15,7 @@ import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.master.CacheStatus;
 import org.flexlb.dao.route.RoleType;
 import org.flexlb.engine.grpc.EngineRpcService;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -725,7 +726,7 @@ class PrefillDispatchSmoothnessEvalTest {
     }
 
     private FlexlbConfig buildConfig(boolean productionRouting, boolean whaleConfig, String estimatorExpression) {
-        FlexlbConfig config = new FlexlbConfig();
+        FlexlbConfig config = PriorityQueueFixture.create();
         config.queueScheduler().setDecision(DecisionPolicyConfig.single());
         config.queueScheduler().setOrdering(QueueOrderingConfig.fifo());
         config.setDispatcher(DispatcherConfig.nonBatch());
@@ -740,6 +741,7 @@ class PrefillDispatchSmoothnessEvalTest {
         if (productionRouting) {
             var prefill = config.getRouter().getRoles().getPrefill();
             var affinity = new RoutingConfig.CacheAffinityConfig();
+            affinity.setEnabled(true);
             affinity.setMaxExtraTtftMs(100_000_000);
             affinity.setMinPrefixHitPercent(5);
             prefill.setCacheAffinity(affinity);

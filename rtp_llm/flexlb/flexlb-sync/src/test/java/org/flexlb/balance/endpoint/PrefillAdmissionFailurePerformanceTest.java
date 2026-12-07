@@ -4,11 +4,11 @@ import org.flexlb.balance.PlacementResult;
 import org.flexlb.balance.delivery.DeliveryStrategy;
 import org.flexlb.balance.scheduler.EndpointEventProjector;
 import org.flexlb.balance.strategy.CostBasedPrefillStrategy;
-import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.dao.master.WorkerStatusResponse;
 import org.flexlb.dao.route.RoleType;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
+import org.flexlb.testfixture.PriorityQueueFixture;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
@@ -53,8 +53,7 @@ class PrefillAdmissionFailurePerformanceTest {
         assertTrue(bean.isThreadAllocatedMemorySupported());
         bean.setThreadAllocatedMemoryEnabled(true);
         long threadId = Thread.currentThread().threadId();
-        FlexlbConfig config = new FlexlbConfig();
-        config.setDispatcher(DispatcherConfig.nonBatch());
+        FlexlbConfig config = PriorityQueueFixture.create();
         config.getDispatcher().setMaxInflightPerPrefillWorker(1);
         var delivery = mock(DeliveryStrategy.class);
         var events = mock(EndpointEventProjector.class);

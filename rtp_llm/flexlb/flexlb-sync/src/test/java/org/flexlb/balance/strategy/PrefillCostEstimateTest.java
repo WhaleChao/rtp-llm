@@ -3,7 +3,6 @@ package org.flexlb.balance.strategy;
 import org.flexlb.balance.endpoint.EndpointRegistry;
 import org.flexlb.cache.match.CacheAwareService;
 import org.flexlb.config.ConfigService;
-import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.RoutingConfig;
 import org.flexlb.dao.BalanceContext;
@@ -26,7 +25,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-/** Fleet-level work and cache estimates for queue shedding. */
+/**
+ * Fleet-level work and cache estimates for queue shedding.
+ */
 class PrefillCostEstimateTest {
     private FlexlbConfig config;
     private EndpointRegistry registry;
@@ -37,7 +38,6 @@ class PrefillCostEstimateTest {
     @BeforeEach
     void setUp() {
         config = StrategyTestSupport.config();
-        config.setDispatcher(DispatcherConfig.nonBatch());
         var balance = new RoutingConfig.TokenBalanceConfig();
         balance.setMinPrefixHitPercent(5);
         config.getRouter().getRoles().getPrefill().setTokenBalance(balance);
