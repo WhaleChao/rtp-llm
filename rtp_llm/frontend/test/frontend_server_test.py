@@ -412,6 +412,7 @@ class FrontendServerTest(TestCase):
             metric_reporter=sink, clock=lambda: clock[0], enabled=True
         )
         visitor = BackendRPCServerVisitor.__new__(BackendRPCServerVisitor)
+        visitor.pd_sep_config = SimpleNamespace(role_type=RoleType.FRONTEND)
         visitor.max_seq_len = 1024
         visitor.host_service = SimpleNamespace(service_available=False)
         visitor.fill_request_info = MagicMock()

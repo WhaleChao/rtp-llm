@@ -45,6 +45,7 @@ class AccMetrics(Enum):
     CACHE_STATUS_QPS_METRIC = "py_rtp_cache_status_qps"
     # route:
     ROUTE_QPS_METRIC = "py_rtp_route_qps"
+    DECODE_BATCH_PREFILL_OVERRIDE_QPS_METRIC = "py_rtp_decode_batch_prefill_override_qps"
     MASTER_ROUTE_QPS_METRIC = "py_rtp_master_route_qps"
     DOMAIN_ROUTE_QPS_METRIC = "py_rtp_domain_route_qps"
     MASTER_ROUTE_ERROR_QPS_METRIC = "py_rtp_master_route_error_qps"

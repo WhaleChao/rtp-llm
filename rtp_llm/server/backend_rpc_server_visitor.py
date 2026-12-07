@@ -1323,10 +1323,13 @@ class BackendRPCServerVisitor:
     async def _enqueue_routed_batches(
         self, inputs: list[GenerateInput]
     ) -> list[GenerateOutputs | FtRuntimeException]:
-        # Keep each item's route, including any Prefill already selected by Master.
-        # A Decode batch RPC can only attach to one Prefill endpoint.
+        routing_errors = {}
+        if len(inputs) > 1 and self.pd_sep_config.role_type == RoleType.DECODE:
+            routing_errors = self._pin_decode_batch_prefill(inputs)
         groups = {}
         for index, input in enumerate(inputs):
+            if index in routing_errors:
+                continue
             addresses = input.generate_config.role_addrs
             target = next(
                 (
@@ -1346,7 +1349,7 @@ class BackendRPCServerVisitor:
             )
             key = (target, prefill, input.enqueued_by_master)
             groups.setdefault(key, []).append((index, input))
-        if len(groups) == 1:
+        if len(groups) == 1 and not routing_errors:
             return await self.model_rpc_client.batch_enqueue(inputs)
 
         async def run_group(group):
@@ -1358,13 +1361,76 @@ class BackendRPCServerVisitor:
                 return [error] * len(group)
 
         results = await asyncio.gather(*(run_group(group) for group in groups.values()))
-        indexed_outputs = [
+        indexed_outputs: list[tuple[int, GenerateOutputs | FtRuntimeException]] = list(
+            routing_errors.items()
+        )
+        indexed_outputs.extend(
             (index, output)
             for group, outputs in zip(groups.values(), results)
             for (index, _), output in zip(group, outputs)
-        ]
+        )
         indexed_outputs.sort(key=lambda item: item[0])
         return [output for _, output in indexed_outputs]
+
+    @staticmethod
+    def _pin_decode_batch_prefill(
+        inputs: list[GenerateInput],
+    ) -> dict[int, FtRuntimeException]:
+        anchor = None
+        pending = []
+        errors = {}
+        for index, item in enumerate(inputs):
+            routes = item.generate_config.role_addrs
+            target = next(
+                (
+                    a.role
+                    for a in routes
+                    if a.ip and a.role in (RoleType.DECODE, RoleType.PDFUSION)
+                ),
+                None,
+            )
+            if target == RoleType.PDFUSION:
+                continue
+            current = next((a for a in routes if a.role == RoleType.PREFILL), None)
+            valid = current is not None and bool(current.ip) and 0 < current.grpc_port <= 65535
+            if anchor is None and valid:
+                anchor = current
+            if item.enqueued_by_master:
+                # Group admitted items by their original Prefill for dispatch.
+                if not valid:
+                    errors[index] = FtRuntimeException(
+                        ExceptionType.INVALID_PARAMS,
+                        "master-admitted item requires a valid Prefill target",
+                    )
+            else:
+                pending.append((index, item, current))
+
+        for index, item, current in pending:
+            if anchor is None:
+                errors[index] = FtRuntimeException(
+                    ExceptionType.INVALID_PARAMS, "batch has no valid Prefill target"
+                )
+                continue
+            routes = item.generate_config.role_addrs
+            if current is None:
+                item.generate_config.role_addrs = [*routes, anchor]
+            elif (current.ip, current.grpc_port) != (anchor.ip, anchor.grpc_port):
+                item.generate_config.role_addrs = [
+                    anchor if a.role == RoleType.PREFILL else a for a in routes
+                ]
+                route_logger.warning(
+                    "Decode batch changed Prefill for request_id=%s from %s:%s to %s:%s",
+                    item.request_id,
+                    current.ip,
+                    current.grpc_port,
+                    anchor.ip,
+                    anchor.grpc_port,
+                )
+                try:
+                    kmonitor.report(AccMetrics.DECODE_BATCH_PREFILL_OVERRIDE_QPS_METRIC, 1)
+                except Exception:
+                    route_logger.exception("failed to report Decode batch Prefill override")
+        return errors
 
     def is_backend_service_ready(self, refresh: bool = False) -> bool:
         roles: List[RoleAddr] = self.host_service.get_backend_role_addrs(
