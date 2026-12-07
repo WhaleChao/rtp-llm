@@ -60,7 +60,7 @@ CUDA13_ANNOTATIONS = {
         data = [":dist_info"],
         whl_patches = {
             "@rtp_llm//patches/flashinfer:0018-mla-staging-cpu.patch": json.encode({
-                "whls": ["flashinfer_python-0.7.5+57f949b8.cu132-py3-none-any.whl"],
+                "whls": ["flashinfer_python-0.7.6.post1+4682e296.cu132-py3-none-any.whl"],
                 "patch_strip": 1,
             }),
         },

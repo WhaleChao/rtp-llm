@@ -709,11 +709,11 @@ flash-mla==1.0.0+2e5429f \
 flash-mla-legacy==1.0.0+92fd68b.rtp1 \
     --hash=sha256:9a0d330ee0875d7bbca8772f7467a561c31627583373c1d5c06c7e183810ec7a
     # via -r deps/requirements_cuda13_arm.txt
-flashinfer-cubin==0.7.5+57f949b8.cu132 \
-    --hash=sha256:2fa84c29f933f6086512d3426b19456ea4e4cf3ed7120003b0e7f3d9a93c73c2
+flashinfer-cubin==0.7.6.post1+4682e296.cu132 \
+    --hash=sha256:4072220cbf495bf9f0d2627cd02d08c127c3fb0990d5c84e3d5cb36aa8a581d0
     # via -r deps/requirements_cuda13_arm.txt
-flashinfer-python[cu13]==0.7.5+57f949b8.cu132 \
-    --hash=sha256:ff88497cd323676e592780f8f681ffafa4663b63588ab3784b658f776d56476c
+flashinfer-python[cu13]==0.7.6.post1+4682e296.cu132 \
+    --hash=sha256:2fc1dec6496ca72a7f8b48d82e2cb16e740ac6804bf4038027030d0ca9c97e15
     # via
     #   -r deps/requirements_cuda13_arm.txt
     #   rtp-kernel

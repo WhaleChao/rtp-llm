@@ -149,8 +149,8 @@ def subscribe_deps():
 
 # Keep the release metadata aligned with both CUDA 13 requirements locks.
 _CUDA13_FLASHINFER_WHEEL_DEPS = [
-    "flashinfer-python[cu13]==0.7.5+57f949b8.cu132",
-    "flashinfer-cubin==0.7.5+57f949b8.cu132",
+    "flashinfer-python[cu13]==0.7.6.post1+4682e296.cu132",
+    "flashinfer-cubin==0.7.6.post1+4682e296.cu132",
 ]
 
 def whl_deps():

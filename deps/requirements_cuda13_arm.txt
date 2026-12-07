@@ -6,8 +6,8 @@ plotly==7.1.0
 torch==2.11.0+cu130
 torchvision==0.26.0+cu130
 mysql-connector-python
-flashinfer-python[cu13]==0.7.5+57f949b8.cu132
-flashinfer-cubin==0.7.5+57f949b8.cu132
+flashinfer-python[cu13]==0.7.6.post1+4682e296.cu132
+flashinfer-cubin==0.7.6.post1+4682e296.cu132
 
 # Self-built wheels against torch 2.11+cu130; SHAs encoded in filename.
 deep-gemm==2.8.2+55c12bf.cu132
