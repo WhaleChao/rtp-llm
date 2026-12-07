@@ -162,19 +162,16 @@ class ConfigServiceTest {
     }
 
     @Test
-    void requires_explicit_request_timeout_and_defaults_decision_lifetime() {
+    void defaultsRequestTimeoutAndPreservesExplicitOverrides() {
         assertThrows(ConfigValidationException.class, () -> new ConfigService((String) null));
         assertThrows(ConfigValidationException.class, () -> new ConfigService("   "));
-        for (String patch :
-                new String[] {"{}", "{\"requestLifecycle\":{\"decision\":{\"lifetime\":1}}}"}) {
-            assertThrows(ConfigValidationException.class, () -> ConfigService.parse(patch));
-        }
-        FlexlbConfig config = new ConfigService(ConfigTestFixtures.REQUIRED).loadBalanceConfig();
-        assertEquals(60000L, config.getRequestLifecycle().getRequest().getTimeoutMs());
-        assertEquals(2.0, config.getRequestLifecycle().getDecision().getLifetime());
-        FlexlbConfig defaults =
-                ConfigService.parse("{\"requestLifecycle\":{\"request\":{\"timeoutMs\":1}}}");
-        assertEquals(2.0, defaults.getRequestLifecycle().getDecision().getLifetime());
+        var lifecycle = ConfigService.parse("{}").getRequestLifecycle();
+        assertEquals(60_000L, lifecycle.getRequest().getTimeoutMs());
+        assertEquals(2.0, lifecycle.getDecision().getLifetime());
+        var configured = ConfigService.parse("""
+                {"requestLifecycle":{"request":{"timeoutMs":1}}}
+                """);
+        assertEquals(1L, configured.getRequestLifecycle().getRequest().getTimeoutMs());
     }
 
     @Test
@@ -184,8 +181,8 @@ class ConfigServiceTest {
         assertTrue(config.isQueue());
         assertTrue(config.isPriorityOrdering());
         assertTrue(config.isSingleDecision());
-        assertEquals(3600000L, config.queueScheduler().getQueueTimeoutMs());
-        assertEquals(2, config.getDispatcher().getMaxInflightPerPrefillWorker());
+        assertEquals(60_000L, config.queueScheduler().getQueueTimeoutMs());
+        assertEquals(128, config.getDispatcher().getMaxInflightPerPrefillWorker());
         var prefill = config.getRouter().getRoles().getPrefill();
         assertEquals(
                 RoutingConfig.EstimatorType.FORMULA, prefill.getExecutionTimeEstimator().getType());

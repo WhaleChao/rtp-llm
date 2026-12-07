@@ -15,7 +15,7 @@ public final class SchedulerConfig {
     private NettyMemoryReporterConfig nettyMemoryReporter = new NettyMemoryReporterConfig();
 
     /** Maximum time a request may remain owned by the QUEUE scheduler. */
-    private long queueTimeoutMs = 3_600_000L;
+    private long queueTimeoutMs = 60_000L;
 
     /** Maximum queue entries examined per candidate requested by the planner. */
     private double scanBudgetMultiplier = 2.0;

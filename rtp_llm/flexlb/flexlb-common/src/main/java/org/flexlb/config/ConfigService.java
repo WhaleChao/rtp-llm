@@ -43,7 +43,7 @@ public class ConfigService {
     private final StartupDecisionTopology startupDecisionTopology;
     private final Object updateLock = new Object();
 
-    private int configSchemaVersion = ConfigSchemaVersion.V0_COMPATIBILITY;
+    private int configSchemaVersion = ConfigSchemaVersion.STANDARD;
 
     /**
      * Compatibility constructor for direct construction in tests and embedders.
@@ -55,7 +55,7 @@ public class ConfigService {
     public ConfigService(String document) {
         if (document == null || document.isBlank()) {
             throw new ConfigValidationException(
-                    FLEXLB_CONFIG_ENV, "is required; configure requestLifecycle.request.timeoutMs");
+                    FLEXLB_CONFIG_ENV, "must not be null or blank");
         }
         FlexlbConfig config = parse(document);
         this.currentFlexlbConfig = new AtomicReference<>(config);
@@ -71,7 +71,6 @@ public class ConfigService {
         }
         parsers.forEach(ConfigDocumentParserResolver::register);
         FlexlbConfig defaults = new FlexlbConfig();
-        defaults.getRequestLifecycle().getRequest().setTimeoutMs(300_000L);
         this.currentFlexlbConfig = new AtomicReference<>(defaults);
         this.currentModelServiceConfig = new AtomicReference<>();
         initializeConfigSources();

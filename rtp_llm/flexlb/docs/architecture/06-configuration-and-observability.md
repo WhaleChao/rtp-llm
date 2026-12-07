@@ -45,7 +45,7 @@ native allocation 的实际占用仍取决于负载。
 来源选择和连接参数在启动时确定，修改它们需要重启进程。
 
 三种来源都返回原始字符串，复用 `ConfigDocumentParserResolver` 和 v0/v3 解析器：
-优先使用文档内的 `schemaVersion`，否则使用 `FLEXLB_CONFIG_SCHEMA_VERSION`（默认 `0`）。
+优先使用文档内的 `schemaVersion`，否则使用 `FLEXLB_CONFIG_SCHEMA_VERSION`（默认 `3`，旧格式可指定 `0`）。
 UniConfig 和 Nacos 的内容直接使用同一种配置 JSON，不增加包装层。
 
 格式归一化后，由现有 `FlexlbConfigMerger` 执行递归部分更新：
@@ -54,7 +54,7 @@ UniConfig 和 Nacos 的内容直接使用同一种配置 JSON，不增加包装�
 变化会替换整个分支，避免保留新模式不支持的抢占或凑批参数。`scheduler`、`dispatcher`
 自身的 `type` 字段变化仍按递归覆盖处理，
 保留未出现的兄弟字段。v3 文档 `{"schemaVersion":3}` 是 no-op；
-没有显式版本的 `{}` 则按版本选择规则解析，默认走 v0 兼容转换。
+没有显式版本的 `{}` 则按版本选择规则解析，默认保留当前配置。
 每次合并后都使用与 `FLEXLB_CONFIG` 相同的严格解析和跨字段校验：
 
 - 拒绝重复 key、未知字段、`null`、标量 coercion、数值枚举和尾随 JSON；

@@ -90,6 +90,7 @@ class PrefillQueueSheddingConfigTest {
 
     @Test void explicitDisableRemovesEvictionAndTheSheddingDeadline() {
         var config = parse("{\"enable\":false}");
+        config.queueScheduler().setQueueTimeoutMs(3_600_000L);
         assertNull(config.queueScheduler().activePrefillQueueShedding());
         assertEquals(3_601_000L, config.queueScheduler().resolveExpiresAtMs(1_000L));
         assertThrows(RuntimeException.class, () -> parse("{\"enable\":\"false\"}"));

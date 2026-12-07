@@ -103,13 +103,36 @@ class ConfigServiceTest {
     }
 
     @Test
-    void treatsEmptyV2ObjectAsCompatibilityDefaults() {
+    void usesStandardDefaultsForAnEmptyDocument() {
         FakeConfigSource source = new FakeConfigSource("Nacos", 200, "{}");
 
         ConfigService service = createService(List.of(environmentSource(Map.of()), source));
 
-        assertThat(service.loadBalanceConfig().isDirect()).isTrue();
+        assertThat(service.loadBalanceConfig().isQueue()).isTrue();
         assertThat(service.loadBalanceConfig().isBatchDispatch()).isFalse();
+    }
+
+    @Test
+    void loadsRouterOverridesWithoutRepeatingSchedulingDefaults() {
+        String expression = "64.866258 + 0.0031204401 * sum(computeTokens) + 0.0000628035 * sum(hitCacheTokens)";
+        String router = """
+                {"router":{"roles":{
+                  "prefill":{"executionTimeEstimator":{"expression":"%s"},
+                            "cacheAffinity":{"maxExtraTtftMs":30000,"minPrefixHitPercent":30}},
+                  "decode":{"availability":{"maxRunningStreamSize":128}}
+                }}}
+                """.formatted(expression);
+        var service = createService(List.of(environmentSource(Map.of("FLEXLB_CONFIG", router))));
+        var config = service.loadBalanceConfig();
+        assertThat(config.getSchemaVersion()).isEqualTo(3);
+        assertThat(config.queueScheduler().getQueueTimeoutMs()).isEqualTo(60_000L);
+        assertThat(config.getDispatcher().getMaxInflightPerPrefillWorker()).isEqualTo(128);
+        assertThat(config.getRequestLifecycle().getRequest().getTimeoutMs()).isEqualTo(60_000L);
+        var roles = config.getRouter().getRoles();
+        assertThat(roles.getPrefill().getExecutionTimeEstimator().getExpression()).isEqualTo(expression);
+        assertThat(roles.getPrefill().getCacheAffinity().getMaxExtraTtftMs()).isEqualTo(30_000);
+        assertThat(roles.getPrefill().getCacheAffinity().getMinPrefixHitPercent()).isEqualTo(30);
+        assertThat(roles.getDecode().getAvailability().getMaxRunningStreamSize()).isEqualTo(128);
     }
 
     @Test

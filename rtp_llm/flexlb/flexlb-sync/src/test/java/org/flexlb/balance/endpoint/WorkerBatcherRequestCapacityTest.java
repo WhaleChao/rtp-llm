@@ -259,21 +259,22 @@ class WorkerBatcherRequestCapacityTest {
     }
 
     @Test
-    void defaultBatchLimitAllowsTwoReservationsAndReopensAfterRelease() {
+    void defaultBatchLimitReopensAfterAReservationIsReleased() {
+        int expectedLimit = 128;
         FlexlbConfig config = productionConfig();
         try (Fixture fixture = fixture(config)) {
             var items = new ArrayList<ScheduledRequest>();
             var reservations = new ArrayList<PrefillState.BatchReservation>();
             try {
-                for (long id = 1L; id <= 3L; id++) {
+                for (long id = 1L; id <= expectedLimit + 1; id++) {
                     ScheduledRequest queued = item(config, fixture.endpoint, id);
                     items.add(queued);
-                    assertEquals(2, queued.maxInflightBatchesPerPrefillWorker());
+                    assertEquals(expectedLimit, queued.maxInflightBatchesPerPrefillWorker());
                     assertTrue(
                             EndpointTestSupport.offer(fixture.endpoint, queued),
                             "BATCH does not impose an additional request-count limit on the waiting queue");
                 }
-                for (int index = 0; index < 2; index++) {
+                for (int index = 0; index < expectedLimit; index++) {
                     var result =
                             fixture.endpoint.reserveBatch(
                                     items.get(index),
@@ -284,9 +285,9 @@ class WorkerBatcherRequestCapacityTest {
                 }
                 assertEquals(
                         PrefillState.CapacityStatus.CAPACITY_FULL,
-                        fixture.endpoint.reserveBatch(items.get(2), 102L, 2).status());
+                        fixture.endpoint.reserveBatch(items.getLast(), 100L + expectedLimit, expectedLimit).status());
                 reservations.removeFirst().close();
-                var replacement = fixture.endpoint.reserveBatch(items.get(2), 102L, 2);
+                var replacement = fixture.endpoint.reserveBatch(items.getLast(), 100L + expectedLimit, expectedLimit);
                 assertEquals(PrefillState.CapacityStatus.ACQUIRED, replacement.status());
                 reservations.add(replacement.reservation());
             } finally {

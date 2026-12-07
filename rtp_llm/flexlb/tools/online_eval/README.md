@@ -138,8 +138,8 @@ prefill performance formula is
 `router.roles.prefill.executionTimeEstimator.expression`; there is no separate
 formula environment variable. Omitting the estimator uses
 `sum(computeTokens) + 0.3*sum(hitCacheTokens)`; the shipped `master_fixed_window.json`
-sets its DSv4 fit explicitly. Schema 3 requires request `timeoutMs`; decision `lifetime` defaults to 2.0.
-`dispatcher.maxInflightPerPrefillWorker` defaults to 2: batches for BATCH, requests
+sets its DSv4 fit explicitly. Request `timeoutMs` defaults to 60000 ms and decision `lifetime` defaults to 2.0.
+`dispatcher.maxInflightPerPrefillWorker` defaults to 128: batches for BATCH, requests
 for NON_BATCH / DIRECT. Values in this benchmark's templates are workload
 settings, not Java defaults; set them through `FLEXLB_CONFIG` or `PROCESS_CONFIG_FILE`.
 

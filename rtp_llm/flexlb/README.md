@@ -160,13 +160,13 @@ The online loader accepts schema 3 only. Duplicate keys, unknown or inactive fie
 | Setting                                             | Schema 3 behavior                                                                                                                                                                                                                                                      |
 | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `scheduler.prefillQueueShedding`                    | Enabled by default with QUEUE and NON_BATCH. Set `{"enable": false}` and restart the Master to disable early eviction and its default 60-second queue wait cap.                                                                                                        |
-| `dispatcher.maxInflightPerPrefillWorker`            | Positive integer, default 2 in every mode. BATCH counts batches; NON_BATCH / DIRECT count requests at delivery. Waiting requests do not use execution slots.                                                                                                           |
+| `dispatcher.maxInflightPerPrefillWorker`            | Positive integer, default 128 in every mode. BATCH counts batches; NON_BATCH / DIRECT count requests at delivery. Waiting requests do not use execution slots.                                                                                                           |
 | `dispatcher.fetchAttachTimeoutMs`                   | Positive integer, default 3000 ms. BATCH sends this as Engine `fetch_attach_timeout_ms`, limiting the wait for `FetchResponse` attachment. Engine caps it by the remaining request timeout when present. Once attached, this timer does not limit generation duration. |
 | Prefill ownership                                   | Work remains tracked until authoritative completion, safe rollback or retirement. PDFUSION has no distinct Prefill-completion signal, so its ownership lasts through request termination.                                                                              |
-| `requestLifecycle.request.timeoutMs`                | Required positive integer; maximum request inactivity in milliseconds, renewed by matching Engine request status. No default.                                                                                                                                          |
+| `requestLifecycle.request.timeoutMs`                | Positive integer, default 60000 ms. Matching Engine request status renews the inactivity deadline.                                                                                                                                          |
 | `workerRegistry.health.cleanupIntervalMs`           | Positive integer, default 3000 ms; scan interval for retiring workers whose status exceeds `statusStaleAfterMs`.                                                                                                                                                       |
 | `requestLifecycle.decision.lifetime`                | Finite number ≥ 1, default 2.0. At delivery, remaining Prefill time (including waiting) × lifetime + 10000 ms sets the deadline. Only observed running predecessors consume elapsed time; unstarted work keeps its full estimate. Independent of request age.          |
-| `scheduler.queueTimeoutMs`                          | QUEUE only, positive, default 3600000 ms; actual queue TTL. DIRECT has no queue timer and rejects this field.                                                                                                                                                          |
+| `scheduler.queueTimeoutMs`                          | QUEUE only, positive, default 60000 ms; actual queue TTL. DIRECT has no queue timer and rejects this field.                                                                                                                                                          |
 | Removed capacity controls                           | `scheduler.capacity` and delivered-not-accepted count limits are removed. Per-Prefill concurrency uses the single dispatcher limit; lifetimes bound waiting. The old `maxUncachedTokens` field is rejected.                                                            |
 | Removed routing controls                            | Prefill candidate randomization/LRU and outlier filters, legacy Decode decay controls/outlier filters, and output-estimate truncation are rejected.                                                                                                                    |
 | `router.roles.decode.costEstimator.expression`      | Default `kvcache_used_ratio`; smallest cost wins within the same availability tier. Using `max_running_size` requires a positive `availability.maxEngineRequests`.                                                                                                     |
@@ -224,13 +224,14 @@ Omit `router.roles.decode.costEstimator` to balance by KV usage ratio. Set its
 
 `workerRegistry`, `observability.cacheHit`, and `router.groupSelector` remain available.
 
-Only schema 3 is accepted. Write the configuration directly with explicit values for
-`requestLifecycle.request.timeoutMs`, which has no default. A matching Engine request
+Configuration documents default to schema 3. Legacy v0 deployments can set
+`FLEXLB_CONFIG_SCHEMA_VERSION=0` or declare `"schemaVersion": 0` in the document.
+`requestLifecycle.request.timeoutMs` defaults to 60000 ms. A matching Engine request
 status renews this deadline. Once it expires, FlexLB releases the exact local
 request and its reservations even if delivery acknowledgement or Engine request status is missing.
 Only priority preemption may send an Engine Cancel RPC. Delivery uncertainty,
 request inactivity expiry, and client-cancellation bookkeeping remain local to the Master.
-`requestLifecycle.decision.lifetime` defaults to 2.0. There is no legacy-schema conversion layer.
+`requestLifecycle.decision.lifetime` defaults to 2.0.
 
 `MODEL_SERVICE_CONFIG` still describes service discovery and endpoint topology; it is
 not a second FlexLB behavior configuration:

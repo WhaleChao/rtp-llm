@@ -11,7 +11,7 @@ import com.fasterxml.jackson.annotation.JsonAlias;
 @Getter
 @Setter
 public final class DispatcherConfig {
-    public static final int DEFAULT_MAX_INFLIGHT_PER_PREFILL_WORKER = 2;
+    public static final int DEFAULT_MAX_INFLIGHT_PER_PREFILL_WORKER = 128;
     public static final int DEFAULT_MAX_INFLIGHT_PER_ENCODER_WORKER = Integer.MAX_VALUE;
     public static final int DEFAULT_FETCH_ATTACH_TIMEOUT_MS = 60_000;
 
