@@ -3,6 +3,7 @@ package org.flexlb.balance.strategy;
 import org.flexlb.balance.endpoint.EndpointRegistry;
 import org.flexlb.balance.endpoint.PrefillEndpoint;
 import org.flexlb.cache.match.CacheAwareService;
+import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.SchedulingMetadata;
@@ -53,7 +54,9 @@ class CostBasedPrefillStrategyBlockerTest {
                                                     "outside", outside),
                                             new EndpointRegistry.PrefillRoutingEntry(
                                                     "second", secondEndpoint)));
-                    var context = new BalanceContext(new FlexlbConfig());
+                    var config = new FlexlbConfig();
+                    config.setDispatcher(DispatcherConfig.batch());
+                    var context = new BalanceContext(config);
                     var request = new Request();
                     request.setRequestId("1");
                     request.setSeqLen(100L);

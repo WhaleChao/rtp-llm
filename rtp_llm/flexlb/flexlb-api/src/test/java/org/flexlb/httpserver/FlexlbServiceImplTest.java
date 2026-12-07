@@ -100,7 +100,7 @@ class FlexlbServiceImplTest {
     @ValueSource(strings = {"007", "+7", "-0", "request-a", "9223372036854775808", "8"})
     void rejectsBatchIdsThatCannotMatchTheEngineBeforeRouting(String requestId) {
         FlexlbConfig config = routingConfig();
-        config.setDispatcher(new DispatcherConfig());
+        config.setDispatcher(DispatcherConfig.batch());
         when(configService.loadBalanceConfig()).thenReturn(config);
         StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer =
                 mock(StreamObserver.class);
@@ -130,7 +130,7 @@ class FlexlbServiceImplTest {
     @Test
     void batchGenerationRequestsMissingInputBeforeSubmittingTheResentRequest() {
         FlexlbConfig config = routingConfig();
-        config.setDispatcher(new DispatcherConfig());
+        config.setDispatcher(DispatcherConfig.batch());
         when(configService.loadBalanceConfig()).thenReturn(config);
         var scheduler = mock(RequestScheduler.class);
         when(scheduler.submit(any()))
@@ -188,7 +188,7 @@ class FlexlbServiceImplTest {
     @Test
     void batchGenerationRejectsMalformedInputBeforeRouting() {
         FlexlbConfig config = routingConfig();
-        config.setDispatcher(new DispatcherConfig());
+        config.setDispatcher(DispatcherConfig.batch());
         when(configService.loadBalanceConfig()).thenReturn(config);
         StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer =
                 mock(StreamObserver.class);
@@ -214,7 +214,7 @@ class FlexlbServiceImplTest {
     @ValueSource(longs = {7L, 9007199254740993L, Long.MIN_VALUE, Long.MAX_VALUE})
     void batchRoutingKeepsLargeEngineIdsAsExactStrings(long requestId) {
         FlexlbConfig config = routingConfig();
-        config.setDispatcher(new DispatcherConfig());
+        config.setDispatcher(DispatcherConfig.batch());
         when(configService.loadBalanceConfig()).thenReturn(config);
         when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(false);
         when(routeService.route(any()))
@@ -244,7 +244,7 @@ class FlexlbServiceImplTest {
     @Test
     void batchEncoderRoutingDoesNotRequireAnEngineGenerationPayload() {
         FlexlbConfig config = routingConfig();
-        config.setDispatcher(new DispatcherConfig());
+        config.setDispatcher(DispatcherConfig.batch());
         when(configService.loadBalanceConfig()).thenReturn(config);
         when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(false);
         when(routeService.route(any()))

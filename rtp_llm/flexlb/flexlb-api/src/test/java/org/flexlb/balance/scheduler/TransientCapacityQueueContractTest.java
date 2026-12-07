@@ -450,7 +450,7 @@ class TransientCapacityQueueContractTest {
         config.queueScheduler()
                 .setOrdering(
                         "FIFO".equals(ordering)
-                                ? new QueueOrderingConfig()
+                                ? QueueOrderingConfig.fifo()
                                 : QueueOrderingConfig.priority());
         config.queueScheduler().getOrdering().setPreemption(null);
         config.getDispatcher().setType(delivery);
@@ -570,7 +570,7 @@ class TransientCapacityQueueContractTest {
     @Timeout(20)
     void queuedRequestKeepsItsCommittedDecodeWhenStatusChangesBeforeDispatch() throws Exception {
         FlexlbConfig config = config();
-        config.queueScheduler().setOrdering(new QueueOrderingConfig());
+        config.queueScheduler().setOrdering(QueueOrderingConfig.fifo());
         assertEquals(DecodeMode.WAIT_AT_PLACEMENT, DecodeMode.from(config));
 
         try (Fixture fixture = new Fixture(null, config)) {
@@ -1356,6 +1356,7 @@ class TransientCapacityQueueContractTest {
 
         private long placementStarted(BalanceContext context) {
             String requestId = context.getRequestId();
+            placementRequestIds.add(requestId);
             totalAttempts.incrementAndGet();
             attemptsByRequest
                     .computeIfAbsent(requestId, ignored -> new AtomicInteger())
@@ -1596,7 +1597,7 @@ private static WorkerEndpoint publishEndpoint(
         try {
             WorkerStatus.PreparedStatus prepared = WorkerStatusTestFixtures.prepare(status, WorkerStatusTestFixtures.observation(status, response));
             WorkerEndpoint endpoint = registry
-                    .publishPreparedEndpoint(address, status, prepared)
+                    .publishPreparedEndpoint(status.getLogicalIpPort(), status, prepared)
                     .endpoint();
             return endpoint;
         } finally {
@@ -1639,7 +1640,7 @@ private static WorkerEndpoint publishEndpoint(
             }
             assertTrue(result.get(2, TimeUnit.SECONDS).isSuccess());
             assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
-            assertEquals(delivery == DispatcherConfig.Type.BATCH ? List.of(604L) : List.of(),
+            assertEquals(delivery == DispatcherConfig.Type.BATCH ? List.of("604") : List.of(),
                     fixture.submission.requestIds());
         }
     }
@@ -1675,7 +1676,12 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             }
             fixture.runtime.applyStatus(fixture.decodeStatus, idleStatus);
             if (firstWorkerState.equals("unavailable")) {
-                fixture.decodeStatus.beginRetirementAfterEndpointGateClosed();
+                fixture.decodeStatus.lock.lock();
+                try {
+                    fixture.decodeStatus.beginRetirementAfterEndpointGateClosed();
+                } finally {
+                    fixture.decodeStatus.lock.unlock();
+                }
             }
             // Actual running load on the second worker is one in every case.
             // The idle worker can have queued placements or issued permits despite zero running.
@@ -1699,7 +1705,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
                     Response result = assertDoesNotThrow(() -> request.get(2, TimeUnit.SECONDS),
                             "a healthy Decode with sufficient capacity is available: " + firstWorkerState);
                     assertTrue(result.isSuccess(), result.getErrorMessage());
-                    String expected = chooseFirst ? first.ipPort() : fixture.decodeEndpoints.get(1).ipPort();
+                    String expected = chooseFirst ? fixture.decodeStatus.getIpPort() : fixture.decodeEndpoints.get(1).getStatus().getIpPort();
                     assertEquals(expected, decodeAddress(result), firstWorkerState);
                 } finally {
                     permits.forEach(DecodeEndpoint.EngineDispatchPermit::release);
@@ -1752,7 +1758,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
                     assertTrue(delivered.isSuccess(), delivered.getErrorMessage());
                     assertEquals(Fixture.PREFILL_ADDRESS, prefillAddress(delivered));
                     assertEquals(spare.getIpPort(), decodeAddress(delivered));
-                    assertEquals(List.of(requestId), fixture.submission.requestIds());
+                    assertEquals(List.of(String.valueOf(requestId)), fixture.submission.requestIds());
                     assertEquals(List.of(spare.getIpPort()), fixture.submission.decodeAddresses());
                     assertEquals(1L, fixture.decodeEndpoint.routingView().dispatchUsage().occupiedRequests());
                     assertNull(fixture.decodeEndpoint.reservationHandle(String.valueOf(requestId)),
@@ -1821,7 +1827,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             assertEquals(cancelLater, other.isDone());
             assertEquals(1L, fixture.decodeEndpoint.routingView().engineCapacityUsed());
             if (delivery == DispatcherConfig.Type.BATCH) {
-                assertEquals(List.of(expectedFirst), fixture.submission.requestIds());
+                assertEquals(List.of(String.valueOf(expectedFirst)), fixture.submission.requestIds());
             }
         }
     }
@@ -1849,7 +1855,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             assertTrue(response.isSuccess());
             assertEquals("127.0.0.1:18081", decodeAddress(response));
             assertEquals(1, fixture.decodeEndpoint.routingView().engineCapacityUsed());
-            assertEquals(delivery == DispatcherConfig.Type.BATCH ? List.of(302L) : List.of(),
+            assertEquals(delivery == DispatcherConfig.Type.BATCH ? List.of("302") : List.of(),
                     fixture.submission.requestIds());
         }
     }
@@ -1881,7 +1887,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             assertTrue(response.isSuccess());
             assertEquals("127.0.0.1:18081", decodeAddress(response));
             assertEquals(1, fixture.decodeEndpoint.routingView().engineCapacityUsed());
-            assertEquals(delivery == DispatcherConfig.Type.BATCH ? List.of(301L) : List.of(),
+            assertEquals(delivery == DispatcherConfig.Type.BATCH ? List.of("301") : List.of(),
                     fixture.submission.requestIds());
         }
     }
@@ -1904,7 +1910,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
 
             assertTrue(fixture.submission.awaitCommands(
                     1, 2, TimeUnit.SECONDS));
-            assertEquals(List.of(262L), fixture.submission.requestIds());
+            assertEquals(List.of("262"), fixture.submission.requestIds());
             assertFalse(fixture.submission.awaitCommands(
                     1, 200, TimeUnit.MILLISECONDS));
         }
@@ -1945,7 +1951,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
 
             assertTrue(fixture.submission.awaitCommands(
                     1, 2, TimeUnit.SECONDS));
-            assertEquals(List.of(251L), fixture.submission.requestIds());
+            assertEquals(List.of("251"), fixture.submission.requestIds());
             assertFalse(fixture.submission.awaitCommands(
                     1, 200, TimeUnit.MILLISECONDS));
         }
@@ -2011,7 +2017,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
                     2_000L);
             publishDecode(fixture, "127.0.0.2", 1_000L, false);
             assertTrue(a.get(2, TimeUnit.SECONDS).isSuccess());
-            assertEquals(List.of(997_001L), fixture.submission.requestIds());
+            assertEquals(List.of("997001"), fixture.submission.requestIds());
             fixture.releaseCapacity();
             if (!cancelMiddle) {
                 assertTrue(b.get(2, TimeUnit.SECONDS).isSuccess());
@@ -2024,7 +2030,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
                 fixture.runtime.applyStatus(fixture.prefillStatus, finished);
             }
             assertTrue(c.get(2, TimeUnit.SECONDS).isSuccess());
-            assertEquals(cancelMiddle ? List.of(997_001L, 997_003L) : List.of(997_001L, 997_002L, 997_003L),
+            assertEquals(cancelMiddle ? List.of("997001", "997003") : List.of("997001", "997002", "997003"),
                     fixture.submission.requestIds());
         }
     }
@@ -2048,7 +2054,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             fixture.submission.unblockPreparation();
             assertTrue(a.get(2, TimeUnit.SECONDS).isSuccess());
             assertTrue(b.get(2, TimeUnit.SECONDS).isSuccess());
-            assertEquals(List.of(998_001L, 998_002L), fixture.submission.requestIds());
+            assertEquals(List.of("998001", "998002"), fixture.submission.requestIds());
             assertEquals(1, d2.routingView().totalLoad());
             assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
             assertEquals(0, d2.resourceSnapshot().activeDispatchPermits());
@@ -2093,7 +2099,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             assertTrue(first.isSuccess());
             assertEquals("127.0.0.2:18081", decodeAddress(first));
             assertFalse(b.isDone());
-            assertEquals(List.of(993_101L), fixture.submission.requestIds());
+            assertEquals(List.of("993101"), fixture.submission.requestIds());
 
             if (recovery.equals("stop")) {
                 fixture.runtime.close();
@@ -2111,13 +2117,13 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             fixture.runtime.applyStatus(fixture.decodeStatus,
                     statusResponse(RoleType.DECODE, 13L, false));
             assertEquals("127.0.0.2:18081", decodeAddress(first));
-            assertEquals(List.of(993_101L), fixture.submission.requestIds());
+            assertEquals(List.of("993101"), fixture.submission.requestIds());
             if (recovery.equals("recover")) {
                 assertFalse(b.isDone());
                 fixture.runtime.applyStatus(fixture.prefillStatus,
                         statusResponse(RoleType.PREFILL, 3L, false));
                 assertTrue(b.get(2, TimeUnit.SECONDS).isSuccess());
-                assertEquals(List.of(993_101L, 993_102L), fixture.submission.requestIds());
+                assertEquals(List.of("993101", "993102"), fixture.submission.requestIds());
             }
             assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
         }
@@ -2153,7 +2159,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             Response response = c.get(2, TimeUnit.SECONDS);
             assertTrue(response.isSuccess());
             assertEquals("127.0.0.2:18081", decodeAddress(response));
-            assertEquals(List.of(999_003L), fixture.submission.requestIds());
+            assertEquals(List.of("999003"), fixture.submission.requestIds());
             assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
         }
     }
@@ -2189,7 +2195,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
                 assertFalse(a.isDone());
                 fixture.releaseCapacity();
                 assertTrue(a.get(2, TimeUnit.SECONDS).isSuccess());
-                assertEquals(List.of(996_002L, 996_001L), fixture.submission.requestIds());
+                assertEquals(List.of("996002", "996001"), fixture.submission.requestIds());
             } else {
                 assertFalse(fixture.submission.awaitCommands(1, 100, TimeUnit.MILLISECONDS),
                         "the spare Decode fits B but may not reorder the Prefill queue");
@@ -2204,7 +2210,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
                 Response response = b.get(2, TimeUnit.SECONDS);
                 assertTrue(response.isSuccess());
                 assertEquals("127.0.0.2:18081", decodeAddress(response));
-                assertEquals(priority < 50 ? List.of(996_002L) : List.of(996_001L, 996_002L),
+                assertEquals(priority < 50 ? List.of("996002") : List.of("996001", "996002"),
                         fixture.submission.requestIds());
             }
             assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());

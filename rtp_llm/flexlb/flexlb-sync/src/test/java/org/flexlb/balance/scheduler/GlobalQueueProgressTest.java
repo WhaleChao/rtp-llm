@@ -818,7 +818,7 @@ private final Set<Long> replanOnce = ConcurrentHashMap.newKeySet();
 
 @Test
     void workloadConflictRetriesWithoutWaitingForCapacity() throws Exception {
-        try (Fixture f = new Fixture(RoleType.PREFILL)) {
+        try (Fixture f = new Fixture(RoleType.PREFILL, false, false)) {
             f.replanOnce.add(91L);
             f.submit(91L, "g1");
             awaitCondition(() -> f.admitted.contains(91L));

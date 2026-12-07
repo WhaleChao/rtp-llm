@@ -16,6 +16,7 @@ import org.flexlb.balance.strategy.RandomStrategy;
 import org.flexlb.balance.strategy.SelectedRole;
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.FlexlbConfig;
+import org.flexlb.config.SchedulerConfig;
 import org.flexlb.config.ModelMetaConfig;
 import org.flexlb.config.TrafficPolicyConfig;
 import org.flexlb.config.VictimStage;
@@ -219,7 +220,7 @@ class DefaultRouterTest {
         when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.PREFILL, RoleType.DECODE));
         DefaultRouter router = router();
         BalanceContext context = context(7L);
-        context.getConfig().setScheduler(org.flexlb.config.SchedulerConfig.direct());
+        context.getConfig().setScheduler(SchedulerConfig.direct());
         SchedulingTestConfig.useNonBatchDispatcher(context.getConfig());
         SelectionFixture prefill = selection(RoleType.PREFILL, 7L, "p", 8001, "g1");
         var ticket = mock(HotspotRedirect.class);
@@ -263,7 +264,7 @@ class DefaultRouterTest {
         when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.PREFILL, RoleType.DECODE));
         DefaultRouter router = router();
         BalanceContext context = context(8L);
-        context.getConfig().setScheduler(org.flexlb.config.SchedulerConfig.direct());
+        context.getConfig().setScheduler(SchedulerConfig.direct());
         SchedulingTestConfig.useNonBatchDispatcher(context.getConfig());
         SelectionFixture prefill = selection(RoleType.PREFILL, 8L, "p", 8001, "g1");
         SelectionFixture decode = selection(RoleType.DECODE, 8L, "d", 8002, "g1");
@@ -274,7 +275,7 @@ class DefaultRouterTest {
         when(decodeSelector.select(context, DecodeBinding.capture(context), "g1"))
                 .thenReturn(PlacementResult.success(decode.selection));
         when(((DecodeEndpoint) decode.endpoint)
-                        .reserve(eq(decode.pin), eq("8"), eq(32L), eq(48L), eq(50)))
+                        .reserve(eq(decode.pin), eq("8"), eq(32L), eq(48L), eq(50), isNull(), anyLong()))
                 .thenReturn(reservation);
         stubDecodePermit((DecodeEndpoint) decode.endpoint, reservation);
         if (stale) {
@@ -307,7 +308,7 @@ class DefaultRouterTest {
     void directAdmissionPassesZeroAndUnknownTimeToLifecycle(boolean unknown) {
         when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.PREFILL));
         BalanceContext context = context(81L);
-        context.getConfig().setScheduler(org.flexlb.config.SchedulerConfig.direct());
+        context.getConfig().setScheduler(SchedulerConfig.direct());
         SchedulingTestConfig.useNonBatchDispatcher(context.getConfig());
         SelectionFixture selected = selection(RoleType.PREFILL, 81L, "p", 8001, "g1");
         when(selected.selection.prefillWorkMs()).thenReturn(0L);
@@ -342,7 +343,7 @@ class DefaultRouterTest {
             throws Exception {
         when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.PREFILL, RoleType.DECODE));
         BalanceContext context = context(9L);
-        context.getConfig().setScheduler(org.flexlb.config.SchedulerConfig.direct());
+        context.getConfig().setScheduler(SchedulerConfig.direct());
         SchedulingTestConfig.useNonBatchDispatcher(context.getConfig());
         when(configService.loadBalanceConfig()).thenReturn(context.getConfig());
         requests =
@@ -414,7 +415,7 @@ class DefaultRouterTest {
             throws Exception {
         when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.PREFILL));
         BalanceContext context = context(10L);
-        context.getConfig().setScheduler(org.flexlb.config.SchedulerConfig.direct());
+        context.getConfig().setScheduler(SchedulerConfig.direct());
         SchedulingTestConfig.useNonBatchDispatcher(context.getConfig());
         when(configService.loadBalanceConfig()).thenReturn(context.getConfig());
         requests =
@@ -675,6 +676,7 @@ class DefaultRouterTest {
         when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.PREFILL, RoleType.DECODE));
         DefaultRouter router = router();
         BalanceContext context = context(52L);
+        context.getConfig().setScheduler(SchedulerConfig.direct());
         SelectionFixture prefill = selection(RoleType.PREFILL, 52L, "p", 8001, "g1");
         when(prefillSelector.select(context, RoleType.PREFILL, null))
                 .thenReturn(PlacementResult.success(prefill.selection));

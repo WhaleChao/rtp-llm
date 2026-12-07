@@ -255,7 +255,8 @@ class SchedulingErrorCodeMatrixTest {
                         ? QueueOrderingConfig.priority() : QueueOrderingConfig.fifo());
                 decision.setType(DecisionPolicyConfig.Type.valueOf(parts[1]));
                 config.queueScheduler().setDecision(decision);
-                config.getDispatcher().setType(DispatcherConfig.Type.valueOf(parts[2]));
+                config.setDispatcher(DispatcherConfig.Type.valueOf(parts[2]) == DispatcherConfig.Type.BATCH
+                        ? DispatcherConfig.batch() : DispatcherConfig.nonBatch());
             }
             config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(1L);
             config.getDispatcher().setMaxInflightPerPrefillWorker(prefillCapacity);

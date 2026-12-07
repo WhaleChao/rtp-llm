@@ -280,7 +280,7 @@ class QueuedPrefixReuseE2ETest {
         context.getRequest().setBlockCacheKeys(PREFIX);
         context.getRequest().setCacheKeyBlockSize(BLOCK_SIZE);
         var input = inputWithBlockKeys(id, INPUT, PREFIX).toBuilder();
-        input.getGenerateConfigBuilder().setMaxNewTokens(8);
+        input.getGenerateConfigBuilder().setCanUsePdSeparation(true).setMaxNewTokens(8);
         context.setGenerateInputPb(input.build().toByteString());
         return context;
     }

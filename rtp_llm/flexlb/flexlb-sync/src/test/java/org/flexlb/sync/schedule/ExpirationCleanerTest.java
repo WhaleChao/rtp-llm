@@ -39,7 +39,7 @@ class ExpirationCleanerTest {
                 ConfigService.parse(
                         """
                 {"requestLifecycle":{"request":{"timeoutMs":60000}},
-                 "workerRegistry":{"health":{"cleanupIntervalMs":1250}}}
+                 "workerRegistry":{"health":{"cleanupIntervalMs":1250,"statusStaleAfterMs":10000}}}
                 """);
         ConfigService configService = mock(ConfigService.class);
         when(configService.loadBalanceConfig()).thenReturn(config);

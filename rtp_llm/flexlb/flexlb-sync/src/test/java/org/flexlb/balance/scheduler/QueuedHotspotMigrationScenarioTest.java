@@ -47,6 +47,7 @@ class QueuedHotspotMigrationScenarioTest {
         var config = SchedulingTestConfig.newConfig();
         SchedulingTestConfig.useNonBatchDispatcher(config);
         SchedulingTestConfig.usePrefillCostOrder(config);
+        config.getRouter().getRoles().getPrefill().getCacheAffinity().setEnabled(true);
         var release = config.getRouter().getRoles().getPrefill().getHotspotRelease();
         release.setQueuedRequestPolicy(policy);
         release.setSourceTopK(0);
