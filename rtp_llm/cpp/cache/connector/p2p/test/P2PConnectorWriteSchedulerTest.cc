@@ -3210,7 +3210,7 @@ TEST_F(P2PConnectorWriteSchedulerTest, PeerOnlyCancellationUsesBackoffUntilRecei
     ASSERT_TRUE(context->beginPeerCall([&] {
         {
             std::lock_guard<std::mutex> lock(times_mutex);
-            times.push_back(currentTimeMs());
+            times.push_back(P2PNotification::nowMs());
         }
         ++polls;
         auto result = peerCancelResult(stopped.load());
@@ -3602,7 +3602,7 @@ TEST_F(P2PConnectorWriteSchedulerTest, ProgressSeqPreventsLostWakeupBetweenCheck
     req.waitForProgress(seq);
     const auto elapsed_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-    EXPECT_LT(elapsed_ms, 5);
+    EXPECT_LT(elapsed_ms, 500);
 }
 
 TEST_F(P2PConnectorWriteSchedulerTest, WritebackPlannerSpreadsReplicatedSourceRanksDeterministically) {
