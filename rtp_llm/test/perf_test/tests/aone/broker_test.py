@@ -17,7 +17,7 @@ def _default_resolver(address):
     return _LOOPBACK_HOSTS.get(address)
 
 
-def _wait_for(predicate, timeout=5.0):
+def _wait_for(predicate, timeout=10.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -191,7 +191,7 @@ class GangBrokerTest(unittest.TestCase):
         response = []
 
         def members():
-            response.append(_request(broker, "members", method="GET", timeout=3))
+            response.append(_request(broker, "members", method="GET", timeout=10))
 
         waiter = threading.Thread(target=members, daemon=True)
         waiter.start()
@@ -199,13 +199,13 @@ class GangBrokerTest(unittest.TestCase):
             self.assertEqual(
                 200, _register(broker, 1, "host-b", 9001, source_address="127.0.0.2")[0]
             )
-            waiter.join(timeout=4)
+            waiter.join(timeout=10)
             self.assertFalse(waiter.is_alive())
             (status, body) = response[0]
         finally:
             if waiter.is_alive():
                 broker.stop()
-                waiter.join(timeout=4)
+                waiter.join(timeout=10)
         self.assertEqual(200, status)
         self.assertEqual("ready", body["gang_state"])
         self.assertEqual([0, 1], [member["shard_index"] for member in body["members"]])

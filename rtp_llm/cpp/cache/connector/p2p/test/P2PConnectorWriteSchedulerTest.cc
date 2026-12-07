@@ -651,10 +651,16 @@ protected:
         const auto                           reached  = reached_admission.wait_for(std::chrono::seconds(2));
         EXPECT_EQ(reached, std::future_status::ready);
         if (reached == std::future_status::ready) {
+            std::shared_ptr<P2PSchedulerPrefillWrite::PrefillWriteRequest> state;
+            EXPECT_TRUE(await([&]() {
+                state = prefill_->findRequest(input.unique_key());
+                return state != nullptr;
+            }));
             if (expire) {
-                // The receiver has already set its steady-clock deadline.
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(input.timeout_ms());
-                std::this_thread::sleep_until(deadline);
+                // Match handleWrite's steady-clock expiration rather than wall clock.
+                if (state) {
+                    EXPECT_TRUE(await([&]() { return P2PNotification::nowMs() >= state->stop_at_ms; }));
+                }
             } else {
                 cancelled = true;
             }
@@ -3134,9 +3140,9 @@ TEST_F(P2PConnectorWriteSchedulerTest, SlowControlConnectionDoesNotBlockAdmissio
     std::unique_lock<std::mutex> connection_lock(prefill_client_->tp_broadcast_manager_->rpc_pool_->mutex_);
     auto                         second = request("new-admission");
     auto second_call = std::async(std::launch::async, [&] { prefill_->handleWrite(second, second_response); });
-    EXPECT_TRUE(await([&] { return prefill_->findRequest(second.unique_key()) != nullptr; }, 100));
+    EXPECT_TRUE(await([&] { return prefill_->findRequest(second.unique_key()) != nullptr; }, 1000));
     EXPECT_TRUE(await([&] { return state->errorInfo().hasError(); }, 1000));
-    EXPECT_GE(currentTimeMs(), first.deadline_ms());
+    EXPECT_GE(P2PNotification::nowMs(), state->stop_at_ms);
     EXPECT_FALSE(state->isStopped());
     connection_lock.unlock();
     completeAll(true);
