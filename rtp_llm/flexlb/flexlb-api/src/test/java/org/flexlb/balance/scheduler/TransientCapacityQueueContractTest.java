@@ -11,6 +11,7 @@ import org.flexlb.balance.endpoint.DecodeEndpoint;
 import org.flexlb.balance.endpoint.EndpointRegistry;
 import org.flexlb.balance.endpoint.PrefillEndpoint;
 import org.flexlb.balance.endpoint.WorkerEndpoint;
+import org.flexlb.balance.projection.RouteProjection;
 import org.flexlb.balance.scheduler.ScheduledRequest.DecodeMode;
 import org.flexlb.balance.strategy.CostBasedPrefillStrategy;
 import org.flexlb.balance.strategy.DecodeSelector;
@@ -57,6 +58,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -1347,19 +1349,54 @@ class TransientCapacityQueueContractTest {
      * Captures submitted batches and lets tests pause preparation or completion independently.
      */
     private static final class RecordingSubmissionPort {
+        private static final RouteProjection.AdmissionBlockSemantics PAUSED_PREPARATION_SEMANTICS =
+                new RouteProjection.AdmissionBlockSemantics(
+                        "TEST_PAUSED_PREPARATION",
+                        RouteProjection.AfterProbeAdmission.INDEPENDENT,
+                        "TEST_PAUSED_PREPARATION",
+                        RoleType.PREFILL);
+
         private final Map<String, Long> batchIds = new java.util.concurrent.ConcurrentHashMap<>();
         private final List<List<ScheduledRequest>> submittedItems = new CopyOnWriteArrayList<>();
         private final Semaphore commandSignals = new Semaphore(0);
         private final Semaphore preparationSignals = new Semaphore(0);
-        private final Semaphore preparationReleases = new Semaphore(0);
         private final AtomicBoolean holdCompletions = new AtomicBoolean();
         private final AtomicBoolean blockPreparation = new AtomicBoolean();
+        private final CopyOnWriteArraySet<Runnable> preparationListeners =
+                new CopyOnWriteArraySet<>();
+        private final CapacityBoundary.Availability preparationAvailability =
+                new CapacityBoundary.Availability() {
+                    @Override
+                    public boolean isAvailable() {
+                        return !blockPreparation.get();
+                    }
+
+                    @Override
+                    public void addListener(Runnable listener) {
+                        if (listener == null) {
+                            return;
+                        }
+                        preparationListeners.add(listener);
+                        if (isAvailable()) {
+                            listener.run();
+                        }
+                    }
+
+                    @Override
+                    public void removeListener(Runnable listener) {
+                        if (listener != null) {
+                            preparationListeners.remove(listener);
+                        }
+                    }
+                };
 
         private CapacityBoundary.Attempt<BatchDeliveryStrategy.PreparedSubmission>
                 tryPrepareSubmission() {
             if (blockPreparation.get()) {
                 preparationSignals.release();
-                preparationReleases.acquireUninterruptibly();
+                return CapacityBoundary.Attempt.rejected(
+                        CapacityBoundary.unavailable(
+                                preparationAvailability, PAUSED_PREPARATION_SEMANTICS));
             }
             return CapacityBoundary.Attempt.accepted(
                     new BatchDeliveryStrategy.PreparedSubmission() {
@@ -1409,7 +1446,7 @@ class TransientCapacityQueueContractTest {
         }
 
         private void blockPreparation() {
-            preparationReleases.drainPermits();
+            preparationSignals.drainPermits();
             blockPreparation.set(true);
         }
 
@@ -1419,7 +1456,9 @@ class TransientCapacityQueueContractTest {
 
         private void unblockPreparation() {
             blockPreparation.set(false);
-            preparationReleases.release();
+            for (Runnable listener : preparationListeners) {
+                listener.run();
+            }
         }
 
         private void holdCompletions() {
