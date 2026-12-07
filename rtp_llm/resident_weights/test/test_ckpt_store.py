@@ -85,6 +85,8 @@ class ProtocolPoolAndRdmaTest(tu.CkptTestBase):
         self.assertNotIn("torch", sys.modules)
         self.assertEqual(ctypes.sizeof(ckpt_rdma.RdmaInfo), 88)
         self.assertIs(type(ckpt_rdma.is_library_loaded()), bool)
+        if ckpt_rdma._LIB is not None:
+            self.assertIs(ckpt_rdma._LIB.ckpt_rdma_open.restype, ctypes.c_void_p)
         self.assertIs(
             importlib.import_module("rtp_llm.resident_weights.ckpt_store").MemfdPool,
             cs.MemfdPool,

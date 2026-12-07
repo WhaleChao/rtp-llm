@@ -46,8 +46,10 @@ def _load_library() -> Optional[_c.CDLL]:
             try:
                 lib = _c.CDLL(path)
                 for name, args, ret in _SIGS:
-                    fn = lib[f"ckpt_rdma_{name}"]
+                    fname = f"ckpt_rdma_{name}"
+                    fn = lib[fname]
                     fn.argtypes, fn.restype = [_T[x] for x in args], _T[ret]
+                    lib.__dict__[fname] = fn
                 return lib
             except (OSError, AttributeError):
                 continue
