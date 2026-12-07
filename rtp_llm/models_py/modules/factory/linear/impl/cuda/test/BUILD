@@ -38,7 +38,8 @@ py_test(
     ],
     deps = py_test_deps,
     tags = ["SM100_ARM_CU13"],
-    exec_properties = {"gpu": "SM100_ARM_CU13"},
+    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    env = {"GPU_COUNT": "1"},
 )
 
 py_test(

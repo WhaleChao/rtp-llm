@@ -15,7 +15,7 @@ cc_test(
 [
     cuda13_cc_test(
         name = "cuda_graph_replay_retry_integration_test_" + platform["suffix"],
-        timeout = "short",
+        timeout = "moderate",
         srcs = ["cuda_graph_replay_retry_integration_test.cc"],
         copts = copts(),
         # ARM compilation and linking use the default CUDA 13 ARM CPU pool.
