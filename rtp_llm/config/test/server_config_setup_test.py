@@ -549,6 +549,7 @@ class GenerateConfigTest(TestCase):
 
     def test_sparse_offload_paced_fetch_and_early_validation(self):
         import os
+        import pickle
 
         with patch.dict("os.environ", _jit_env(), clear=True):
             setup_args([])
@@ -588,6 +589,9 @@ class GenerateConfigTest(TestCase):
                 ]
             ).kv_cache_config
             self.assertEqual(cfg.sparse_kv_offload_hot_rows, 0)
+            self.assertEqual(
+                pickle.loads(pickle.dumps(cfg)).sparse_kv_offload_hot_rows, 0
+            )
 
     def test_kv_cache_strategy_defaults_are_rollback_safe(self):
         config = PyEnvConfigs().kv_cache_config

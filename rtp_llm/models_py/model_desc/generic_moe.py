@@ -534,11 +534,11 @@ class GenericMoeModel(GptModelBase):
         return ok
 
     def _uses_paced_offload_fetch(self) -> bool:
-        from rtp_llm.config.mega_moe import MEGA_MOE_STRATEGIES
+        from rtp_llm.config.mega_moe import is_mega_moe_strategy
 
         if self.moe_config is None:
             return False
-        return str(self.moe_config.moe_strategy or "").strip() in MEGA_MOE_STRATEGIES
+        return is_mega_moe_strategy(str(self.moe_config.moe_strategy or "").strip())
 
     def _initialize_sparse_offload(self) -> None:
         if not self._has_enabled_sparse_offload():

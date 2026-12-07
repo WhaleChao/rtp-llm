@@ -243,6 +243,7 @@ class Glm5MoeLayer(GenericMoeLayer):
         clone.group_topk = self.group_topk
         clone.use_ep_shared_allreduce = self.use_ep_shared_allreduce
         clone.use_unified_tp_allreduce = self.use_unified_tp_allreduce
+        clone._before_routed_moe_hook = self._before_routed_moe_hook
         return clone
 
     def forward_prepacked(

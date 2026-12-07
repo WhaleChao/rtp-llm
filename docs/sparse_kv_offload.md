@@ -115,7 +115,7 @@ export ENABLE_REMOTE_CACHE=0
 ```
 
   例如并发 32、每轮 draft 3 token、`hot_rows=2048`，每个物理 KV storage 的热行上限为 `32 × 4 × 2048 = 262144`。V4 Flash（top-K=512）显存受限时可显式配置 `--sparse_kv_offload_hot_rows 512`（以并发 192、gamma=3、21 个 CSA 层为例，热缓存 plane 较 2048 可省约 `13.47 GiB/rank`，不含 draft 与 scratch）；GLM/DSA（top-K=2048）不能降到 512。
-- **MegaMoE 分层搬运开关**：`GenericMoeModel` 使用整卡协同 `MegaMoE`（`mega_moe` / `mega_moe_se`）时默认自动启用 `paced_fetch`（16-CTA High-MLP + 分层延迟 `prefetch` + MoE 前 `quiesce`）；调试或压测对照时可通过环境变量 `RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH=0/1` 显式覆盖。
+- **MegaMoE 分层搬运开关**：`GenericMoeModel` 使用整卡协同 `MegaMoE`（`mega_moe` / `mega_moe_se`）时默认自动启用 `paced_fetch`（16-CTA High-MLP + 分层延迟 `prefetch` + MoE 前 `quiesce`）；调试或压测对照时可通过 `--sparse_kv_offload_paced_fetch auto|true|false`（或环境变量 `RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH=0/1`）显式覆盖。
 - **测试参数与 BatchDecodeScheduler**：`RTP_LLM_SPARSE_KV_OFFLOAD_TEST_HBM_BLOCKS` 和 `--test_block_num` 仅用于测试定容，生产保留默认 `0`。启用 `--use_batch_decode_scheduler` 时，`--batch_decode_scheduler_batch_size` 必须在 `1..concurrency_limit` 范围内（启动与运行时 `UpdateSchedulerInfo` 均会校验，超限返回 `INVALID_ARGUMENT`）。
 
 ### 2.4 驱逐策略切换
@@ -381,7 +381,7 @@ sequenceDiagram
 | DeepSeek V4 FP8 CSA | 每层独立 runtime，只 offload `csa_kv` | 压缩 ID 经 block table 翻译后 `begin`，compressor staging 经 `write` 写入，attention 用 `acquire` 返回的新索引读取 |
 
 - **MLA 桥接点**：`MlaAttention.configure_offload()` 装配 `LayerOffloadPlan` 与 `MlaKVCacheWriteOp`；offload 开启时在 `q_b_proj` 前执行 `_begin_sparse_offload()` 以重叠搬运与计算，`SparseMlaImpl._forward_offload()` 缓存步级 `write_ids` 并依次执行 `rope` → `pack` → `_apply_input_bmm` → `write` → `acquire` → `forward_resident` → `drain`。
-- **MegaMoE 桥接点**：`GenericMoeModel._uses_paced_offload_fetch()` 检测 `MEGA_MOE_STRATEGIES` 并传给 `offload_plan_signature` / `build_offload_plans`；`GenericMoeDecoderLayer` 与 `Glm5MoeDecoderLayer` 通过 `GenericMoeLayer` 的 `before_routed_moe` 回调在 `_route()` 后、`fused_moe()` 前调用 `quiesce()`。
+- **MegaMoE 桥接点**：`GenericMoeModel._uses_paced_offload_fetch()` 通过 `is_mega_moe_strategy()` 检测 MegaMoE 策略并传给 `offload_plan_signature` / `build_offload_plans`；初始化时经 `set_before_routed_moe_hook()` 绑定 `quiesce()`，使 `GenericMoeLayer._forward_routed()` 在 `_route()` 后、`fused_moe()` 前汇合在途搬运（`Glm5MoeLayer.clone_for_cuda_graph()` 同步保留该 hook）。
 - **V4 桥接点**：`DeepSeekV4Model._initialize_sparse_offload()`、`AttentionFP8.configure_sparse_offload()` 与 `CompressorFP8.write_offloaded_kv()`（MegaCSA 路径同样经私有 staging 写回）。
 - **单步生命周期**：C++ 分配/覆盖 block 并递增 generation → Executor TP 广播并发布到 `generations` → 模型 `begin/write/acquire` → 组末 `drain` → `check_sparse_kv_offload_errors()` 在 GPU 侧异步校验设备错误标志。
 - **SWA 单位约束**：`active_tail_blocks` 单位为 block，`reserve_step` 单位为 token，保留区须按 `reserve_blocks = ceil(reserve_step / seq_size_per_block)` 换算。`SWACacheManager::removeSkippedBlocks()` 只释放 active tail 与 reserve blocks 之前的历史 block（由 `CompleteTokenIdsReserveStepReclaimsSwaRollingWindow` 端到端回归守护）。
@@ -553,7 +553,7 @@ GLM 在 48 请求/rank 时，RR 从 1× 增到 2× 多用 4.68 GiB/卡，TPOT �
 
 在 SM100（B200）上，`MegaMoE`（`mega_moe` / `mega_moe_se`）以全卡 `grid_sync<148>` 协同运行且满占单 SM 寄存器，无法与并发 fetch CTA 共存：若在 `MegaMoE` 期间仍有 fetch 在途，其余等待屏障的 SM 会自旋争用 L2（例如此前验证的 CUDA Green Context 方案在 GLM-5.3 B48 下反而退化 28.4%，已弃用）；同时 `fused_qkv_a_proj` 与全卡 fetch 重叠也会被显著拖慢。
 
-因此运行时采用两项协同优化（`paced_fetch=True` 时对 `GenericMoeModel` + `MegaMoE` 默认开启，支持 `RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH=0/1` 覆盖）：
+因此运行时采用两项协同优化（`paced_fetch=True` 时对 `GenericMoeModel` + `MegaMoE` 默认开启，支持 `--sparse_kv_offload_paced_fetch true|false|auto` 或 `RTP_LLM_SPARSE_KV_OFFLOAD_PACED_FETCH=0/1` 覆盖）：
 
 1. **按场景分流的 High-MLP + `evict_first` fetch**：`paced_fetch=True`（多组层与计算重叠）采用 `16-CTA`（`rows=32, warps=16, evict_first`）为 Attention/Shared Expert 保留 132/148 SM；`paced_fetch=False`（如 V4 Pro 单层独占搬运）保持 `128-CTA` + `High-MLP` + `evict_first` 以跑满 PCIe Gen5 带宽。
 2. **分层延迟 `prefetch` + `MegaMoE` 前 `quiesce()`**：仅在组首层 `acquire(0)` 后、后续层 `fused_qkv_a_proj` 后发起下一层搬运，并在 `_route()` 后、`fused_moe()` 前汇合在途搬运，使搬运精准落在 Attention / Shared Expert 窗口内。

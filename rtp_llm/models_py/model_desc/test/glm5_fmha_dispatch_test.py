@@ -618,6 +618,8 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
 
     def test_graph_clone_preserves_common_routing_and_collective_state(self):
         layer = self.make_moe_layer(ffn_tp_size=2)
+        quiesce_hook = lambda: None
+        layer.set_before_routed_moe_hook(quiesce_hook)
         backend = self.make_moe_layer().fused_moe
         with patch.object(
             layer.fused_moe, "clone_for_cuda_graph", return_value=backend
@@ -630,6 +632,7 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         self.assertEqual(clone.layer_idx, 7)
         self.assertTrue(clone.use_ep_shared_allreduce)
         self.assertFalse(clone.use_unified_tp_allreduce)
+        self.assertIs(clone._before_routed_moe_hook, quiesce_hook)
 
     def test_specialized_models_delegate_main_fmha_with_valid_super_dispatch(self):
         sentinel = object()

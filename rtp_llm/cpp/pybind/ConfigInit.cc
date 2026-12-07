@@ -1050,8 +1050,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.enable_sparse_kv_offload           = offload_fields[0].cast<bool>();
                     c.sparse_kv_offload_host_mb_per_rank = offload_fields[1].cast<int64_t>();
                     c.sparse_kv_offload_hot_rows         = offload_fields[2].cast<int64_t>();
-                    if (c.sparse_kv_offload_hot_rows <= 0) {
-                        throw std::runtime_error("sparse_kv_offload_hot_rows must be positive");
+                    if (c.sparse_kv_offload_hot_rows < 0) {
+                        throw std::runtime_error("sparse_kv_offload_hot_rows must be non-negative");
                     }
                     c.sparse_kv_offload_policy = offload_fields[3].cast<std::string>();
                     if (c.sparse_kv_offload_policy != "rr" && c.sparse_kv_offload_policy != "lru") {
