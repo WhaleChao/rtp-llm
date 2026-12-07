@@ -14,6 +14,7 @@ from rtp_llm.resident_weights import ckpt_rdma
 from rtp_llm.resident_weights.ckpt_store import (
     DEFAULT_RPC_TIMEOUT_S,
     DEFAULT_SOCKET,
+    DIGEST_BLOCK_BYTES,
     UNAVAILABLE_COOLDOWN_S,
     ChunkRef,
     CkptCacheClient,
@@ -134,17 +135,20 @@ class _StreamPool:
         return self._idx
 
     acquire = lambda s: s.mvs[s._next()]
-    acquire_mr = lambda s: (
-        lambda i: (s.bufs[i].data_ptr(), s._lkey_maps[i], s.mvs[i])
-    )(s._next())
+    slot_mr = lambda s, i: (s.bufs[i].data_ptr(), s._lkey_maps[i], s.mvs[i])
+    acquire_mr = lambda s: s.slot_mr(s._next())
 
-    def copy_pkt(self, dst: torch.Tensor, pos: int, bo: int, wr: int, n: int) -> None:
-        dst[pos + wr : pos + wr + n].copy_(
-            self.bufs[self._idx][bo : bo + n], non_blocking=self.is_cuda
-        )
+    def mark_slot(self, slot: int) -> None:
         if self.is_cuda:
             self._dirty = True
-            self.evs[self._idx].record()
+            self.evs[slot].record()
+
+    def copy_from_slot(self, slot: int, dst: torch.Tensor, bo: int, n: int) -> None:
+        dst.copy_(self.bufs[slot][bo : bo + n], non_blocking=self.is_cuda)
+
+    def copy_pkt(self, dst: torch.Tensor, pos: int, bo: int, wr: int, n: int) -> None:
+        self.copy_from_slot(self._idx, dst[pos + wr : pos + wr + n], bo, n)
+        self.mark_slot(self._idx)
 
     def sync_all(self, only_dirty: bool = False) -> None:
         if self.is_cuda and (self._dirty or not only_dirty):
@@ -369,6 +373,7 @@ class CachedShardSource(LocalFileSource):
             ((k, v) for k, v in o[2].items() if k != "__metadata__"),
             key=lambda kv: int(kv[1]["data_offsets"][0]),
         )
+        tgs = []
         for key, m in items:
             dt, shape = _resolve_st_dtype(m["dtype"]), [int(d) for d in m["shape"]]
             b, e = int(m["data_offsets"][0]), int(m["data_offsets"][1])
@@ -376,20 +381,66 @@ class CachedShardSource(LocalFileSource):
                 if not shape or shape[0] <= 0:
                     continue
                 eb = (e - b) // shape[0]
-                tgs = [
+                raw = [
                     (stacked[key].format(expert_id=i), o[1] + b + i * eb, eb, shape[1:])
                     for i in range(shape[0])
                 ]
             else:
-                tgs = [(key, o[1] + b, e - b, shape)]
-            for name, off, sz, out_shape in tgs:
-                if filt is not None and not filt(name):
-                    continue
-                out = self._read_tensor(o, off, sz, out_shape, dt, dev, sp)
-                if out is None:
-                    raise RuntimeError(f"range read failed for {name}")
-                sp.sync_all(only_dirty=True)
-                yield name, out
+                raw = [(key, o[1] + b, e - b, shape)]
+            for name, off, sz, out_shape in raw:
+                if filt is None or filt(name):
+                    tgs.append((name, off, sz, dt, out_shape))
+
+        c = o[0].chunks[0] if (sp.has_rdma and len(o[0].chunks) == 1) else None
+        win_cap, blk, idx = len(sp.bufs[0]), DIGEST_BLOCK_BYTES, 0
+        while idx < len(tgs):
+            off0, sz0 = tgs[idx][1], tgs[idx][2]
+            if c is not None and not c.is_local and sz0 > 0:
+                rel0 = off0 - c.offset
+                a0 = (rel0 // blk) * blk
+                a1 = min(c.length, ((rel0 + sz0 + blk - 1) // blk) * blk)
+                if 0 <= rel0 and a1 - a0 <= win_cap:
+                    cur_end, end_idx = rel0 + sz0, idx + 1
+                    while end_idx < len(tgs):
+                        n_off, n_sz = tgs[end_idx][1], tgs[end_idx][2]
+                        if n_sz == 0:
+                            end_idx += 1
+                            continue
+                        n_rel = n_off - c.offset
+                        if n_rel < a0 or n_rel - cur_end > (4 << 20):
+                            break
+                        na1 = min(c.length, ((n_rel + n_sz + blk - 1) // blk) * blk)
+                        if na1 - a0 > win_cap:
+                            break
+                        a1, cur_end = max(a1, na1), max(cur_end, n_rel + n_sz)
+                        end_idx += 1
+                    slot = sp._next()
+                    if self._client.read_remote_range_rdma(
+                        c, o[0], a0, a1 - a0, lambda: sp.slot_mr(slot), lambda *_: None
+                    ):
+                        try:
+                            for name, off, sz, dt, out_shape in tgs[idx:end_idx]:
+                                out = torch.empty(out_shape, dtype=dt, device=dev)
+                                if sz > 0:
+                                    u8 = (
+                                        (out.reshape(1) if out.dim() == 0 else out)
+                                        .view(torch.uint8)
+                                        .reshape(-1)
+                                    )
+                                    sp.copy_from_slot(
+                                        slot, u8, (off - c.offset) - a0, sz
+                                    )
+                                yield name, out
+                        finally:
+                            sp.mark_slot(slot)
+                        idx = end_idx
+                        continue
+            name, off, sz, dt, out_shape = tgs[idx]
+            out = self._read_tensor(o, off, sz, out_shape, dt, dev, sp)
+            if out is None:
+                raise RuntimeError(f"range read failed for {name}")
+            yield name, out
+            idx += 1
 
     def load_file_tensors(self, path: str, device) -> Optional[Dict[str, torch.Tensor]]:
         try:
