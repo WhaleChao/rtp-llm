@@ -52,6 +52,38 @@ py_test(
 )
 
 py_test(
+    name = "test_ckpt_rdma",
+    srcs = ["test_ckpt_rdma.py"],
+    deps = [
+        ":ckpt_test_util",
+        "//rtp_llm/resident_weights:ckpt_store",
+    ],
+    env = {"GPU_COUNT": "0"},
+)
+
+py_test(
+    name = "test_ckpt_rdma_hw",
+    srcs = ["test_ckpt_rdma_hw.py"],
+    timeout = "long",
+    deps = [
+        ":ckpt_test_util",
+        "//rtp_llm:_ft_pickler",
+        "//rtp_llm:config",
+        "//rtp_llm:lora",
+        "//rtp_llm:safetensors",
+        "//rtp_llm:torch",
+        "//rtp_llm:utils",
+        "//rtp_llm/resident_weights:ckpt_cache",
+    ],
+    exec_properties = {"gpu": "H20_CU13"},
+    tags = ["H20_CU13"],
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
     name = "test_ckpt_gpu",
     srcs = ["test_ckpt_gpu.py"],
     deps = [

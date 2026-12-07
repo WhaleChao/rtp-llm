@@ -132,7 +132,7 @@ class CkptCacheTp2SmokeTest(unittest.TestCase):
         sockets, nodes, self.peers_file = start_4node_cluster(
             self.tmpdir,
             self.daemons,
-            max_cache_bytes=512 << 20,
+            max_cache_bytes=1 << 30,
             chunk_threshold_bytes=256 << 20,
             sub_chunk_bytes=128 << 20,
             prefix="s",

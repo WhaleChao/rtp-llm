@@ -10,8 +10,7 @@ import warnings
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Set, Tuple, Union
 
 import torch
-from safetensors import safe_open
-
+from rtp_llm.resident_weights import ckpt_rdma
 from rtp_llm.resident_weights.ckpt_store import (
     DEFAULT_RPC_TIMEOUT_S,
     DEFAULT_SOCKET,
@@ -20,6 +19,7 @@ from rtp_llm.resident_weights.ckpt_store import (
     ShardPlan,
     stat_file_identity,
 )
+from safetensors import safe_open
 
 _VALID_MODES = ("none", "local", "distributed")
 _BOUNCE_COUNT, _BOUNCE_BYTES = 4, 8 << 20
@@ -169,9 +169,13 @@ class _OpenShard:
 
 
 class _StreamPool:
-    """Reusable pinned bounce buffers + CUDA events capping per-rank Host RAM."""
+    """Reusable pinned bounce buffers (with optional RDMA MRs) + CUDA events."""
 
-    def __init__(self, device: Union[str, torch.device]) -> None:
+    def __init__(
+        self,
+        device: Union[str, torch.device],
+        rdma_ctx: Optional[ckpt_rdma.RdmaContext] = None,
+    ) -> None:
         self.device = torch.device(device)
         self.is_cuda = self.device.type == "cuda" and torch.cuda.is_available()
         cnt = _BOUNCE_COUNT if self.is_cuda else 1
@@ -181,23 +185,41 @@ class _StreamPool:
         ]
         self.mvs = [memoryview(b.numpy()) for b in self.buffers]
         self.events = [torch.cuda.Event() if self.is_cuda else None for _ in range(cnt)]
+        self.mrs: list[ckpt_rdma.RdmaMr] = []
+        if rdma_ctx is not None:
+            for b in self.buffers:
+                mr = rdma_ctx.reg_mr(b.data_ptr(), _BOUNCE_BYTES, local_write=True)
+                if mr is None:
+                    self.close()
+                    break
+                self.mrs.append(mr)
         self._cursor, self._dirty = 0, False
+
+    @property
+    def has_rdma(self) -> bool:
+        return len(self.mrs) == len(self.buffers) and len(self.mrs) > 0
 
     def next_slot(self):
         idx = self._cursor % len(self.buffers)
         self._cursor += 1
         if self.events[idx] is not None:
             self.events[idx].synchronize()
-        return self.buffers[idx], self.mvs[idx], self.events[idx]
+        mr = self.mrs[idx] if self.mrs else None
+        return self.buffers[idx], self.mvs[idx], self.events[idx], mr
 
     def sync_all(self, only_if_dirty: bool = False) -> None:
         if self.is_cuda and (self._dirty or not only_if_dirty):
             torch.cuda.current_stream(self.device).synchronize()
             self._dirty = False
 
+    def close(self) -> None:
+        for mr in self.mrs:
+            mr.close()
+        self.mrs.clear()
+
 
 class CachedShardSource(LocalFileSource):
-    """Fail-open ShardReader backed by local sealed memfds and remote TCP peers."""
+    """Fail-open ShardReader backed by memfds, 1-sided RDMA Read, and TCP fallback."""
 
     def __init__(self, client: CkptCacheClient) -> None:
         self._client = client
@@ -263,6 +285,7 @@ class CachedShardSource(LocalFileSource):
         with self._lock:
             opened = self._open_shards.pop(os.path.abspath(file_path), None)
         if opened is not None:
+            self._client.release_shard_leases(opened.plan)
             opened.close()
 
     def close_all(self) -> None:
@@ -270,7 +293,9 @@ class CachedShardSource(LocalFileSource):
             entries = list(self._open_shards.values())
             self._open_shards.clear()
         for opened in entries:
+            self._client.release_shard_leases(opened.plan)
             opened.close()
+        self._client.close()
 
     def _header(self, file_path: str) -> Optional[Dict[str, Any]]:
         try:
@@ -309,28 +334,41 @@ class CachedShardSource(LocalFileSource):
         pos: int,
         sp: Optional[_StreamPool],
     ) -> bool:
-        pool, active = sp or _StreamPool(dst_u8.device), [None]
+        pool = sp or _StreamPool(dst_u8.device, self._client.rdma_context())
+        active: list = [None]
+        try:
 
-        def acquire() -> memoryview:
-            active[0] = pool.next_slot()
-            return active[0][1]
+            def acquire() -> memoryview:
+                active[0] = pool.next_slot()
+                return active[0][1]
 
-        def on_pkt(written: int, n: int) -> None:
-            buf_t, _mv, ev = active[0]
-            dst_u8[pos + written : pos + written + n].copy_(
-                buf_t[:n], non_blocking=pool.is_cuda
+            def acquire_mr() -> Tuple[int, int, int]:
+                active[0] = pool.next_slot()
+                buf_t, _mv, _ev, mr = active[0]
+                return buf_t.data_ptr(), mr.lkey, len(_mv)
+
+            def on_pkt(written: int, n: int) -> None:
+                buf_t, _mv, ev, _mr = active[0]
+                dst_u8[pos + written : pos + written + n].copy_(
+                    buf_t[:n], non_blocking=pool.is_cuda
+                )
+                pool._dirty = pool.is_cuda
+                if ev is not None:
+                    ev.record()
+
+            ok = pool.has_rdma and self._client.read_remote_range_rdma(
+                c, plan, rel_off, take, acquire_mr, on_pkt
             )
-            pool._dirty = pool.is_cuda
-            if ev is not None:
-                ev.record()
-
-        if not self._client.stream_remote_range(
-            c, plan, rel_off, take, acquire, on_pkt
-        ):
-            return False
-        if sp is None:
-            pool.sync_all()
-        return True
+            if not ok:
+                ok = self._client.stream_remote_range(
+                    c, plan, rel_off, take, acquire, on_pkt
+                )
+            if ok and sp is None:
+                pool.sync_all()
+            return ok
+        finally:
+            if sp is None:
+                pool.close()
 
     def _read_range_into(
         self,
@@ -499,11 +537,12 @@ class CachedShardSource(LocalFileSource):
             opened = self._get_or_open_shard(file_path)
             if opened is None:
                 return None
-            sp = _StreamPool(device)
+            sp = _StreamPool(device, self._client.rdma_context())
             try:
                 return dict(self._iter_shard_entries(opened, device, sp, None, {}))
             finally:
                 sp.sync_all()
+                sp.close()
         except Exception:
             return None
 
@@ -537,27 +576,30 @@ class CachedShardSource(LocalFileSource):
                             yield name, getter().to(dev)
 
         def _iterator() -> Iterator[Tuple[str, torch.Tensor]]:
-            sp = _StreamPool(dev)
-            for path in sorted(files):
-                yielded: Set[str] = set()
-                opened = self._get_or_open_shard(path)
-                if opened is None:
-                    yield from _fallback(path, yielded)
-                    continue
-                failed = False
-                try:
-                    for name, tensor in self._iter_shard_entries(
-                        opened, dev, sp, local_copyout_filter, stacked
-                    ):
-                        yielded.add(name)
-                        yield name, tensor
-                except Exception as exc:
-                    logging.warning("ckpt_cache iter fallback on %s: %s", path, exc)
-                    failed = True
-                finally:
-                    sp.sync_all()
-                    self.close_file(path)
-                if failed:
-                    yield from _fallback(path, yielded)
+            sp = _StreamPool(dev, self._client.rdma_context())
+            try:
+                for path in sorted(files):
+                    yielded: Set[str] = set()
+                    opened = self._get_or_open_shard(path)
+                    if opened is None:
+                        yield from _fallback(path, yielded)
+                        continue
+                    failed = False
+                    try:
+                        for name, tensor in self._iter_shard_entries(
+                            opened, dev, sp, local_copyout_filter, stacked
+                        ):
+                            yielded.add(name)
+                            yield name, tensor
+                    except Exception as exc:
+                        logging.warning("ckpt_cache iter fallback on %s: %s", path, exc)
+                        failed = True
+                    finally:
+                        sp.sync_all()
+                        self.close_file(path)
+                    if failed:
+                        yield from _fallback(path, yielded)
+            finally:
+                sp.close()
 
         return _iterator()

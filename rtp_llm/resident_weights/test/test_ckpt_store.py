@@ -266,6 +266,140 @@ class DistributedClusterTest(unittest.TestCase):
             CkptCacheClient(tiny._socket_name, "local", 1.0).lookup_shard(blobs[0][0])
         )
 
+    def test_redis_zset_peer_auto_discovery_and_pool_isolation(self):
+        zsets, zlock = {}, threading.Lock()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(32)
+        srv.settimeout(0.2)
+        rport = srv.getsockname()[1]
+        stop_ev = threading.Event()
+
+        def handle_conn(conn: socket.socket) -> None:
+            authed = False
+            with conn:
+                rf = conn.makefile("rb")
+                while not stop_ev.is_set():
+                    hdr = rf.readline()
+                    if not hdr or not hdr.startswith(b"*"):
+                        break
+                    argc = int(hdr[1:].strip())
+                    args = []
+                    for _ in range(argc):
+                        sz = int(rf.readline()[1:].strip())
+                        args.append(rf.read(sz).decode("utf-8"))
+                        rf.read(2)
+                    cmd = args[0].upper()
+                    if cmd == "AUTH":
+                        if args[1:] == ["svc", "p#w"]:
+                            authed = True
+                            conn.sendall(b"+OK\r\n")
+                        else:
+                            conn.sendall(b"-ERR invalid password\r\n")
+                    elif not authed:
+                        conn.sendall(b"-NOAUTH Authentication required.\r\n")
+                    elif cmd == "SELECT":
+                        conn.sendall(b"+OK\r\n")
+                    elif cmd == "ZADD":
+                        with zlock:
+                            zsets.setdefault(args[1], {})[args[3]] = float(args[2])
+                        conn.sendall(b":1\r\n")
+                    elif cmd == "ZREMRANGEBYSCORE":
+                        lo = float(args[3].lstrip("("))
+                        with zlock:
+                            cur = zsets.get(args[1], {})
+                            dead = [m for m, sc in cur.items() if sc < lo]
+                            for m in dead:
+                                cur.pop(m, None)
+                        conn.sendall(f":{len(dead)}\r\n".encode())
+                    elif cmd == "EXPIRE":
+                        conn.sendall(b":1\r\n")
+                    elif cmd == "ZRANGEBYSCORE":
+                        lo = float(args[2].lstrip("("))
+                        with zlock:
+                            members = sorted(
+                                m
+                                for m, sc in zsets.get(args[1], {}).items()
+                                if sc >= lo
+                            )
+                        out = [f"*{len(members)}\r\n".encode()]
+                        for m in members:
+                            mb = m.encode()
+                            out.append(f"${len(mb)}\r\n".encode() + mb + b"\r\n")
+                        conn.sendall(b"".join(out))
+                    elif cmd == "ZREM":
+                        with zlock:
+                            cur = zsets.get(args[1], {})
+                            cnt = sum(
+                                1 for m in args[2:] if cur.pop(m, None) is not None
+                            )
+                        conn.sendall(f":{cnt}\r\n".encode())
+                    else:
+                        conn.sendall(b"-ERR unsupported\r\n")
+
+        def accept_loop() -> None:
+            while not stop_ev.is_set():
+                try:
+                    c, _ = srv.accept()
+                    threading.Thread(target=handle_conn, args=(c,), daemon=True).start()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+        threading.Thread(target=accept_loop, daemon=True).start()
+        os.environ["UT_CKPT_REDIS_URI"] = f"redis://svc:p%23w@127.0.0.1:{rport}/1"
+        os.environ["UT_CKPT_POOL_A"] = "POOL_A"
+        os.environ["UT_CKPT_POOL_B"] = "POOL_B"
+        try:
+            pool_a = []
+            for i in range(4):
+                d = CkptCacheDaemon(
+                    unique_socket(f"ra{i}"),
+                    "127.0.0.1",
+                    0,
+                    advertise_host="127.0.0.1",
+                    redis_uri_env="UT_CKPT_REDIS_URI",
+                    redis_pool_env="UT_CKPT_POOL_A",
+                    heartbeat_interval_s=0.15,
+                    peer_dead_timeout_s=2.0,
+                    max_cache_bytes=1 << 20,
+                )
+                d.start()
+                self.daemons.append(d)
+                pool_a.append(d)
+            other = CkptCacheDaemon(
+                unique_socket("rb0"),
+                "127.0.0.1",
+                0,
+                advertise_host="127.0.0.1",
+                redis_uri_env="UT_CKPT_REDIS_URI",
+                redis_pool_env="UT_CKPT_POOL_B",
+                heartbeat_interval_s=0.15,
+                peer_dead_timeout_s=2.0,
+                max_cache_bytes=1 << 20,
+            )
+            other.start()
+            self.daemons.append(other)
+            wait_ring_size(pool_a[0], 4, timeout_s=3.0)
+            self.assertEqual(len(pool_a[0]._active_ring(True)), 4)
+            self.assertEqual(len(other._active_ring(True)), 1)
+            self.assertEqual(
+                CkptCacheClient(
+                    pool_a[0]._socket_name, timeout_s=2.0, allow_rdma=False
+                )._uds_call({"op": "STATUS"})[0]["redis_pool"],
+                "ckpt_cache:pool:POOL_A",
+            )
+            pool_a[3].stop()
+            with zlock:
+                self.assertEqual(len(zsets["ckpt_cache:pool:POOL_A"]), 3)
+        finally:
+            stop_ev.set()
+            srv.close()
+            for k in ("UT_CKPT_REDIS_URI", "UT_CKPT_POOL_A", "UT_CKPT_POOL_B"):
+                os.environ.pop(k, None)
+
 
 if __name__ == "__main__":
     unittest.main()
