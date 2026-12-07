@@ -1353,7 +1353,7 @@ def _detect_host(peers: Sequence[Tuple[str, int]]) -> str:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.connect((host, port or 80))
                 ip = s.getsockname()[0]
-                if ip and not ip.startswith("0."):
+                if ip and not ip.startswith("0.") and not ip.startswith("::"):
                     return ip
         except OSError:
             pass
@@ -1580,7 +1580,8 @@ class CkptCacheDaemon:
             **opts,
         }
         self._socket_name = cfg["socket_name"]
-        self._listen_host = str(cfg["listen_host"] or "").strip()
+        raw_lh = cfg["listen_host"]
+        self._listen_host = str(raw_lh).strip() if raw_lh else "auto"
         self._listen_port = cfg["listen_port"]
         self._advertise_host = cfg["advertise_host"]
         self._auth_token = _resolve_auth_token(cfg)
@@ -1717,9 +1718,15 @@ class CkptCacheDaemon:
                 else []
             )
             auto_ip = _detect_host(hint + self._configured_peers())
-            bind_host = self._listen_host
-            if not bind_host or bind_host == "auto" or bind_host.startswith("0."):
-                bind_host = auto_ip
+            bind_host = (
+                auto_ip
+                if (
+                    self._listen_host == "auto"
+                    or self._listen_host.startswith("0.")
+                    or self._listen_host.startswith("::")
+                )
+                else self._listen_host
+            )
             tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             tcp.bind((bind_host, self._listen_port))
