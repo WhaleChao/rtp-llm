@@ -2351,7 +2351,9 @@ class FlexlbServiceImplTest {
         assertEquals(200L, capturedRequest.getBlockCacheKeys().get(1));
         assertEquals(2048L, capturedRequest.getSeqLen());
         assertEquals(Request.DEFAULT_GENERATE_TIMEOUT_MS, capturedRequest.getGenerateTimeout());
-        assertEquals(capturedCtx.getStartTime() + 3_600_000L, capturedCtx.getRequestExpiresAtMs());
+        assertEquals(
+                capturedCtx.getConfig().queueScheduler().resolveExpiresAtMs(capturedCtx.getStartTime()),
+                capturedCtx.getRequestExpiresAtMs());
     }
 
     @Test
