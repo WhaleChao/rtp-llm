@@ -717,24 +717,36 @@ class MMProcessEngineGpuBatchTest(TestCase):
             MMWorkEstimate,
         )
 
+        inflight_during_preparation = []
+        inflight_during_forward = []
+
         class TypedPart(FakeBatchMMPart):
             def validate_prepared_images(self, images):
                 return images
 
             def estimate_work(self, data, mm_type=None):
+                inflight_during_preparation.append(engine.get_inflight_input_count())
                 return MMWorkEstimate(input_patches=2)
 
             def get_batch_work_budget(self, max_batch_media):
                 return MMWorkEstimate(input_patches=3)
 
             def embedding(self, data, **kwargs):
+                inflight_during_forward.append(engine.get_inflight_input_count())
                 value = torch.tensor([[float(data[0])]])
                 return value, value.clone(), value.flatten()
 
         engine, part = self._make_engine(part=TypedPart())
+        with patch.object(part, "estimate_work", side_effect=RuntimeError("bad input")):
+            with self.assertRaisesRegex(RuntimeError, "bad input"):
+                engine.submit_v41([7, 3])
+        self.assertEqual(engine.get_inflight_input_count(), 0)
+
         result = engine.submit_v41([7, 3])
         self.assertEqual([value.item() for value in result.embeddings], [7, 3])
         self.assertEqual(part.batch_sizes, [1, 1])
+        self.assertEqual(inflight_during_preparation, [2, 2])
+        self.assertEqual(inflight_during_forward, [2, 2])
 
     def test_gpu_batch_order_and_outputs(self):
         """Single multi-image request: emb/pos/extra preserve input order."""
