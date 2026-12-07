@@ -672,6 +672,22 @@ class DefaultRouterTest {
     }
 
     @Test
+    void prefillReplanReturnsToQueueAndReleasesEarlierSelection() {
+        when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.VIT, RoleType.PREFILL, RoleType.DECODE));
+        DefaultRouter router = router();
+        BalanceContext context = context(52L);
+        SelectionFixture vit = selection(RoleType.VIT, 52L, "vit", 8000, "g1");
+        when(vitSelector.select(context, RoleType.VIT, null)).thenReturn(vit.selection);
+        when(prefillSelector.select(context, RoleType.PREFILL, "g1")).thenReturn(PlacementResult.replan());
+
+        assertEquals(PlacementResult.Status.REPLAN, router.select(context).status());
+
+        verify(vit.selection).close();
+        verify(vit.selection, never()).takeGenerationPin();
+        verifyNoInteractions(decodeSelector);
+    }
+
+    @Test
     void decodeMissAfterPrefillSuccessReleasesThePrefillPinOwner() {
         when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.PREFILL, RoleType.DECODE));
         DefaultRouter router = router();

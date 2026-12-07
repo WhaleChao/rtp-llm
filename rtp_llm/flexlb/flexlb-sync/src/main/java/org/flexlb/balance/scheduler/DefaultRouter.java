@@ -25,7 +25,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -87,12 +86,8 @@ public class DefaultRouter {
         boolean deferDecode = context.getConfig().isQueue() && roles.stream().anyMatch(RoleType::supportsPrefill)
                 && roles.remove(RoleType.DECODE);
         try (PinnedRouting routing = selectAll(context, roles, policyGroup, decodeAdmission)) {
-            if (routing.blocker() != null) {
-                return PlacementResult.blocked(
-                        routing.blocker(), routing.failure(), routing.diagnostics);
-            }
-            if (routing.failure() != null) {
-                return PlacementResult.rejected(routing.failure(), routing.diagnostics);
+            if (routing.incomplete() != null) {
+                return routing.incomplete();
             }
             if (deferDecode) {
                 String decodeGroup = StringUtils.isNotBlank(policyGroup) ? policyGroup : routing.selections().stream()
@@ -220,18 +215,12 @@ public class DefaultRouter {
             if (context.getRequest().getSelectedVit() != null) {
                 if (vitCacheSelector == null) {
                     return new PinnedRouting(
-                            selected,
-                            null,
-                            Response.error(StrategyErrorType.VIT_ROUTE_STALE),
-                            null);
+                            selected, PlacementResult.rejected(Response.error(StrategyErrorType.VIT_ROUTE_STALE)));
                 }
                 SelectedRole vit = vitCacheSelector.selectPinned(context, policyGroup);
                 if (vit == null) {
                     return new PinnedRouting(
-                            selected,
-                            null,
-                            Response.error(StrategyErrorType.VIT_ROUTE_STALE),
-                            null);
+                            selected, PlacementResult.rejected(Response.error(StrategyErrorType.VIT_ROUTE_STALE)));
                 }
                 selected.add(vit);
                 group = vit.serverStatus().getGroup();
@@ -247,16 +236,10 @@ public class DefaultRouter {
                             "Failed to select {} worker for request {}",
                             role.getCode(),
                             context.getRequestId());
-                    if (result.status() == PlacementResult.Status.REJECTED) {
-                        return new PinnedRouting(
-                                selected, null, result.failure(), result.diagnostics());
-                    }
-                    if (result.status() == PlacementResult.Status.BLOCKED) {
-                        return new PinnedRouting(
-                                selected, result.blocker(), result.failure(), result.diagnostics());
-                    }
-                    throw new IllegalStateException(
-                            "unexpected selector result: " + result.status());
+                    return new PinnedRouting(
+                            selected,
+                            new PlacementResult<>(
+                                    result.status(), null, result.failure(), result.blocker(), result.diagnostics()));
                 }
                 SelectedRole selection = result.value();
                 try {
@@ -269,7 +252,7 @@ public class DefaultRouter {
                     group = selection.serverStatus().getGroup();
                 }
             }
-            return new PinnedRouting(selected, null, null, null);
+            return new PinnedRouting(selected, null);
         } catch (RuntimeException | Error failure) {
             closeSelections(selected, failure);
             throw failure;
@@ -353,9 +336,7 @@ public class DefaultRouter {
      */
     private record PinnedRouting(
             List<SelectedRole> selections,
-            PlacementKey blocker,
-            Response failure,
-            Map<String, Object> diagnostics)
+            PlacementResult<RouteAdmission, PlacementKey> incomplete)
             implements AutoCloseable {
         @Override
         public void close() {
