@@ -1,5 +1,6 @@
 """Layout, allocation, and FP4 numeric contracts for grouped prefill scoring."""
 
+import gc
 import importlib.util
 import itertools
 import os
@@ -2147,7 +2148,10 @@ class GroupedScoreCudaTest(unittest.TestCase):
         self.assertTrue(torch.isneginf(logits[columns >= ends[:, None]]).all().item())
         self.assertTrue(torch.isnan(logits[columns < ends[:, None]]).all().item())
         slab = torch.empty(2048, 64, device="cuda", dtype=torch.int8)
+        gc.collect()
+        torch.cuda.synchronize()
         before = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
         with torch.profiler.profile(
             activities=[
                 torch.profiler.ProfilerActivity.CPU,
@@ -2155,7 +2159,8 @@ class GroupedScoreCudaTest(unittest.TestCase):
             ]
         ) as prof:
             view = grouped._adjacent_slab_view(slab[:1024], slab[1024:])
-        self.assertEqual(torch.cuda.memory_allocated(), before)
+        self.assertLessEqual(torch.cuda.max_memory_allocated(), before)
+        self.assertLessEqual(torch.cuda.memory_allocated(), before)
         self.assertEqual(view.data_ptr(), slab.data_ptr())
         self.assertFalse(
             [
