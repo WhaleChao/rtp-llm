@@ -20,35 +20,25 @@ from rtp_llm.resident_weights.ckpt_store import (
     DEFAULT_SOCKET,
     DIGEST_BLOCK_BYTES,
     UNAVAILABLE_COOLDOWN_S,
+    _DIRECT_ALIGN,
+    _DIRECT_FALLBACK_ERRNOS,
     CkptCacheClient,
+    _aligned_span,
+    _drop_range_cache,
+    _open_direct_or_buffered,
+    _pread_exact,
     stat_file_identity,
 )
 from safetensors import safe_open
 
 _BOUNCE_COUNT = 4
 _WIN_BYTES = 32 << 20
-_MAX_WIN_CACHE = 64
+_MAX_WIN_CACHE = 4
+_DIRECT_RDMA_THRESHOLD = 4 << 20
 _FB_PREAD_THRESHOLD = 4 << 20
 _FB_SPAN_BYTES = 64 << 20
 _FB_GAP_BYTES = 4 << 20
 _FB_WORKERS = 8
-_DIRECT_ALIGN = 4096
-_O_DIRECT = os.O_DIRECT if "O_DIRECT" in os.__dict__ else 0o40000
-_DIRECT_FALLBACK_ERRNOS = frozenset(
-    {
-        errno.EINVAL,
-        errno.EOPNOTSUPP,
-        errno.EPERM,
-        errno.ENOTSUP,
-        errno.ENOSYS,
-        errno.ENXIO,
-        errno.EFAULT,
-    }
-)
-_FADVISE_OK = (
-    "posix_fadvise" in os.__dict__ and "POSIX_FADV_DONTNEED" in os.__dict__
-)
-_LIBC_PREAD = None
 _PAIR = (
     "F64:float64 F32:float32 F16:float16 BF16:bfloat16 I64:int64 I32:int32"
     " I16:int16 I8:int8 U64:uint64 U32:uint32 U16:uint16 U8:uint8 BOOL:bool"
@@ -135,61 +125,6 @@ def parse_safetensors_header(raw):
     return 8 + hlen, hdr
 
 
-def _get_libc_pread():
-    global _LIBC_PREAD
-    if _LIBC_PREAD is None:
-        lib = ctypes.CDLL("libc.so.6", use_errno=True)
-        lib.pread.argtypes = [
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.c_longlong,
-        ]
-        lib.pread.restype = ctypes.c_ssize_t
-        _LIBC_PREAD = lib.pread
-    return _LIBC_PREAD
-
-
-def _drop_range_cache(fd, off, length):
-    if not _FADVISE_OK or length <= 0:
-        return
-    try:
-        os.posix_fadvise(fd, off, length, os.POSIX_FADV_DONTNEED)
-    except (AttributeError, OSError):
-        pass
-
-
-def _aligned_span(off, length, align=_DIRECT_ALIGN):
-    start = off & ~(align - 1)
-    lead = off - start
-    return start, lead, ((lead + length + align - 1) // align) * align
-
-
-def _pread_exact(fd, ptr, length, offset):
-    pread = _get_libc_pread()
-    got = 0
-    while got < length:
-        n = pread(fd, ptr + got, length - got, offset + got)
-        if n == 0:
-            break
-        if n < 0:
-            err = ctypes.get_errno()
-            if err == errno.EINTR:
-                continue
-            raise OSError(err, os.strerror(err))
-        got += int(n)
-    return got
-
-
-def _open_direct_or_buffered(path):
-    try:
-        return os.open(path, os.O_RDONLY | _O_DIRECT), True
-    except OSError as exc:
-        if exc.errno not in _DIRECT_FALLBACK_ERRNOS:
-            raise
-        return os.open(path, os.O_RDONLY), False
-
-
 def _pread_subspan_buffered(
     fd, path, dst_ptr, aligned_start, sub_off, req_start, req_end, span_end
 ):
@@ -210,7 +145,9 @@ def _pread_span_parallel(
         return 0, direct
     aligned_start, lead, total_aligned = _aligned_span(file_off, length, _DIRECT_ALIGN)
     w = max(1, min(workers, total_aligned // (4 << 20) or 1))
-    per = ((-(-total_aligned // w) + _DIRECT_ALIGN - 1) // _DIRECT_ALIGN) * _DIRECT_ALIGN
+    per = (
+        (-(-total_aligned // w) + _DIRECT_ALIGN - 1) // _DIRECT_ALIGN
+    ) * _DIRECT_ALIGN
     spans = []
     cur = 0
     while cur < total_aligned:
@@ -239,7 +176,14 @@ def _pread_span_parallel(
             fb_fd = os.open(path, os.O_RDONLY)
             try:
                 _pread_subspan_buffered(
-                    fb_fd, path, dst_ptr, aligned_start, sub_off, req_start, req_end, span_end
+                    fb_fd,
+                    path,
+                    dst_ptr,
+                    aligned_start,
+                    sub_off,
+                    req_start,
+                    req_end,
+                    span_end,
                 )
             finally:
                 os.close(fb_fd)
@@ -286,10 +230,36 @@ def _plan_shard_targets(hdr, base_off, filt, stacked, skip=None):
     return tgs
 
 
+def _overlapping_chunks(chunks, off, nbytes):
+    end, out = off + nbytes, []
+    for c in chunks:
+        if c.offset + c.length <= off:
+            continue
+        if c.offset >= end:
+            break
+        s0, s1 = max(off, c.offset), min(end, c.offset + c.length)
+        if s1 > s0:
+            out.append((c, s0 - c.offset, s1 - s0, s0 - off))
+    return out
+
+
+def _containing_chunk(chunks, off, nbytes):
+    end = off + nbytes
+    for c in chunks:
+        if c.offset + c.length <= off:
+            continue
+        if c.offset > off:
+            return None
+        return c if end <= c.offset + c.length else None
+    return None
+
+
 class LocalFileSource:
     """Default no-op ShardReader; empty socket disables cache lookup."""
 
     is_cache_backed = staticmethod(lambda: False)
+    set_model_total_bytes = _noop
+    should_bypass_oversized_cold = staticmethod(lambda *_a, **_kw: False)
     get_header = load_tensor = load_file_tensors = iter_safetensors = _noop
     close_file = close_all = _noop
 
@@ -374,15 +344,72 @@ def _close_shard(entry, client=None):
 class CachedShardSource(LocalFileSource):
     """Fail-open ShardReader backed by memfds, 1-sided RDMA Read, and TCP fallback."""
 
-    def __init__(self, client):
+    def __init__(
+        self,
+        client,
+        hot_only=False,
+        prewarm_on_miss=False,
+        oversize_ratio=0.85,
+    ):
         self._client, self._lock, self._open = client, threading.Lock(), {}
         self._win_cache, self._win_inflight = collections.OrderedDict(), {}
         self._rdma_sp_lock, self._cpu_sp = threading.Lock(), None
         self._tls = threading.local()
         self._direct_lock = threading.Lock()
         self._direct_stats = self._empty_direct_stats()
+        self._hot_only = bool(hot_only)
+        self._prewarm_on_miss = bool(prewarm_on_miss)
+        self._oversize_ratio = max(0.1, min(1.0, float(oversize_ratio)))
+        self._model_total_bytes = 0
 
     is_cache_backed = staticmethod(lambda: True)
+
+    def set_model_total_bytes(self, nbytes):
+        self._model_total_bytes = max(0, int(nbytes or 0))
+
+    def _resolve_model_bytes(self, files, model_total_bytes=0):
+        tot = 0
+        for p in files:
+            ident = stat_file_identity(p)
+            if ident is not None:
+                tot += ident[2]
+        return max(int(model_total_bytes or 0), self._model_total_bytes, tot)
+
+    def _lookup_plan(self, path, hot_only, prewarm):
+        if not hot_only and not prewarm:
+            return self._client.lookup_shard(path)
+        try:
+            return self._client.lookup_shard(path, hot_only=hot_only, prewarm=prewarm)
+        except TypeError:
+            if hot_only:
+                return None
+            return self._client.lookup_shard(path)
+
+    def should_bypass_oversized_cold(self, files, model_total_bytes=0):
+        file_list = list(files)
+        if not file_list:
+            return False
+        try:
+            cluster_cap, _cfree, _cnodes, _lmax = self._client.cluster_capacity()
+        except AttributeError:
+            cluster_cap = 0
+        if cluster_cap <= 0:
+            return False
+        model_b = self._resolve_model_bytes(file_list, model_total_bytes)
+        if model_b <= int(cluster_cap * self._oversize_ratio):
+            return False
+        hot_bytes = 0
+        for p in file_list:
+            try:
+                pl = self._client.lookup_shard(p, hot_only=True, prewarm=False)
+            except TypeError:
+                return True
+            if pl is not None:
+                hot_bytes += max(0, int(pl.size_bytes))
+                pl.close()
+                if hot_bytes * 2 >= model_b:
+                    return False
+        return True
 
     @staticmethod
     def _empty_direct_stats():
@@ -391,6 +418,7 @@ class CachedShardSource(LocalFileSource):
             "local": 0,
             "rdma": 0,
             "tcp": 0,
+            "cold": 0,
             "tmo": 0,
             "bypass": 0,
             "unavail": 0,
@@ -413,11 +441,19 @@ class CachedShardSource(LocalFileSource):
         except AttributeError:
             return False
 
+    def _client_bypass_reason(self):
+        try:
+            return self._client.last_bypass_reason()
+        except AttributeError:
+            return ""
+
     def _lookup_miss_bucket(self):
         try:
             st = self._client.last_lookup_status()
         except AttributeError:
             return "bypass"
+        if st == "cold_miss":
+            return "cold"
         if st == "timeout":
             return "tmo"
         if st == "unavail":
@@ -429,11 +465,13 @@ class CachedShardSource(LocalFileSource):
         for wk in [k for k in self._win_cache if k[0] in cks]:
             self._win_cache.pop(wk, None)
 
-    def _open_shard(self, path):
+    def _open_shard(self, path, hot_only=None, prewarm=None):
         key, ident = os.path.abspath(path), stat_file_identity(path)
         if ident is None:
             return None
         _r, mt, sz = ident
+        eff_hot = self._hot_only if hot_only is None else bool(hot_only)
+        eff_pw = self._prewarm_on_miss if prewarm is None else bool(prewarm)
         with self._lock:
             cur = self._open[key] if key in self._open else None
             if cur is not None and (cur[0].mtime_ns, cur[0].size_bytes) == (mt, sz):
@@ -443,7 +481,7 @@ class CachedShardSource(LocalFileSource):
                 self._evict_chunk_windows_locked(old)
                 _close_shard(old)
             tl0 = time.monotonic()
-            plan = self._client.lookup_shard(path)
+            plan = self._lookup_plan(path, eff_hot, eff_pw)
             lookup_s = time.monotonic() - tl0
             if plan is None:
                 self._tls.lookup_s = lookup_s
@@ -465,7 +503,7 @@ class CachedShardSource(LocalFileSource):
     @staticmethod
     def _load_header(plan):
         c0, raw = plan.chunks[0] if plan.chunks else None, None
-        if c0 is not None and c0.is_local and c0.length >= 8:
+        if c0 is not None and c0.is_local and c0.offset == 0 and c0.length >= 8:
             with mmap.mmap(c0.fd, c0.length, mmap.MAP_SHARED, mmap.PROT_READ) as mm:
                 hlen = struct.unpack("<Q", mm[:8])[0]
                 raw = bytes(mm[: 8 + hlen]) if 8 + hlen <= c0.length else None
@@ -490,15 +528,16 @@ class CachedShardSource(LocalFileSource):
             self._direct_stats = self._empty_direct_stats()
         if ds["calls"] > 0:
             hits = ds["local"] + ds["rdma"] + ds["tcp"]
-            misses = ds["tmo"] + ds["bypass"] + ds["unavail"]
+            misses = ds["cold"] + ds["tmo"] + ds["bypass"] + ds["unavail"]
             logging.info(
-                "ckpt_cache direct summary: calls=%d hits=%d (local=%d rdma=%d tcp=%d) misses=%d[tmo=%d,bypass=%d,unavail=%d] bytes=%.2fGiB elapsed=%.2fs",
+                "ckpt_cache direct summary: calls=%d hits=%d (local=%d rdma=%d tcp=%d) misses=%d[cold=%d,tmo=%d,bypass=%d,unavail=%d] bytes=%.2fGiB elapsed=%.2fs",
                 ds["calls"],
                 hits,
                 ds["local"],
                 ds["rdma"],
                 ds["tcp"],
                 misses,
+                ds["cold"],
                 ds["tmo"],
                 ds["bypass"],
                 ds["unavail"],
@@ -582,10 +621,40 @@ class CachedShardSource(LocalFileSource):
 
     def get_header(self, path):
         try:
-            o = self._open_shard(path)
+            o = self._open_shard(path, hot_only=True, prewarm=False)
             return o[2] if o is not None else None
         except Exception:
             return None
+
+    def _read_remote_cpu_direct_rdma(self, c, plan, rel, take, seg_dst, rdma_ptrs):
+        if (
+            not rdma_ptrs
+            or not self._client._auth_token
+            or take < _DIRECT_RDMA_THRESHOLD
+            or rel % DIGEST_BLOCK_BYTES != 0
+            or (take % DIGEST_BLOCK_BYTES != 0 and rel + take != c.length)
+            or not seg_dst.is_contiguous()
+        ):
+            return False
+        ptr, mrs, lks = seg_dst.data_ptr(), [], {}
+        if not ptr:
+            return False
+        try:
+            for cp in rdma_ptrs:
+                mp, lk, _rk, _e = ckpt_rdma.reg_mr(cp, ptr, take, lw=True)
+                if not mp:
+                    return False
+                mrs.append(mp)
+                lks[cp] = lk
+            mv = memoryview(seg_dst.numpy())
+            try:
+                return self._client.read_remote_range_rdma(
+                    c, plan, rel, take, lambda: (ptr, lks, mv), _noop
+                )
+            finally:
+                mv.release()
+        finally:
+            [ckpt_rdma.dereg_mr(mp) for mp in mrs]
 
     def _read_tensor(self, o, off, nbytes, shape, dt, dev, sp=None, metrics=None):
         rt0 = time.monotonic()
@@ -596,74 +665,132 @@ class CachedShardSource(LocalFileSource):
                 metrics["src"] = src
                 metrics["elapsed"] = time.monotonic() - rt0
             return out
-        chunks = o[0].chunks
-        if len(chunks) != 1:
-            return None
-        c = chunks[0]
-        rel = off - c.offset
-        if rel < 0 or rel + nbytes > c.length:
+        spans = _overlapping_chunks(o[0].chunks, off, nbytes)
+        if not spans or sum(sp_item[2] for sp_item in spans) != nbytes:
             return None
         dst = _u8(out)
-        if c.is_local:
-            if c.fd not in o[3]:
-                o[3][c.fd] = mmap.mmap(c.fd, c.length, mmap.MAP_SHARED, mmap.PROT_READ)
-            mv = memoryview(o[3][c.fd])
-            sub, src = mv[rel : rel + nbytes], None
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", UserWarning)
-                    src = torch.frombuffer(sub, dtype=torch.uint8, count=nbytes)
-                dst.copy_(src)
-            finally:
-                del src
-                sub.release()
-                mv.release()
-            if metrics is not None:
-                metrics["src"] = "local"
-                metrics["elapsed"] = time.monotonic() - rt0
-            return out
-        if sp is None and torch.device(dev).type == "cpu" and nbytes <= _WIN_BYTES * 2:
-            pos, end, wr = rel, rel + nbytes, 0
-            while pos < end:
-                wi = pos // _WIN_BYTES
-                win = self._fetch_remote_window(o, c, wi)
-                if win is None:
-                    return None
-                woff = pos - wi * _WIN_BYTES
-                take = min(len(win) - woff, end - pos)
-                dst[wr : wr + take].copy_(win[woff : woff + take])
-                pos, wr = pos + take, wr + take
-            if metrics is not None:
-                try:
-                    win_src = str(self._tls.win_src)
-                except AttributeError:
-                    win_src = "rdma" if self._client.rdma_context_ptrs() else "tcp"
-                metrics["src"] = win_src
-                metrics["elapsed"] = time.monotonic() - rt0
-            return out
-        pool = sp or _StreamPool(dev, self._client.rdma_context_ptrs())
-
-        def cb(bo, wr, n):
-            pool.copy_from_slot(pool._idx, dst[wr : wr + n], bo, n)
-            pool.mark_slot(pool._idx)
-
+        is_cpu = torch.device(dev).type == "cpu"
+        rdma_ptrs = self._client.rdma_context_ptrs()
+        need_pool = sp is None and any(
+            not c.is_local and not is_cpu for c, _rel, _take, _doff in spans
+        )
+        pool = sp or (_StreamPool(dev, rdma_ptrs) if need_pool else None)
+        srcs = set()
         try:
-            rd_rdma = self._client.read_remote_range_rdma
-            ok = pool.has_rdma and rd_rdma(c, o[0], rel, nbytes, pool.acquire_mr, cb)
-            src_used = "rdma"
-            if not ok and not self._rdma_skip_tcp():
-                src_used = "tcp"
-                ok = self._client.stream_remote_range(
-                    c, o[0], rel, nbytes, pool.acquire, cb
-                )
-            if ok and sp is None:
+            for c, rel, take, dst_off in spans:
+                if c.is_local:
+                    if c.fd not in o[3]:
+                        o[3][c.fd] = mmap.mmap(
+                            c.fd, c.length, mmap.MAP_SHARED, mmap.PROT_READ
+                        )
+                    mv = memoryview(o[3][c.fd])
+                    sub, src = mv[rel : rel + take], None
+                    try:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore", UserWarning)
+                            src = torch.frombuffer(sub, dtype=torch.uint8, count=take)
+                        dst[dst_off : dst_off + take].copy_(src)
+                    finally:
+                        del src
+                        sub.release()
+                        mv.release()
+                    srcs.add("local")
+                    continue
+                seg_dst = dst[dst_off : dst_off + take]
+                if sp is None and is_cpu:
+                    if rdma_ptrs:
+                        if self._read_remote_cpu_direct_rdma(
+                            c, o[0], rel, take, seg_dst, rdma_ptrs
+                        ):
+                            srcs.add("rdma")
+                            continue
+                        with self._rdma_sp_lock:
+                            if self._cpu_sp is None:
+                                self._cpu_sp = _StreamPool("cpu", rdma_ptrs)
+                            cp_sp = self._cpu_sp
+
+                            def cpu_cb(bo, wr, n, _dst=seg_dst, _b=cp_sp.bufs[0]):
+                                _dst[wr : wr + n].copy_(_b[bo : bo + n])
+
+                            ok = cp_sp.has_rdma and self._client.read_remote_range_rdma(
+                                c, o[0], rel, take, lambda: cp_sp.slot_mr(0), cpu_cb
+                            )
+                            src_used = "rdma"
+                            if not ok and not self._rdma_skip_tcp():
+                                src_used = "tcp"
+                                ok = self._client.stream_remote_range(
+                                    c, o[0], rel, take, lambda: cp_sp.slot_mv(0), cpu_cb
+                                )
+                        if not ok:
+                            return None
+                        srcs.add(src_used)
+                        continue
+                    if take <= _WIN_BYTES * 2:
+                        pos, end, wr = rel, rel + take, dst_off
+                        while pos < end:
+                            wi = pos // _WIN_BYTES
+                            win = self._fetch_remote_window(o, c, wi)
+                            if win is None:
+                                return None
+                            woff = pos - wi * _WIN_BYTES
+                            part = min(len(win) - woff, end - pos)
+                            dst[wr : wr + part].copy_(win[woff : woff + part])
+                            pos, wr = pos + part, wr + part
+                        try:
+                            win_src = str(self._tls.win_src)
+                        except AttributeError:
+                            win_src = "tcp"
+                        srcs.add(win_src)
+                        continue
+                    if self._cpu_sp is None:
+                        cp_pool = _StreamPool("cpu", ())
+                    else:
+                        cp_pool = None
+                    use_pool = cp_pool or self._cpu_sp
+
+                    def tcp_cb(bo, wr, n, _dst=seg_dst, _p=use_pool):
+                        _p.copy_from_slot(_p._idx, _dst[wr : wr + n], bo, n)
+
+                    try:
+                        ok = (
+                            not self._rdma_skip_tcp()
+                            and self._client.stream_remote_range(
+                                c, o[0], rel, take, use_pool.acquire, tcp_cb
+                            )
+                        )
+                    finally:
+                        if cp_pool is not None:
+                            cp_pool.close()
+                    if not ok:
+                        return None
+                    srcs.add("tcp")
+                    continue
+
+                def cb(bo, wr, n, _dst=seg_dst):
+                    pool.copy_from_slot(pool._idx, _dst[wr : wr + n], bo, n)
+                    pool.mark_slot(pool._idx)
+
+                rd_rdma = self._client.read_remote_range_rdma
+                ok = pool.has_rdma and rd_rdma(c, o[0], rel, take, pool.acquire_mr, cb)
+                src_used = "rdma"
+                if not ok and not self._rdma_skip_tcp():
+                    src_used = "tcp"
+                    ok = self._client.stream_remote_range(
+                        c, o[0], rel, take, pool.acquire, cb
+                    )
+                if not ok:
+                    return None
+                srcs.add(src_used)
+            if sp is None and pool is not None:
                 pool.sync_all()
-            if ok and metrics is not None:
-                metrics["src"] = src_used
+            if metrics is not None:
+                metrics["src"] = (
+                    "rdma" if "rdma" in srcs else ("tcp" if "tcp" in srcs else "local")
+                )
                 metrics["elapsed"] = time.monotonic() - rt0
-            return out if ok else None
+            return out
         finally:
-            if sp is None:
+            if sp is None and pool is not None:
                 pool.close()
 
     def load_tensor(self, path, name, dt_out, copy_out=False, tensor_slice=None):
@@ -695,7 +822,13 @@ class CachedShardSource(LocalFileSource):
                     self._record_direct(src_used, 0, time.monotonic() - dt0)
                 else:
                     out = self._read_tensor(
-                        o, o[1] + b + delta_b, sub_nbytes, sub_shape, dt, "cpu", metrics=rm
+                        o,
+                        o[1] + b + delta_b,
+                        sub_nbytes,
+                        sub_shape,
+                        dt,
+                        "cpu",
+                        metrics=rm,
                     )
                     if out is None:
                         self._record_direct("bypass", 0, time.monotonic() - dt0)
@@ -706,7 +839,9 @@ class CachedShardSource(LocalFileSource):
                         time.monotonic() - dt0,
                     )
             else:
-                out = self._read_tensor(o, o[1] + b, e - b, shape, dt, "cpu", metrics=rm)
+                out = self._read_tensor(
+                    o, o[1] + b, e - b, shape, dt, "cpu", metrics=rm
+                )
                 if out is None:
                     self._record_direct("bypass", 0, time.monotonic() - dt0)
                     return None
@@ -725,7 +860,7 @@ class CachedShardSource(LocalFileSource):
 
     def _iter_shard(self, o, dev, sp, filt, stacked, metrics=None):
         tgs = _plan_shard_targets(o[2], o[1], filt, stacked)
-        c = o[0].chunks[0] if len(o[0].chunks) == 1 else None
+        chunks = o[0].chunks
         wcap, blk, idx = len(sp.bufs[0]), DIGEST_BLOCK_BYTES, 0
         srcs, shard_bytes, shard_tens, local_s, rdma_s, tcp_s = (
             set(),
@@ -738,6 +873,7 @@ class CachedShardSource(LocalFileSource):
         try:
             while idx < len(tgs):
                 off0, sz0 = tgs[idx][1], tgs[idx][2]
+                c = _containing_chunk(chunks, off0, sz0) if sz0 > 0 else None
                 if c is not None and not c.is_local and sz0 > 0:
                     r0 = off0 - c.offset
                     a0, a1 = (r0 // blk) * blk, min(
@@ -750,7 +886,10 @@ class CachedShardSource(LocalFileSource):
                             nr = no - c.offset
                             na1 = min(c.length, ((nr + ns + blk - 1) // blk) * blk)
                             if ns > 0 and (
-                                nr < a0 or nr - ce > (4 << 20) or na1 - a0 > wcap
+                                nr < a0
+                                or no + ns > c.offset + c.length
+                                or nr - ce > (4 << 20)
+                                or na1 - a0 > wcap
                             ):
                                 break
                             if ns > 0:
@@ -841,9 +980,7 @@ class CachedShardSource(LocalFileSource):
                 res = dict(self._iter_shard(o, device, sp, None, {}, metrics=sm))
                 srcs = sm["srcs"] if "srcs" in sm else set()
                 kind = (
-                    "rdma"
-                    if "rdma" in srcs
-                    else ("tcp" if "tcp" in srcs else "local")
+                    "rdma" if "rdma" in srcs else ("tcp" if "tcp" in srcs else "local")
                 )
                 self._record_direct(
                     kind,
@@ -875,6 +1012,7 @@ class CachedShardSource(LocalFileSource):
             "tcp": 0,
             "fallback": 0,
             "fb_cd": 0,
+            "miss_cold": 0,
             "miss_tmo": 0,
             "miss_bypass": 0,
             "miss_unavail": 0,
@@ -893,10 +1031,26 @@ class CachedShardSource(LocalFileSource):
             "slowest": [],
         }
         fb_state = [None, None, None]
+        eff_hot, eff_pw = self._hot_only, self._prewarm_on_miss
+        try:
+            cluster_cap, _cfree, _cnodes, _lmax = self._client.cluster_capacity()
+        except AttributeError:
+            cluster_cap = 0
+        eff_model_b = self._resolve_model_bytes(file_list)
+        if cluster_cap > 0 and eff_model_b > int(cluster_cap * self._oversize_ratio):
+            eff_hot, eff_pw = True, False
+            logging.info(
+                "ckpt_cache oversized model guard: model=%.2fGiB > %.0f%% of cluster=%.2fGiB; hot_only=True",
+                eff_model_b / (1 << 30),
+                self._oversize_ratio * 100.0,
+                cluster_cap / (1 << 30),
+            )
 
         def _fb_io():
             if fb_state[0] is None:
-                fb_state[0] = ThreadPoolExecutor(_FB_WORKERS, thread_name_prefix="ckpt_fb_io")
+                fb_state[0] = ThreadPoolExecutor(
+                    _FB_WORKERS, thread_name_prefix="ckpt_fb_io"
+                )
                 mm = mmap.mmap(-1, _FB_SPAN_BYTES + 2 * _DIRECT_ALIGN)
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", UserWarning)
@@ -962,7 +1116,11 @@ class CachedShardSource(LocalFileSource):
                         if ns == 0:
                             ei += 1
                             continue
-                        if no < off0 or no - span_end > _FB_GAP_BYTES or (no + ns) - off0 > _FB_SPAN_BYTES:
+                        if (
+                            no < off0
+                            or no - span_end > _FB_GAP_BYTES
+                            or (no + ns) - off0 > _FB_SPAN_BYTES
+                        ):
                             break
                         span_end = max(span_end, no + ns)
                         ei += 1
@@ -1052,13 +1210,14 @@ class CachedShardSource(LocalFileSource):
             _record_slow(path, fb_src, el, fb_tot[0], fb_tot[1])
 
         def _it():
+            nonlocal eff_hot, eff_pw
             sp = None
             it0 = time.monotonic()
             try:
                 for path in file_list:
                     yielded = set()
                     t_open = time.monotonic()
-                    o = self._open_shard(path)
+                    o = self._open_shard(path, hot_only=eff_hot, prewarm=eff_pw)
                     try:
                         l_s = float(self._tls.lookup_s)
                         h_s = float(self._tls.hdr_s)
@@ -1069,6 +1228,19 @@ class CachedShardSource(LocalFileSource):
                     if o is None:
                         mb = self._lookup_miss_bucket()
                         stats[f"miss_{mb}"] += 1
+                        if not eff_hot and (
+                            mb == "tmo"
+                            or (
+                                mb == "bypass"
+                                and self._client_bypass_reason()
+                                == "host_mem_high_watermark"
+                            )
+                        ):
+                            eff_hot, eff_pw = True, False
+                            logging.warning(
+                                "ckpt_cache congestion escalation: switching remaining shards to hot_only=True (reason=%s)",
+                                self._client_bypass_reason() or mb,
+                            )
                         yield from _fallback(path, yielded)
                         continue
                     sp, failed, hdr_info = (
@@ -1142,20 +1314,20 @@ class CachedShardSource(LocalFileSource):
                     fb_state[0] = None
                 total_el = time.monotonic() - it0
                 total_b = (
-                    stats["b_local"]
-                    + stats["b_rdma"]
-                    + stats["b_tcp"]
-                    + stats["b_fb"]
+                    stats["b_local"] + stats["b_rdma"] + stats["b_tcp"] + stats["b_fb"]
                 )
                 misses = (
-                    stats["miss_tmo"] + stats["miss_bypass"] + stats["miss_unavail"]
+                    stats["miss_cold"]
+                    + stats["miss_tmo"]
+                    + stats["miss_bypass"]
+                    + stats["miss_unavail"]
                 )
                 slow_str = ", ".join(
                     f"{bn}:{el:.1f}s({src},{mib:.0f}MiB)"
                     for el, bn, src, mib in stats["slowest"]
                 )
                 logging.info(
-                    "ckpt_cache iter summary: files=%d (local=%d rdma=%d tcp=%d fallback=%d[cd=%d] miss=%d[tmo=%d,bypass=%d,unavail=%d] empty=%d) tensors=%d bytes=%.2fGiB (local=%.2f rdma=%.2f tcp=%.2f fb=%.2f) elapsed=%.2fs (lookup=%.2f hdr=%.2f local=%.2f rdma=%.2f tcp=%.2f fb=%.2f) slowest=[%s]",
+                    "ckpt_cache iter summary: files=%d (local=%d rdma=%d tcp=%d fallback=%d[cd=%d] miss=%d[cold=%d,tmo=%d,bypass=%d,unavail=%d] empty=%d) tensors=%d bytes=%.2fGiB (local=%.2f rdma=%.2f tcp=%.2f fb=%.2f) elapsed=%.2fs (lookup=%.2f hdr=%.2f local=%.2f rdma=%.2f tcp=%.2f fb=%.2f) slowest=[%s]",
                     stats["files_total"],
                     stats["local"],
                     stats["rdma"],
@@ -1163,6 +1335,7 @@ class CachedShardSource(LocalFileSource):
                     stats["fallback"],
                     stats["fb_cd"],
                     misses,
+                    stats["miss_cold"],
                     stats["miss_tmo"],
                     stats["miss_bypass"],
                     stats["miss_unavail"],

@@ -1,6 +1,6 @@
 """Pure-stdlib unit, multi-NIC RDMA ABI/MR, security & 4-node chaos tests."""
 
-import ctypes, fcntl, importlib, os, socket, sys, threading, time, types, unittest
+import ctypes, errno, fcntl, importlib, os, socket, sys, threading, time, types, unittest
 from unittest.mock import MagicMock, patch
 from rtp_llm.resident_weights import ckpt_rdma, ckpt_store as cs, store
 from rtp_llm.resident_weights.test import _ckpt_test_util as tu
@@ -1014,7 +1014,14 @@ class DistributedClusterTest(tu.CkptTestBase):
             with lcli.lookup_shard(small_p) as hit_pl2:
                 self.assertIsNotNone(hit_pl2)
         self.assertEqual(
-            seen_tos, [60.0, 60.0, cs.LOCAL_LOOKUP_FAST_TIMEOUT_S, cs.LOCAL_LOOKUP_FAST_TIMEOUT_S, 60.0]
+            seen_tos,
+            [
+                60.0,
+                60.0,
+                cs.LOCAL_LOOKUP_FAST_TIMEOUT_S,
+                cs.LOCAL_LOOKUP_FAST_TIMEOUT_S,
+                60.0,
+            ],
         )
 
         # 4. MemfdPool._reg_ctx_list parallel registration & rollback.
@@ -1046,6 +1053,411 @@ class DistributedClusterTest(tu.CkptTestBase):
             self.assertEqual(mrs_f, {})
             self.assertEqual(err_f, 12)
             self.assertEqual(sorted(dereg_seen), [10, 20, 40])
+
+    def test_executor_split_and_rdma_session_isolation(self):
+        d = tu.make_daemon(
+            tu.unique_socket("split"),
+            auth_token="tok",
+            allowed_roots=(self.tmpdir,),
+            max_workers=4,
+            max_rdma_sessions=6,
+        )
+        d.start()
+        self.daemons.append(d)
+        d._static_peers = [("127.0.0.1", d.bound_port)]
+        d._rdma_ctxs = [(101, cs.ckpt_rdma.RdmaInfo())]
+        qp_id = [0]
+
+        def fake_qp_create(_cp, _info):
+            qp_id[0] += 1
+            return 700 + qp_id[0], {
+                "qpn": qp_id[0],
+                "psn": 1,
+                "lid": 0,
+                "gid": "00" * 16,
+                "mtu": 5,
+                "dev": "eth0",
+            }
+
+        sp = self.wb("iso.safetensors", b"I" * 4096)
+        held_socks = []
+        with patch.object(
+            cs.ckpt_rdma, "qp_create", side_effect=fake_qp_create
+        ), patch.object(cs.ckpt_rdma, "qp_connect", return_value=0), patch.object(
+            cs.ckpt_rdma, "qp_destroy", return_value=None
+        ):
+            try:
+                # Hold 6 concurrent RDMA sessions (> max_workers=4) simultaneously.
+                for idx in range(6):
+                    s, rep, _ = cs._tcp_rpc(
+                        "127.0.0.1",
+                        d.bound_port,
+                        {
+                            "op": "RDMA_CONNECT",
+                            "qpn": idx + 1,
+                            "psn": 1,
+                            "lid": 0,
+                            "gid": "00" * 16,
+                            "mtu": 5,
+                            "dev": "eth0",
+                        },
+                        1.0,
+                        2.0,
+                        keep_open=True,
+                        token="tok",
+                    )
+                    self.assertEqual(rep["status"], "OK")
+                    held_socks.append(s)
+                # 7th concurrent RDMA session hits max_rdma_sessions=6 cleanly.
+                rep7 = cs._tcp_rpc(
+                    "127.0.0.1",
+                    d.bound_port,
+                    {
+                        "op": "RDMA_CONNECT",
+                        "qpn": 9,
+                        "psn": 1,
+                        "lid": 0,
+                        "gid": "00" * 16,
+                        "mtu": 5,
+                    },
+                    1.0,
+                    2.0,
+                    token="tok",
+                )
+                self.assertEqual(rep7["status"], "FALLBACK_TCP")
+                self.assertEqual(rep7["reason"], "rdma_session_limit")
+                # Even with all 6 RDMA threads active, HEARTBEAT & LOOKUP_SHARD/STATUS succeed.
+                hb_rep = cs._tcp_rpc(
+                    "127.0.0.1",
+                    d.bound_port,
+                    {"op": "HEARTBEAT", "peer": d._self_peer()},
+                    1.0,
+                    1.0,
+                    token="tok",
+                )
+                self.assertEqual(hb_rep["status"], "OK")
+                ucli = cs.CkptCacheClient(d._socket_name, 1.0, False)
+                u_rep = ucli._uds_call({"op": "STATUS"})[0]
+                self.assertEqual(u_rep["status"], "OK")
+                with ucli.lookup_shard(sp) as pl:
+                    self.assertIsNotNone(pl)
+                    self.assertTrue(pl.chunks[0].is_local)
+            finally:
+                for s in held_socks:
+                    cs._qclose(s)
+                d._stop_ev.set()
+                with d._conns_lock:
+                    rdma_ts = list(d._rdma_threads)
+                for t in rdma_ts:
+                    t.join(timeout=2.0)
+                d._rdma_ctxs = []
+
+    def test_heartbeat_inventory_sync_dedup_and_lockfree_parallel_reg(self):
+        # 1. Parallel MR registration across distinct keys must NOT serialize on a global lock.
+        pool = cs.MemfdPool(16 << 20)
+        fa = self.wb("pa.safetensors", b"A" * 4096)
+        fb = self.wb("pb.safetensors", b"B" * 4096)
+        fc = self.wb("pc.safetensors", b"C" * 4096)
+        for k, fp in (("ka", fa), ("kb", fb), ("kc", fc)):
+            _, mt, sz = cs.stat_file_identity(fp)
+            self.assertTrue(pool.fill_from_file(k, fp, mt, sz, file_key=k))
+
+        barrier = threading.Barrier(2, timeout=2.0)
+        kc_calls = []
+
+        def bar_reg(cp, _addr, _len, lw=False, rr=True):
+            del lw, rr
+            if _len == 4096 and len(kc_calls) == 0 and cp == 10:
+                barrier.wait()
+            return 500 + cp, 11, 22, 0
+
+        def count_reg(cp, _addr, _len, lw=False, rr=True):
+            del lw, rr
+            kc_calls.append(cp)
+            time.sleep(0.05)
+            return 900 + cp, 33, 44, 0
+
+        with patch.object(cs.ckpt_rdma, "mmap_ro", return_value=0x10000), patch.object(
+            cs.ckpt_rdma, "munmap", return_value=None
+        ), patch.object(cs.ckpt_rdma, "dereg_mr", return_value=None):
+            try:
+                with patch.object(cs.ckpt_rdma, "reg_mr", side_effect=bar_reg):
+                    res = [None, None]
+                    t1 = threading.Thread(
+                        target=lambda: res.__setitem__(
+                            0, pool.acquire_rdma_lease("ka", [10])
+                        )
+                    )
+                    t2 = threading.Thread(
+                        target=lambda: res.__setitem__(
+                            1, pool.acquire_rdma_lease("kb", [10])
+                        )
+                    )
+                    t1.start()
+                    t2.start()
+                    t1.join(timeout=3.0)
+                    t2.join(timeout=3.0)
+                    self.assertIsNotNone(res[0])
+                    self.assertIsNotNone(res[1])
+                with patch.object(cs.ckpt_rdma, "reg_mr", side_effect=count_reg):
+                    cres = []
+                    ts = [
+                        threading.Thread(
+                            target=lambda: cres.append(
+                                pool.acquire_rdma_lease("kc", [10])
+                            )
+                        )
+                        for _ in range(4)
+                    ]
+                    [t.start() for t in ts]
+                    [t.join(timeout=3.0) for t in ts]
+                    self.assertEqual(len(cres), 4)
+                    self.assertTrue(all(x is not None for x in cres))
+                    self.assertEqual(len(kc_calls), 1)
+            finally:
+                pool.close()
+
+        # 2. Heartbeat inventory sync (delta + unchanged 0-key) + peer routing + dedup.
+        p0 = self.wb("inv.safetensors", b"Z" * 8192)
+        _, mt, sz = cs.stat_file_identity(p0)
+        fk = cs.make_file_key(p0, mt, sz)
+        ck = cs.make_chunk_key(fk, 0, 0, sz, sz)
+        d0 = tu.make_daemon(
+            tu.unique_socket("inv0"),
+            auth_token="tok",
+            allowed_roots=(self.tmpdir,),
+            max_cache_bytes=8 << 20,
+            subchunk_bytes=0,
+        )
+        d1 = tu.make_daemon(
+            tu.unique_socket("inv1"),
+            auth_token="tok",
+            allowed_roots=(self.tmpdir,),
+            max_cache_bytes=8 << 20,
+            subchunk_bytes=0,
+        )
+        d0.start()
+        d1.start()
+        self.daemons.extend([d0, d1])
+        ps = [("127.0.0.1", d0.bound_port), ("127.0.0.1", d1.bound_port)]
+        d0._static_peers, d1._static_peers = list(ps), list(ps)
+        d0._probe_peers_once()
+        d1._probe_peers_once()
+        tu.wait_ring_size(d1, 2, 2.0)
+
+        self.assertTrue(d0.pool.fill_from_file(ck, p0, mt, sz, 0, sz, file_key=fk))
+        d0._probe_peers_once()
+        self.assertIn(ck, d1._peer_chunks[d0.peer_id])
+
+        # Second steady-state heartbeat omits chunk lists when unchanged.
+        hb_reqs = []
+        real_rpc = cs._tcp_rpc
+
+        def cap_rpc(h, pt, req, ct, it, keep_open=False, token=""):
+            if req["op"] == "HEARTBEAT":
+                hb_reqs.append(dict(req))
+            return real_rpc(h, pt, req, ct, it, keep_open=keep_open, token=token)
+
+        with patch.object(cs, "_tcp_rpc", side_effect=cap_rpc):
+            d0._probe_peers_once()
+        self.assertTrue(hb_reqs)
+        for rk in ("inv_keys", "inv_added", "inv_removed"):
+            self.assertNotIn(rk, hb_reqs[-1])
+
+        # lookup_shard from d1 routes directly to d0 without duplicate cold_fill on d1.
+        with cs.CkptCacheClient(d1._socket_name, 5.0, False).lookup_shard(p0) as pl:
+            self.assertIsNotNone(pl)
+            self.assertEqual(
+                (pl.chunks[0].host, pl.chunks[0].port), ("127.0.0.1", d0.bound_port)
+            )
+        self.assertEqual(d1.pool.stats()["cold_fills"], 0)
+
+        # Simulate duplicate copy on both d0 and d1; dedup drops non-keeper only when unpinned.
+        self.assertTrue(d1.pool.fill_from_file(ck, p0, mt, sz, 0, sz, file_key=fk))
+        d0._probe_peers_once()
+        d1._probe_peers_once()
+        holders = [
+            {"peer_id": d0.peer_id, "free_bytes": 1},
+            {"peer_id": d1.peer_id, "free_bytes": 1},
+        ]
+        keeper = cs.select_owner(ck, holders, 0)["peer_id"]
+        non_keeper = d1 if keeper == d0.peer_id else d0
+        keep_daemon = d0 if keeper == d0.peer_id else d1
+        # Pinned non-keeper entry must NOT be evicted.
+        non_keeper.pool._rdma_mrs[ck] = [
+            -1,
+            0,
+            sz,
+            {},
+            1,
+            False,
+            False,
+            999,
+            ck,
+        ]
+        keep_daemon._dedup_redundant_chunks()
+        non_keeper._dedup_redundant_chunks()
+        self.assertTrue(non_keeper.pool.has_key(ck))
+        # Once unpinned, non-keeper evicts duplicate while keeper keeps it.
+        non_keeper.pool._rdma_mrs.pop(ck, None)
+        non_keeper._dedup_redundant_chunks()
+        keep_daemon._dedup_redundant_chunks()
+        self.assertFalse(non_keeper.pool.has_key(ck))
+        self.assertTrue(keep_daemon.pool.has_key(ck))
+        self.assertEqual(non_keeper.pool.stats()["dedup_evictions"], 1)
+
+    def test_subchunk_direct_io_and_hot_only_prewarm(self):
+        # 1. Subchunk layout & 128-chunk cap.
+        lay = cs.compute_chunk_layout((5 << 20) + 17, 2 << 20)
+        self.assertEqual(
+            lay, [(0, 0, 2 << 20), (1, 2 << 20, 2 << 20), (2, 4 << 20, (1 << 20) + 17)]
+        )
+        capped = cs.compute_chunk_layout(300 << 20, 1 << 20)
+        self.assertLessEqual(len(capped), cs._MAX_CHUNKS_PER_FILE)
+        self.assertEqual(sum(x[2] for x in capped), 300 << 20)
+
+        # 2. Multi-chunk lookup + remote offset GET_RANGE + rolling-upgrade compat.
+        raw = bytes((i % 251) for i in range((5 << 20) + 137))
+        sub_p = self.wb("sub.safetensors", raw)
+        socks, nodes = self.c4(
+            max_cache_bytes=16 << 20, subchunk_bytes=2 << 20, prefix="sub"
+        )
+        cli = cs.CkptCacheClient(socks[0], 5.0, False)
+        with cli.lookup_shard(sub_p) as pl:
+            self.assertIsNotNone(pl)
+            self.assertEqual(len(pl.chunks), 3)
+            self.assertEqual([c.offset for c in pl.chunks], [0, 2 << 20, 4 << 20])
+            for c in pl.chunks:
+                if c.is_local:
+                    got = os.pread(c.fd, c.length, 0)
+                    self.assertEqual(got, raw[c.offset : c.offset + c.length])
+                else:
+                    buf = bytearray(c.length)
+                    mv = memoryview(buf)
+                    self.assertTrue(
+                        cli.stream_remote_range(
+                            c, pl, 0, c.length, lambda _mv=mv: _mv, lambda *_a: None
+                        )
+                    )
+                    self.assertEqual(bytes(buf), raw[c.offset : c.offset + c.length])
+
+        # Inject peer without "subchunk" cap -> lookup_shard falls back to single whole-file chunk.
+        with nodes[0]._peers_lock:
+            nodes[0]._live_peers["127.0.0.1:65432"] = {
+                **cs.make_peer(
+                    "127.0.0.1:65432", "127.0.0.1", 65432, 1 << 30, 0, 1 << 30
+                ),
+                "last_seen": time.monotonic(),
+            }
+        with cli.lookup_shard(sub_p) as old_pl:
+            self.assertIsNotNone(old_pl)
+            self.assertEqual(len(old_pl.chunks), 1)
+            self.assertTrue(old_pl.chunks[0].chunk_key.endswith(":0"))
+
+        # Legacy client without "subchunk": True gets single whole-file chunk even on subchunk cluster.
+        with nodes[0]._peers_lock:
+            nodes[0]._live_peers.pop("127.0.0.1:65432", None)
+        _, smt, ssz = cs.stat_file_identity(sub_p)
+        sfk = cs.make_file_key(sub_p, smt, ssz)
+        leg_rep, leg_fds = cli._uds_call(
+            {
+                "op": "LOOKUP_SHARD",
+                "protocol": cs.PROTOCOL_VERSION,
+                "path": sub_p,
+                "file_key": sfk,
+                "mtime_ns": smt,
+                "size_bytes": ssz,
+            }
+        )
+        try:
+            self.assertEqual(leg_rep["status"], "OK")
+            self.assertEqual(len(leg_rep["chunks"]), 1)
+            self.assertEqual(leg_rep["chunks"][0]["chunk_key"], f"{sfk}:0")
+        finally:
+            cs.close_fds(leg_fds)
+
+        # New client hot_only=True skips blocking LOOKUP_SHARD when daemon STATUS omits "hot_only" cap.
+        old_d_cli = cs.CkptCacheClient("fake_old_sock", 2.0, False)
+        seen_ops = []
+
+        def fake_old_uds(req, timeout_s=None):
+            seen_ops.append(req["op"])
+            return {
+                "status": "OK",
+                "protocol": 2,
+                "stats": {"max_cache_bytes": 1 << 30},
+            }, []
+
+        with patch.object(old_d_cli, "_uds_call", side_effect=fake_old_uds):
+            self.assertIsNone(
+                old_d_cli.lookup_shard(sub_p, hot_only=True, prewarm=True)
+            )
+            self.assertEqual(old_d_cli.last_bypass_reason(), "daemon_no_hot_only")
+            self.assertEqual(seen_ops, ["STATUS"])
+
+        # 3. Aligned O_DIRECT cold-fill with offset + unaligned tail + EINVAL buffered fallback.
+        unalign_p = self.wb("dir.safetensors", b"D" * 4096 + b"E" * 8245)
+        _, mt, sz = cs.stat_file_identity(unalign_p)
+        rfd = cs.create_sealed_memfd_from_file(unalign_p, mt, sz, 4096, 8245)
+        self.assertIsNotNone(rfd)
+        try:
+            self.assertEqual(os.fstat(rfd).st_size, 8245)
+            self.assertEqual(os.pread(rfd, 8245, 0), b"E" * 8245)
+        finally:
+            os.close(rfd)
+
+        real_pread = cs._pread_exact
+        einv = [0]
+
+        def einval_once(fd, ptr, ln, off):
+            if einv[0] == 0:
+                einv[0] += 1
+                raise OSError(errno.EINVAL, "sim EINVAL")
+            return real_pread(fd, ptr, ln, off)
+
+        with patch.object(
+            cs,
+            "_open_direct_or_buffered",
+            side_effect=lambda p, ef=0: (os.open(p, os.O_RDONLY | ef), True),
+        ), patch.object(cs, "_pread_exact", side_effect=einval_once):
+            rfd2 = cs.create_sealed_memfd_from_file(unalign_p, mt, sz, 4096, 8245)
+            self.assertIsNotNone(rfd2)
+            try:
+                self.assertEqual(os.pread(rfd2, 8245, 0), b"E" * 8245)
+            finally:
+                os.close(rfd2)
+        self.assertGreaterEqual(einv[0], 1)
+
+        # 4. hot_only & non-blocking prewarm (never evicts hot entries for prewarm).
+        d_hw = tu.make_daemon(tu.unique_socket("hw"), max_cache_bytes=1 << 20)
+        d_hw.start()
+        self.daemons.append(d_hw)
+        hcli = cs.CkptCacheClient(d_hw._socket_name, 2.0, False)
+        sa = self.wb("a.safetensors", b"a" * (512 << 10))
+        sb = self.wb("b.safetensors", b"b" * (700 << 10))
+        sc = self.wb("c.safetensors", b"c" * (256 << 10))
+        self.assertIsNone(hcli.lookup_shard(sa, hot_only=True, prewarm=False))
+        self.assertEqual(hcli.last_lookup_status(), "cold_miss")
+        self.assertEqual(d_hw.pool.stats()["cold_fills"], 0)
+        # prewarm=True returns MISS immediately, then fills in background.
+        self.assertIsNone(hcli.lookup_shard(sa, hot_only=True, prewarm=True))
+        dl = time.monotonic() + 2.0
+        while time.monotonic() < dl and d_hw.pool.stats()["cold_fills"] < 1:
+            time.sleep(0.02)
+        with hcli.lookup_shard(sa, hot_only=True, prewarm=False) as pl_a:
+            self.assertIsNotNone(pl_a)
+        # b is 700KiB > remaining 512KiB free headroom -> prewarm must skip without evicting a.
+        self.assertIsNone(hcli.lookup_shard(sb, hot_only=True, prewarm=True))
+        self.assertIsNone(hcli.lookup_shard(sc, hot_only=True, prewarm=True))
+        dl = time.monotonic() + 2.0
+        while time.monotonic() < dl and d_hw.pool.stats()["cold_fills"] < 2:
+            time.sleep(0.02)
+        with hcli.lookup_shard(sa, hot_only=True) as pl_a2, hcli.lookup_shard(
+            sc, hot_only=True
+        ) as pl_c:
+            self.assertIsNotNone(pl_a2)
+            self.assertIsNotNone(pl_c)
+        self.assertEqual(d_hw.pool.stats()["evictions"], 0)
 
 
 if __name__ == "__main__":

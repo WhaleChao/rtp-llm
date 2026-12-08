@@ -521,6 +521,13 @@ class CkptDatabase(BaseDatabase):
                 f.endswith(".safetensors") and stat_file_identity(f) is not None
                 for f in files
             ):
+                all_files = sorted(f.file_name for f in self.pretrain_file_list)
+                model_total_bytes = sum(
+                    ident[2]
+                    for ident in (stat_file_identity(p) for p in all_files)
+                    if ident is not None
+                )
+                self._shard_reader.set_model_total_bytes(model_total_bytes)
                 rank, world_size = 0, 1
                 if torch.distributed.is_initialized():
                     world_size = torch.distributed.get_world_size()
@@ -528,20 +535,29 @@ class CkptDatabase(BaseDatabase):
                         rank = torch.distributed.get_rank()
                         start = (rank * len(files)) // world_size
                         files = files[start:] + files[:start]
-                logging.info(
-                    "ckpt_cache fastsafetensors plan: files=%d/%d rank=%d/%d start_shard=%s",
-                    len(files),
-                    len(self.pretrain_file_list),
-                    rank,
-                    world_size,
-                    os.path.basename(files[0]),
-                )
-                dev = device
-                if device == "cuda":
-                    dev = f"cuda:{torch.cuda.current_device() if torch.cuda.is_available() else 0}"
-                return self._shard_reader.iter_safetensors(
-                    files, dev, local_copyout_filter, stacked_key_config
-                )
+                if world_size > 1 and self._shard_reader.should_bypass_oversized_cold(
+                    all_files, model_total_bytes
+                ):
+                    logging.info(
+                        "ckpt_cache bypass oversized cold model (%.2fGiB, world_size=%d); delegating to fastsafetensors",
+                        model_total_bytes / (1 << 30),
+                        world_size,
+                    )
+                else:
+                    logging.info(
+                        "ckpt_cache fastsafetensors plan: files=%d/%d rank=%d/%d start_shard=%s",
+                        len(files),
+                        len(self.pretrain_file_list),
+                        rank,
+                        world_size,
+                        os.path.basename(files[0]),
+                    )
+                    dev = device
+                    if device == "cuda":
+                        dev = f"cuda:{torch.cuda.current_device() if torch.cuda.is_available() else 0}"
+                    return self._shard_reader.iter_safetensors(
+                        files, dev, local_copyout_filter, stacked_key_config
+                    )
 
         if os.environ.get("FASTSAFETENSORS_NOGDS", "0") == "1":
             return self._legacy_fastsafetensors_weights_iterator(
