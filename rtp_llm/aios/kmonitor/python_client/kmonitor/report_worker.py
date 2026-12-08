@@ -179,9 +179,16 @@ class ReportWorker(object):
 
     def _activate_hippo_transport(self) -> None:
         report_host = os.environ.get("HIPPO_SLAVE_IP", "localhost")
+        report_port = _ReportWorker__REPORT_PORT
+        if report_host.count(":") == 1:
+            host_part, port_part = report_host.rsplit(":", 1)
+            if host_part and port_part.isdigit():
+                parsed_port = int(port_part)
+                if 1 <= parsed_port <= 65535:
+                    report_host, report_port = host_part, parsed_port
         self.flume = FlumeClient(
             report_host,
-            _ReportWorker__REPORT_PORT,
+            report_port,
             timeout=_ReportWorker__FLUME_CLIENT_TIMEOUT_MS,
         )
         self._transport_deferred = False

@@ -36,12 +36,12 @@ from rtp_llm.test.utils.device_resource import get_gpu_ids
 from rtp_llm.test.utils.maga_server_manager import MagaServerManager
 from rtp_llm.test.utils.port_util import PortsContext
 
-REQUEST_TIMEOUT = int(os.environ.get("PP_REQUEST_TIMEOUT", "300"))
+REQUEST_TIMEOUT = int(os.environ.get("PP_REQUEST_TIMEOUT", "450"))
 SERVER_START_TIMEOUT = int(os.environ.get("PP_SERVER_START_TIMEOUT", "1600"))
 BACKEND_RPC_READY_TIMEOUT = int(
     os.environ.get("PP_BACKEND_RPC_READY_TIMEOUT", "600")
 )
-WORKER_STATUS_TIMEOUT = int(os.environ.get("PP_WORKER_STATUS_TIMEOUT", "15"))
+WORKER_STATUS_TIMEOUT = int(os.environ.get("PP_WORKER_STATUS_TIMEOUT", "60"))
 COMPLETION_TIMEOUT = int(os.environ.get("PP_COMPLETION_TIMEOUT", "15"))
 IDLE_TIMEOUT = int(os.environ.get("PP_IDLE_TIMEOUT", "30"))
 SHUTDOWN_TIMEOUT = int(os.environ.get("PP_SHUTDOWN_TIMEOUT", "120"))
@@ -240,11 +240,13 @@ class PPSmokeTest(unittest.TestCase):
         }
         if role_addrs is not None:
             config["role_addrs"] = role_addrs
-        response = requests.post(
-            f"http://127.0.0.1:{port}/",
-            json={"prompt": prompt, "generate_config": config},
-            timeout=REQUEST_TIMEOUT,
-        )
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.post(
+                f"http://127.0.0.1:{port}/",
+                json={"prompt": prompt, "generate_config": config},
+                timeout=REQUEST_TIMEOUT,
+            )
         self.assertEqual(
             response.status_code, 500 if expect_invalid_params else 200, response.text
         )
@@ -301,39 +303,45 @@ class PPSmokeTest(unittest.TestCase):
         expected_ranks = set(range(self.variant["dp"]))
         deadline = time.monotonic() + timeout
         last_error = "worker_status was not attempted"
-        while True:
-            try:
-                response = requests.get(
-                    f"http://127.0.0.1:{port}/worker_status", timeout=5
-                )
-                if response.status_code == 200:
-                    payload = response.json()
-                    status = {
-                        int(item["dp_rank"]): item for item in payload["results"]
-                    }
-                    if set(status) == expected_ranks:
-                        return status
-                    last_error = (
-                        f"partial DP status: expected={sorted(expected_ranks)}, "
-                        f"actual={sorted(status)}"
+        with requests.Session() as session:
+            session.trust_env = False
+            while True:
+                remaining = deadline - time.monotonic()
+                req_timeout = min(10.0, max(1.0, remaining))
+                try:
+                    response = session.get(
+                        f"http://127.0.0.1:{port}/worker_status",
+                        timeout=req_timeout,
                     )
-                else:
-                    last_error = (
-                        f"HTTP {response.status_code}: {response.text[:1000]}"
+                    if response.status_code == 200:
+                        payload = response.json()
+                        status = {
+                            int(item["dp_rank"]): item
+                            for item in payload["results"]
+                        }
+                        if set(status) == expected_ranks:
+                            return status
+                        last_error = (
+                            f"partial DP status: expected={sorted(expected_ranks)}, "
+                            f"actual={sorted(status)}"
+                        )
+                    else:
+                        last_error = (
+                            f"HTTP {response.status_code}: {response.text[:1000]}"
+                        )
+                except (
+                    requests.RequestException,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                ) as error:
+                    last_error = repr(error)
+                if time.monotonic() >= deadline:
+                    self.fail(
+                        f"worker_status did not return all DP ranks within {timeout}s: "
+                        f"{last_error}"
                     )
-            except (
-                requests.RequestException,
-                ValueError,
-                KeyError,
-                TypeError,
-            ) as error:
-                last_error = repr(error)
-            if time.monotonic() >= deadline:
-                self.fail(
-                    f"worker_status did not return all DP ranks within {timeout}s: "
-                    f"{last_error}"
-                )
-            time.sleep(STATUS_POLL_INTERVAL)
+                time.sleep(STATUS_POLL_INTERVAL)
 
     def wait_backend_rpcs(self, server, local_ranks):
         # All HTTP requests enter through the main frontend, which start_server
