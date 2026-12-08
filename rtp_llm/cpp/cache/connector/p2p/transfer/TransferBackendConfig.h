@@ -3,10 +3,13 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "rtp_llm/cpp/config/ConfigModules.h"
+
 namespace rtp_llm {
 namespace transfer {
 
 struct TransferBackendConfig {
+    int     cache_store_tcp_client_queue_limit      = CacheStoreConfig::kDefaultTcpClientQueueLimit;
     bool    cache_store_rdma_mode               = false;
     int     messager_io_thread_count            = 2;
     int     messager_worker_thread_count        = 16;

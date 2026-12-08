@@ -475,6 +475,8 @@ struct CacheStoreConfig {
     bool   p2p_writeback_require_device_prefix = true;
     double p2p_writeback_max_kv_ratio          = 0.3;
 
+    static constexpr int kDefaultTcpClientQueueLimit = 8192;
+    int cache_store_tcp_client_queue_limit = kDefaultTcpClientQueueLimit;
     bool    cache_store_rdma_mode               = false;
     int     thread_count                        = 32;
     int     rdma_connect_timeout_ms             = 250;

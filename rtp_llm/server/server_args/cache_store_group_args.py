@@ -176,6 +176,14 @@ def init_cache_store_group_args(parser, cache_store_config):
         help="P2P TCP 控制面 ANetRPCServer queueNum。",
     )
     cache_store_group.add_argument(
+        "--cache_store_tcp_client_queue_limit",
+        env_name="CACHE_STORE_TCP_CLIENT_QUEUE_LIMIT",
+        bind_to=(cache_store_config, "cache_store_tcp_client_queue_limit"),
+        type=int,
+        default=cache_store_config.cache_store_tcp_client_queue_limit,
+        help="Maximum pending RPC requests per P2P client channel (TCP and RDMA). Must be positive.",
+    )
+    cache_store_group.add_argument(
         "--cache_store_tcp_worker_queue_size",
         env_name="CACHE_STORE_TCP_WORKER_QUEUE_SIZE",
         bind_to=(cache_store_config, "cache_store_tcp_worker_queue_size"),

@@ -23,7 +23,8 @@ TransferBackendPair createBarexRdmaBackend(const TransferBackendConfig&       co
         if (!sender->init(config.cache_store_rdma_listen_port,
                           config.messager_io_thread_count,
                           config.messager_io_thread_count,
-                          config.messager_worker_thread_count)) {
+                          config.messager_worker_thread_count,
+                          config.cache_store_tcp_client_queue_limit)) {
             RTP_LLM_LOG_ERROR("createBarexRdmaBackend: RdmaKVCacheSender init failed");
             return {};
         }

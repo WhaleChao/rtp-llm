@@ -112,7 +112,8 @@ RdmaKVCacheSender::RdmaKVCacheSender(const std::shared_ptr<IRdmaMemoryManager>& 
 bool RdmaKVCacheSender::init(int64_t rdma_listen_port,
                              int tcp_io_thread_count,
                              int rdma_io_thread_count,
-                             int rdma_worker_thread_count) {
+                             int rdma_worker_thread_count,
+                             int queue_limit) {
     if (rdma_listen_port <= 0 || rdma_listen_port > UINT16_MAX) {
         RTP_LLM_LOG_ERROR("invalid RDMA listen port: %ld", rdma_listen_port);
         return false;
@@ -123,7 +124,7 @@ bool RdmaKVCacheSender::init(int64_t rdma_listen_port,
     }
 
     tcp_client_ = std::make_shared<transfer::TcpClient>();
-    if (!tcp_client_->init(tcp_io_thread_count)) {
+    if (!tcp_client_->init(tcp_io_thread_count, queue_limit)) {
         RTP_LLM_LOG_WARNING("create tcp client failed");
         return false;
     }

@@ -386,7 +386,7 @@ protected:
         receiver_                        = std::make_shared<transfer::tcp::TcpKVCacheReceiver>();
         sender_                          = std::make_shared<GatedTcpSender>();
         ASSERT_TRUE(receiver_->init(transfer_port, 1, 1));
-        ASSERT_TRUE(sender_->sender_->init(1));
+        ASSERT_TRUE(sender_->sender_->init(1, 128));
         std::vector<std::string> decode_grpc_addrs{decode_addr};
         std::vector<std::string> prefill_grpc_addrs{prefill_addr};
         std::vector<std::string> prefill_worker_addrs{"127.0.0.1:" + std::to_string(transfer_port) + ":"

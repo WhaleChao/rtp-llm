@@ -221,6 +221,7 @@ class CacheStoreConfig:
     p2p_cancelled_keys_ttl_ms: int
     cache_store_tcp_anet_rpc_thread_num: int
     cache_store_tcp_anet_rpc_queue_num: int
+    cache_store_tcp_client_queue_limit: int
     cache_store_tcp_worker_queue_size: int
     rdma_transfer_worker_thread_count: int
     rdma_transfer_worker_queue_size: int

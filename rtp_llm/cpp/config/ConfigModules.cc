@@ -414,6 +414,7 @@ std::string CacheStoreConfig::to_string() const {
         << "p2p_cancelled_keys_ttl_ms: " << p2p_cancelled_keys_ttl_ms << "\n"
         << "cache_store_tcp_anet_rpc_thread_num: " << cache_store_tcp_anet_rpc_thread_num << "\n"
         << "cache_store_tcp_anet_rpc_queue_num: " << cache_store_tcp_anet_rpc_queue_num << "\n"
+        << "cache_store_tcp_client_queue_limit: " << cache_store_tcp_client_queue_limit << "\n"
         << "cache_store_tcp_worker_queue_size: " << cache_store_tcp_worker_queue_size << "\n"
         << "rdma_transfer_worker_thread_count: " << rdma_transfer_worker_thread_count << "\n"
         << "rdma_transfer_worker_queue_size: " << rdma_transfer_worker_queue_size << "\n"

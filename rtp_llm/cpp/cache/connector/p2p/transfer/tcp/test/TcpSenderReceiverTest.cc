@@ -120,7 +120,7 @@ protected:
     void SetUp() override {
         unused_port_ = autil::NetUtil::randomPort();
         sender_      = std::make_unique<TcpKVCacheSender>();
-        ASSERT_TRUE(sender_->init(2));
+        ASSERT_TRUE(sender_->init(2, 128));
     }
 
     static bool                       device_initialized_;
@@ -146,7 +146,7 @@ protected:
         test_port_ = autil::NetUtil::randomPort();
         sender_    = std::make_unique<TcpKVCacheSender>();
         receiver_  = std::make_unique<TcpKVCacheReceiver>();
-        ASSERT_TRUE(sender_->init(2));
+        ASSERT_TRUE(sender_->init(2, 128));
         ASSERT_TRUE(receiver_->init(test_port_, 2, 4));
     }
 

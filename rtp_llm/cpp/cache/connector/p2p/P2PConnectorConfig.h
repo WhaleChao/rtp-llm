@@ -248,6 +248,7 @@ struct P2PConnectorWorkerConfig {
             cache_store_config.cache_store_tcp_anet_rpc_thread_num;
         config.transfer_backend_config.cache_store_tcp_anet_rpc_queue_num =
             cache_store_config.cache_store_tcp_anet_rpc_queue_num;
+        config.transfer_backend_config.cache_store_tcp_client_queue_limit = cache_store_config.cache_store_tcp_client_queue_limit;
         config.transfer_backend_config.cache_store_tcp_worker_queue_size =
             cache_store_config.cache_store_tcp_worker_queue_size;
         config.transfer_backend_config.rdma_transfer_worker_thread_count =

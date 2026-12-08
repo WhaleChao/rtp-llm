@@ -3251,6 +3251,14 @@ class CacheStoreArgumentsTest(TestCase):
             parser.parse_args(args)
         return config
 
+    def test_tcp_client_queue_limit(self):
+        self.assertEqual(self.parse_config([], {}).cache_store_tcp_client_queue_limit, 8192)
+        env = {"CACHE_STORE_TCP_CLIENT_QUEUE_LIMIT": "16384"}
+        config = self.parse_config([], env)
+        self.assertEqual(config.cache_store_tcp_client_queue_limit, 16384)
+        config = self.parse_config(["--cache_store_tcp_client_queue_limit", "4096"], env)
+        self.assertEqual(config.cache_store_tcp_client_queue_limit, 4096)
+
     def test_retired_transfer_options_are_ignored_in_env(self):
         config = self.parse_config(
             [],

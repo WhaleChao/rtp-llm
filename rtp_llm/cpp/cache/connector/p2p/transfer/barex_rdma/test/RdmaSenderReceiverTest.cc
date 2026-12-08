@@ -106,7 +106,7 @@ protected:
     void SetUp() override {
         mm_ = createRdmaMemoryManager();
         sender_ = std::make_unique<RdmaKVCacheSender>(mm_, nullptr);
-        if (!sender_->init(autil::NetUtil::randomPort(), 2, 2, 2)) {
+        if (!sender_->init(autil::NetUtil::randomPort(), 2, 2, 2, 128)) {
             GTEST_SKIP() << "RdmaKVCacheSender init failed (barex RDMA environment required)";
         }
         unused_port_ = autil::NetUtil::randomPort();
@@ -137,7 +137,7 @@ protected:
         mm_ = createRdmaMemoryManager();
         sender_ = std::make_unique<RdmaKVCacheSender>(mm_, nullptr);
         receiver_ = std::make_unique<RdmaKVCacheReceiver>(mm_, nullptr);
-        if (!sender_->init(autil::NetUtil::randomPort(), 2, 2, 2)) {
+        if (!sender_->init(autil::NetUtil::randomPort(), 2, 2, 2, 128)) {
             GTEST_SKIP() << "RdmaKVCacheSender init failed (barex RDMA environment required)";
         }
         test_port_ = autil::NetUtil::randomPort();

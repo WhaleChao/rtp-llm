@@ -1138,7 +1138,7 @@ TEST_F(P2PConnectorWriteWorkerTest, TcpCopiesGpuTpScatterMergeAndCpSlicesExactly
     auto       sender   = std::make_shared<transfer::tcp::TcpKVCacheSender>();
     const auto port     = autil::NetUtil::randomPort();
     ASSERT_TRUE(receiver->init(port, 1, 1));
-    ASSERT_TRUE(sender->init(1));
+    ASSERT_TRUE(sender->init(1, 128));
     auto source_connector = makeWriteDecodeConnector(config_, source, sender);
     auto target_connector = makeWritePrefillConnector(config_, target, receiver);
     ASSERT_TRUE(source_connector->decode_->write_worker_->init());
