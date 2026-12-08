@@ -57,6 +57,7 @@ from rtp_llm.dash_sc.inference.grammar_validator import (
     GrammarCheckUnavailable,
     GrammarCompilationError,
     GrammarValidator,
+    _WorkerStatus,
 )
 from rtp_llm.dash_sc.inference.servicer import (
     DashScInferenceServicer,
@@ -4592,6 +4593,64 @@ class DashScInferenceTracingTest(unittest.IsolatedAsyncioTestCase):
             if handle is not None:
                 handle.finish()
             return self._stream_factory()
+
+    async def test_xgrammar_compile_spans_for_cold_requests_only(self) -> None:
+        connection = MagicMock()
+        connection.recv.side_effect = [
+            (_WorkerStatus.VALID, False, ""),
+            (_WorkerStatus.INVALID, False, "unsupported grammar"),
+        ]
+        with patch.object(GrammarValidator, "_build_backend"), patch.object(
+            GrammarValidator, "_ensure_pool"
+        ):
+            validator = GrammarValidator(
+                "{}",
+                GrammarConfig(),
+                GrammarAdmissionConfig(result_cache_max_entries=2),
+            )
+            validator._idle.put((MagicMock(), connection, None))
+            self.addCleanup(validator.close)
+            servicer = DashScInferenceServicer(
+                backend_visitor=self._ClientSpanVisitor(self._terminal_stream),
+                grammar_validator=validator,
+            )
+            for request_id, value in (
+                ("cold", '{"type":"json_object"}'),
+                ("cached", '{"type":"json_object"}'),
+                ("invalid", '{"type":"regex","pattern":"abc"}'),
+            ):
+                request = self._request(request_id)
+                request.parameters["response_format"].string_param = value
+                responses = await _drain(
+                    servicer.ModelStreamInfer(
+                        _areq_iter([request]), _FakeGrpcContext(())
+                    )
+                )
+                if request_id == "invalid":
+                    self.assertEqual(
+                        responses[-1]
+                        .infer_response.parameters["status_code"]
+                        .int64_param,
+                        400,
+                    )
+                else:
+                    self.assertEqual(_gen_ids(responses[-1]), [9])
+
+        self.assertEqual(connection.send.call_count, 2)
+        spans = self._finished_spans()
+        cold, cached, invalid = [s for s in spans if s.kind.name == "SERVER"]
+        success, failure = [
+            s for s in spans if s.name == "rtp_llm.frontend.xgrammar_compile"
+        ]
+        for child, parent, kind, status in (
+            (success, cold, "json", "OK"),
+            (failure, invalid, "regex", "ERROR"),
+        ):
+            self.assertEqual(child.kind.name, "INTERNAL")
+            self.assertEqual(child.parent.span_id, parent.context.span_id)
+            self.assertEqual(child.attributes["grammar_kind"], kind)
+            self.assertEqual(child.status.status_code.name, status)
+            self.assertNotEqual(child.context.trace_id, cached.context.trace_id)
 
     async def test_upstream_parent_server_client_and_attributes(self) -> None:
         metadata_trace_id_hex = "11111111111111111111111111111111"
