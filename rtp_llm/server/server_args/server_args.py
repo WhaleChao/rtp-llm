@@ -581,6 +581,14 @@ def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
             parser.error(
                 "sparse_kv_offload_hot_rows must be non-negative (0 = auto) when enable_sparse_kv_offload is true"
             )
+        if (
+            kv_cache_config.sparse_kv_offload_hbm_share_denominator < 0
+            or kv_cache_config.sparse_kv_offload_hbm_share_denominator == 1
+            or kv_cache_config.sparse_kv_offload_hbm_share_denominator > 2**32 - 1
+        ):
+            parser.error(
+                "sparse_kv_offload_hbm_share_denominator must be 0 or in [2, 2**32 - 1] when enable_sparse_kv_offload is true"
+            )
         if kv_cache_config.sparse_kv_offload_host_mb_per_rank == 0:
             logging.warning(
                 "enable_sparse_kv_offload=True with sparse_kv_offload_host_mb_per_rank=0 "

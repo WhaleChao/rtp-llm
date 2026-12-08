@@ -223,7 +223,8 @@ struct KVCacheConfig {
     bool        enable_sparse_kv_offload           = false;
     int64_t     sparse_kv_offload_host_mb_per_rank = 0;
     int64_t     sparse_kv_offload_hot_rows         = 2048;
-    std::string sparse_kv_offload_policy           = "rr";
+    std::string sparse_kv_offload_policy                = "shared_rr";
+    int64_t     sparse_kv_offload_hbm_share_denominator = 3;
     bool        enable_device_cache       = true;
     bool        enable_memory_cache       = false;
     bool        enable_disk_cache         = false;

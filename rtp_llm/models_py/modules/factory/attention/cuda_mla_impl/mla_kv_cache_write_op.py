@@ -75,6 +75,32 @@ class MlaKVCacheWriteOp:
             )
         return self._pack_backing_ids[:n]
 
+    def staging_target(self, n: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if n > self._pack_slots.numel():
+            raise ValueError("MLA write exceeds configured decode batch size")
+        staging = self._pack_staging
+        if staging.shape[1] != 64 or staging.shape[2] * staging.element_size() != 656:
+            raise ValueError("GLM5 CMP offload requires 64-row x 656-byte FP8 staging")
+        if staging.dtype != torch.uint8:
+            staging = staging.view(torch.uint8)
+        return staging.view(-1, 64, 656), self._pack_slots[:n]
+
+    def staged_write(
+        self,
+        fmha_params,
+        n: int,
+        *,
+        backing_ids: Optional[torch.Tensor] = None,
+    ) -> KVWrite:
+        if n > self._pack_slots.numel():
+            raise ValueError("MLA write exceeds configured decode batch size")
+        if backing_ids is None:
+            backing_ids = self.pack_write_ids(fmha_params, n)
+        elif backing_ids.shape != (n,):
+            raise ValueError("MLA packed write IDs must match the write row count")
+        rows = self._pack_staging.view(-1, *self._pack_staging.shape[2:])[:n]
+        return KVWrite(backing_ids, (rows,))
+
     def pack(
         self,
         append_ckv_t: torch.Tensor,
@@ -103,12 +129,7 @@ class MlaKVCacheWriteOp:
                     self.kv_cache_type,
                     self.scale,
                 )
-        if backing_ids is None:
-            backing_ids = self.pack_write_ids(fmha_params, n)
-        elif backing_ids.shape != (n,):
-            raise ValueError("MLA packed write IDs must match the write row count")
-        rows = self._pack_staging.view(-1, *self._pack_staging.shape[2:])[:n]
-        return KVWrite(backing_ids, (rows,))
+        return self.staged_write(fmha_params, n, backing_ids=backing_ids)
 
     def forward(
         self,

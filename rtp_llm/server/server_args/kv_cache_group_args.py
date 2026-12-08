@@ -358,9 +358,17 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         env_name="SPARSE_KV_OFFLOAD_POLICY",
         bind_to=(kv_cache_config, "sparse_kv_offload_policy"),
         type=str,
-        choices=["rr", "lru"],
-        default="rr",
-        help="Request-local hot KV eviction policy: round-robin (default) or least recently used. Host reads remain deduplicated across the selection.",
+        choices=["shared_rr", "rr", "lru"],
+        default="shared_rr",
+        help="Hot KV eviction policy: shared_rr (global shared clock pool, default), rr (per-request isolated round-robin), or lru (per-request isolated LRU). Host reads remain deduplicated across the selection.",
+    )
+    kv_cache_group.add_argument(
+        "--sparse_kv_offload_hbm_share_denominator",
+        env_name="SPARSE_KV_OFFLOAD_HBM_SHARE_DENOMINATOR",
+        bind_to=(kv_cache_config, "sparse_kv_offload_hbm_share_denominator"),
+        type=int,
+        default=3,
+        help="Denominator for free HBM share allowed per new offload sequence before preferring Host blocks (0 disables share limit; 1 is invalid).",
     )
     kv_cache_group.add_argument(
         "--enable_memory_cache",

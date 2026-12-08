@@ -932,6 +932,29 @@ class SparseOffloadRuntimeTest(_CudaStreamTestCase):
         model.moe_config = SimpleNamespace(moe_strategy="mega_moe_se")
         self.assertTrue(model._uses_paced_offload_fetch())
 
+        # GenericMoeModel.__init__ must store moe_config (used directly by DeepSeek-V2/V3.2)
+        from rtp_llm.config.model_config import ModelConfig
+        import rtp_llm.models_py.model_desc.generic_moe as generic_moe_mod
+
+        cfg = ModelConfig()
+        cfg.num_layers = 0
+        cfg.vocab_size = 32
+        weights = SimpleNamespace(
+            get_global_weight=lambda _: None, weights=[], global_weights={}
+        )
+        moe_cfg = SimpleNamespace(moe_strategy="mega_moe")
+        with (
+            patch.object(generic_moe_mod, "Embedding", return_value=torch.nn.Identity()),
+            patch.object(generic_moe_mod, "RMSResNorm", return_value=torch.nn.Identity()),
+        ):
+            constructed = GenericMoeModel(
+                cfg, SimpleNamespace(), weights, moe_cfg, max_generate_batch_size=4
+            )
+        self.assertIs(constructed.moe_config, moe_cfg)
+        self.assertTrue(constructed._uses_paced_offload_fetch())
+        constructed.offload_plans = {(0, "default"): object()}
+        constructed.validate_sparse_kv_offload_inputs(None)
+
         # _offload_routed_moe_quiesce returns runtime.quiesce only when paced_fetch=True
         self.assertIsNone(
             _offload_routed_moe_quiesce(SimpleNamespace(offload_plan=None))
@@ -971,6 +994,152 @@ class SparseOffloadRuntimeTest(_CudaStreamTestCase):
         moe.forward(dummy)
         self.assertEqual(order, ["route", "fused_moe"])
 
+
+    def test_shared_rr_uses_full_pool_at_low_concurrency(self):
+        runtime, refs, _ = self.make_runtime(
+            capacity=32, requests=4, total=8, hbm=2, block=16, page=8, policy="shared_rr"
+        )
+        # Single active request fills all 32 shared resident rows across 4 steps
+        # (4x its static per-request quota of 8).
+        batches = [
+            torch.arange(32 + 8 * k, 32 + 8 * (k + 1), dtype=torch.int32, device="cuda")
+            for k in range(4)
+        ]
+        for ids in batches:
+            self.begin(runtime, ids)
+            self.assert_rows(runtime, refs, ids)
+            self.assertEqual(int(runtime.error.item()), 0)
+            self.assertEqual(int(runtime._miss_count.item()), 8)
+
+        # Replaying all 4 batches must hit 100% in the shared HBM hot pool (0 misses).
+        for ids in batches:
+            self.begin(runtime, ids)
+            self.assert_rows(runtime, refs, ids)
+            self.assertEqual(int(runtime.error.item()), 0)
+            self.assertEqual(int(runtime._miss_count.item()), 0)
+
+    def test_shared_rr_multi_cta_sparse_victims_stale_and_invalid(self):
+        runtime, refs, _ = self.make_runtime(
+            capacity=512,
+            requests=4,
+            total=48,
+            hbm=2,
+            block=16,
+            page=8,
+            policy="shared_rr",
+        )
+        # Step 1: >256 rows across multiple CTAs with duplicates, HBM passthrough, and -1 padding.
+        first_host = torch.arange(32, 32 + 506, dtype=torch.int32, device="cuda")
+        ids1 = torch.cat(
+            [
+                first_host,
+                torch.tensor([0, 31, -1, 32, 33, 500], dtype=torch.int32, device="cuda"),
+            ]
+        )
+        self.begin(runtime, ids1)
+        self.assert_rows(runtime, refs, ids1)
+        self.assertEqual(int(runtime.error.item()), 0)
+        self.assertEqual(int(runtime._miss_count.item()), 506)
+        self.assertTrue(runtime.owners.eq(0x7FFFFFFF).all().item())
+
+        # Step 2: Protect 506 cached rows and admit 6 new rows -> only 6 victims in 512 slots.
+        new_host = torch.arange(32 + 506, 32 + 512, dtype=torch.int32, device="cuda")
+        ids2 = torch.cat([first_host, new_host])
+        self.begin(runtime, ids2)
+        self.assert_rows(runtime, refs, ids2)
+        self.assertEqual(int(runtime.error.item()), 0)
+        self.assertEqual(int(runtime._miss_count.item()), 6)
+        self.assertTrue(runtime.owners.eq(0x7FFFFFFF).all().item())
+
+        # Step 3: Recycle block 2 (rows 32..47) -> stale resident entries refresh in-place.
+        for storage, ref_planes in zip(runtime.storages, refs):
+            storage.host_planes[0][0:2].fill_(231)
+            ref_planes[0][32:48].fill_(231)
+        runtime.generations[2] += 1
+        refresh_ids = torch.arange(32, 48, dtype=torch.int32, device="cuda")
+        self.begin(runtime, refresh_ids)
+        self.assert_rows(runtime, refs, refresh_ids)
+        self.assertEqual(int(runtime.error.item()), 0)
+        self.assertEqual(int(runtime._miss_count.item()), 16)
+
+        # Step 4: Out-of-bounds row IDs trigger ERROR_INVALID_ROW and mask all outputs to -1.
+        bad_ids = torch.tensor(
+            [0, 32, -2, runtime.total_rows], dtype=torch.int32, device="cuda"
+        )
+        self.begin(runtime, bad_ids)
+        view4 = runtime.acquire(0)
+        self.assertNotEqual(int(runtime.error.item()) & 1, 0)
+        self.assertTrue(view4.indices.eq(-1).all().item())
+        self.assertTrue(runtime.owners.eq(0x7FFFFFFF).all().item())
+        runtime.drain()
+
+    def test_shared_rr_paced_fetch_write_and_cuda_graph(self):
+        runtime, refs, _ = self.make_runtime(
+            layers=3,
+            capacity=32,
+            requests=4,
+            total=8,
+            hbm=2,
+            block=16,
+            page=8,
+            policy="shared_rr",
+            paced_fetch=True,
+        )
+        ids = torch.tensor(
+            [[32, 33, 48, 49], [64, 65, 80, 81]], dtype=torch.int32, device="cuda"
+        )
+        keys = torch.tensor([4, 8], dtype=torch.int32, device="cuda")
+        queries = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        write_ids = torch.tensor([34, 66], dtype=torch.int32, device="cuda")
+        write_vals = [
+            torch.full((2, 288), 11 + i, dtype=torch.uint8, device="cuda")
+            for i in range(3)
+        ]
+
+        def step():
+            runtime.begin(ids, request_keys=keys, request_ids=queries)
+            outs = []
+            for i in range(3):
+                v = runtime.acquire(i)
+                if i + 1 < 3:
+                    runtime.prefetch(i + 1)
+                slots = v.indices.reshape(-1).long()
+                page = runtime.page_rows
+                outs.append(v.planes[0][slots // page, slots % page].clone())
+                runtime.write(i, KVWrite(write_ids, (write_vals[i],)))
+                runtime.quiesce()
+            runtime.drain()
+            return outs
+
+        eager_outs = step()
+        self.stream.synchronize()
+        self.assertEqual(int(runtime.error.item()), 0)
+        for i in range(3):
+            expected = refs[i][0][ids.reshape(-1).long()]
+            torch.testing.assert_close(eager_outs[i], expected, rtol=0, atol=0)
+            host_flat = runtime.storages[i].host_planes[0].reshape(-1, 288)
+            torch.testing.assert_close(
+                host_flat[(write_ids - 32).cpu()].cuda(),
+                write_vals[i],
+                rtol=0,
+                atol=0,
+            )
+
+        # Capture and replay under CUDA Graph.
+        runtime.reset()
+        runtime.generations.add_(1)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=self.stream):
+            cap_outs = step()
+        for _ in range(2):
+            self.stream.synchronize()
+            runtime.generations.add_(1)
+            graph.replay()
+            self.stream.synchronize()
+            self.assertEqual(int(runtime.error.item()), 0)
+            for i in range(3):
+                expected = refs[i][0][ids.reshape(-1).long()]
+                torch.testing.assert_close(cap_outs[i], expected, rtol=0, atol=0)
 
 class SparseMlaOffloadTest(_CudaStreamTestCase):
     seed = 93
@@ -1442,6 +1611,290 @@ class SparseMlaOffloadTest(_CudaStreamTestCase):
         actual, reused = attention(hidden, routes, caches, return_topk=True)
         self.assertIsNone(reused)
         self.assertTrue(torch.equal(actual, expected))
+
+
+    def test_glm5_cmp_offload_prologue_sparse_mla_eager_and_graph(self):
+        from rtp_llm.models_py.modules.hybrid.glm5_cmp import Glm5Cmp
+        from rtp_llm.ops import KvCacheDataType
+        from rtp_llm.utils.model_weight import W
+
+        # Build 2-layer FP8 MLA offload storages ([pages, 64, 656] uint8) with paced_fetch=True.
+        page, block, hbm, total, capacity, width = 64, 64, 2, 6, 128, 656
+        generations = torch.zeros((total,), dtype=torch.int64, device="cuda")
+        host_planes = [
+            torch.empty((total - hbm, page, width), dtype=torch.uint8, pin_memory=True)
+            for _ in range(2)
+        ]
+        resident_planes = [
+            torch.zeros(((hbm * block + capacity) // page, page, width), dtype=torch.uint8, device="cuda")
+            for _ in range(2)
+        ]
+        for layer in range(2):
+            torch.randint(
+                1, 200, host_planes[layer].shape, dtype=torch.uint8, out=host_planes[layer]
+            )
+            resident_planes[layer][:hbm].zero_()
+        storages = tuple(
+            SimpleNamespace(
+                generations=generations,
+                hbm_blocks=hbm,
+                rows_per_block=block,
+                host_planes=(host_planes[i],),
+                resident_planes=(resident_planes[i],),
+            )
+            for i in range(2)
+        )
+        runtime = SparseOffloadRuntime(
+            storages,
+            max_selected_rows=capacity,
+            max_requests=2,
+            eviction_policy="rr",
+            paced_fetch=True,
+        )
+        plans = [
+            LayerOffloadPlan(runtime, 0, True, False),
+            LayerOffloadPlan(runtime, 1, False, True),
+        ]
+        writers = []
+        for i in range(2):
+            writer = MlaKVCacheWriteOp(KvCacheDataType.FP8)
+            writer.configure_offload(plans[i].storage, max_write_rows=4)
+            writers.append(writer)
+
+        # Two queries: row 0 writes to Host block 2 row 5 (slot 133); row 1 is dummy block 0 (slot 3).
+        rows = 2
+        slot_mapping = torch.tensor([2 * block + 5, 3], dtype=torch.int64, device="cuda")
+        positions = torch.tensor([133, 3], dtype=torch.int32, device="cuda")
+        block_table = torch.tensor([[2, 3], [4, 5]], dtype=torch.int32, device="cuda")
+        batch_indice_d = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        # Selection picks pre-existing Host row (2*64+1=129), newly written Host row (2*64+5=133), and padding (-1).
+        global_sel = torch.tensor(
+            [[[2 * block + 1, 2 * block + 5, -1]], [[4 * block + 2, -1, -1]]],
+            dtype=torch.int32,
+            device="cuda",
+        )
+        topk_stub = torch.zeros((rows, 3), dtype=torch.int32, device="cuda")
+
+        # Expected newly written KV patterns per layer (written into private staging by fake CMP op).
+        written_patterns = [
+            torch.arange(width, dtype=torch.int64, device="cuda").add(17 + i * 31).remainder(251).to(torch.uint8)
+            for i in range(2)
+        ]
+        dummy_sentinel = torch.full((width,), 222, dtype=torch.uint8, device="cuda")
+        expected_host_row_0 = [host_planes[i][0, 1].clone().cuda() for i in range(2)]
+        expected_host_row_1 = [host_planes[i][2, 2].clone().cuda() for i in range(2)]
+
+        def make_fake_ops(layer_idx):
+            pattern = written_patterns[layer_idx]
+
+            def allocate_outputs(hs):
+                return (
+                    torch.empty_like(hs),
+                    torch.empty_like(hs),
+                    torch.empty(hs.shape, dtype=torch.float8_e4m3fn, device=hs.device),
+                    torch.ones((hs.size(0), 4), dtype=torch.float32, device=hs.device),
+                )
+
+            def add_norm_quant(hs, res, w, *, out=None, epsilon=1e-5, head_gate=None, notify_event=None):
+                if out is None:
+                    out = allocate_outputs(hs)
+                out[0].copy_(res)
+                if notify_event is not None:
+                    notify_event.record()
+                return out
+
+            def qkv_a_proj(fp8, scale, w, ws, *, out=None, **kwargs):
+                if out is None:
+                    out = torch.empty((fp8.size(0), 2624), dtype=torch.bfloat16, device=fp8.device)
+                return out
+
+            def qkv_rmsnorm_quant_rope_cached(
+                proj, qw, kvw, cs, pos, slots, *, out=None, cache=None, notify_event=None, **kwargs
+            ):
+                target = out[2] if out is not None else cache
+                flat = target.view(-1, width)
+                flat.index_copy_(0, slots[:1], pattern.unsqueeze(0))
+                flat.index_copy_(0, slots[1:2], dummy_sentinel.unsqueeze(0))
+                if notify_event is not None:
+                    notify_event.record()
+                if out is not None:
+                    return out
+                return (
+                    torch.empty((proj.size(0), 2048), dtype=torch.float8_e4m3fn, device=proj.device),
+                    torch.empty((proj.size(0), 4), dtype=torch.int32, device=proj.device),
+                    target,
+                )
+
+            def q_b_proj(q_fp8, q_s, w, ws, cs, pos, *, out=None):
+                if out is not None:
+                    return out
+                return (
+                    torch.empty((q_fp8.size(0), 64, 192), dtype=torch.bfloat16, device=q_fp8.device),
+                    torch.zeros((q_fp8.size(0), 64, 576), dtype=torch.bfloat16, device=q_fp8.device),
+                )
+
+            def absorbed_q_nope_bmm(qn, wkc, *, out=None):
+                return out
+
+            def indexer_q_proj(q_fp8, q_s, w, ws, *, out=None):
+                return out
+
+            def indexer_q_rope_quant(iq, cs, pos, gate, *, out=None, notify_event=None):
+                if notify_event is not None:
+                    notify_event.record()
+                return out
+
+            def indexer_k_cache(*args, **kwargs):
+                return None
+
+            return SimpleNamespace(
+                allocate_outputs=allocate_outputs,
+                add_norm_quant=add_norm_quant,
+                qkv_a_proj=qkv_a_proj,
+                qkv_rmsnorm_quant_rope_cached=qkv_rmsnorm_quant_rope_cached,
+                q_b_proj=q_b_proj,
+                absorbed_q_nope_bmm=absorbed_q_nope_bmm,
+                indexer_q_proj=indexer_q_proj,
+                indexer_q_rope_quant=indexer_q_rope_quant,
+                indexer_k_cache=indexer_k_cache,
+            )
+
+        def forward_resident(q, view, layer_id=0):
+            # Gather resident KV bytes at view.indices so graph capture/replay verifies exact fetched & written values.
+            flat = view.planes[0].view(-1, width)
+            idx = view.indices.clamp(min=0).long()
+            return flat[idx]
+
+        sparse_op = SimpleNamespace(
+            expects_paged_kv=True,
+            block_table=block_table,
+            mla_params=SimpleNamespace(batch_indice_d=batch_indice_d),
+            translate_selection=lambda topk: global_sel,
+            forward_resident=forward_resident,
+        )
+        fmha_params = SimpleNamespace(positions_d=positions, slot_mapping=slot_mapping)
+        impl = SimpleNamespace(
+            weights=[{W.mla_kc: torch.empty(1, device="cuda")} for _ in range(2)],
+            fmha_params=fmha_params,
+            fmha_impl=sparse_op,
+            _cos_sin_cache=torch.empty(1, device="cuda"),
+            _offload_write_ids=None,
+            attn_inputs=SimpleNamespace(kv_cache_kernel_block_id_device=block_table),
+        )
+        indexer_impl = SimpleNamespace(
+            weights=impl.weights,
+            fmha_params=SimpleNamespace(slot_mapping=slot_mapping),
+            attn_inputs=SimpleNamespace(kv_cache_kernel_block_id_device=block_table),
+        )
+        indexer_kv = SimpleNamespace(
+            kv_cache_base=torch.zeros((total, 64, 1, 132), dtype=torch.uint8, device="cuda")
+        )
+
+        def make_cmp(layer_idx, has_indexer):
+            cmp = Glm5Cmp.__new__(Glm5Cmp)
+            cmp.layer_idx = layer_idx
+            cmp.config = SimpleNamespace(moe_layer_index=[])
+            cmp.parallelism_config = None
+            norm = SimpleNamespace(weight=SimpleNamespace(data=torch.ones(1, device="cuda")), variance_epsilon=1e-5)
+            indexer = (
+                SimpleNamespace(
+                    packed_index_weight=None,
+                    k_norm=SimpleNamespace(
+                        weight=SimpleNamespace(data=torch.ones(1, device="cuda")),
+                        beta=SimpleNamespace(data=torch.zeros(1, device="cuda")),
+                        variance_epsilon=1e-5,
+                    ),
+                    indexer_op=SimpleNamespace(
+                        _get_topk_paged=lambda *a, **kw: topk_stub
+                    ),
+                )
+                if has_indexer
+                else None
+            )
+            attn = SimpleNamespace(
+                has_indexer=has_indexer,
+                q_a_layernorm=norm,
+                kv_a_layernorm=norm,
+                indexer=indexer,
+                offload_plan=plans[layer_idx],
+                offload_writer=writers[layer_idx],
+            )
+            cmp.self_attn = attn
+            cmp.input_layernorm = norm
+            cmp.mlp = None
+            cmp.post_attention_layernorm = norm
+            cmp._is_moe_layer = False
+            cmp._router_weight = None
+            cmp._events = Glm5Cmp._new_events(torch.device("cuda"))
+            cmp._packed_head_gate_weight = torch.empty(1, device="cuda")
+            cmp._draft_prefill_clone = False
+            cmp.disable_attention_post_moe_pre = True
+            cmp._disabled_reason = None
+            cmp._moe_prepack_disabled_reason = None
+            cmp._moe_prepack_abi_validated = False
+            cmp.ops = make_fake_ops(layer_idx)
+            w = torch.empty((16, 16), dtype=torch.float8_e4m3fn, device="cuda")
+            s = torch.ones((1, 1), dtype=torch.float32, device="cuda")
+            cmp._qkv_projection = (w, s)
+            cmp._q_b_proj = (w, s)
+            cmp._output_projection = (w, s)
+            cmp._indexer_k_projection = (w, s) if has_indexer else None
+            cmp._indexer_q_projection = (w, s) if has_indexer else None
+            return cmp
+
+        cmp0 = make_cmp(0, has_indexer=True)
+        cmp1 = make_cmp(1, has_indexer=False)
+        Glm5Cmp._side_streams(torch.device("cuda"))
+        hidden = torch.zeros((rows, 6144), dtype=torch.bfloat16, device="cuda")
+        residual = torch.zeros_like(hidden)
+
+        def run_step():
+            res0, q0, topk0 = cmp0.mla_prologue(
+                hidden, residual, impl, None, None,
+                indexer_fmha_impl=indexer_impl, indexer_kv_cache=indexer_kv,
+            )
+            out0 = cmp0.sparse_mla(q0, topk0, impl, None)
+            runtime.quiesce()
+            res1, q1, topk1 = cmp1.mla_prologue(
+                hidden, res0, impl, None, topk0,
+                indexer_fmha_impl=indexer_impl, indexer_kv_cache=indexer_kv,
+            )
+            out1 = cmp1.sparse_mla(q1, topk1, impl, None)
+            return out0, out1
+
+        def verify_outputs(out0, out1):
+            self.stream.synchronize()
+            self.assertEqual(int(runtime.error.item()), 0)
+            for i, out in enumerate((out0, out1)):
+                # Fetched Host row (block 2, row 1) matches original Host bytes.
+                torch.testing.assert_close(out[0, 0, 0], expected_host_row_0[i], rtol=0, atol=0)
+                # Newly written Host row (block 2, row 5) matches pattern in resident AND Host.
+                torch.testing.assert_close(out[0, 0, 1], written_patterns[i], rtol=0, atol=0)
+                torch.testing.assert_close(host_planes[i][0, 5].cuda(), written_patterns[i], rtol=0, atol=0)
+                # Second request fetched Host row (block 4, row 2) matches original Host bytes.
+                torch.testing.assert_close(out[1, 0, 0], expected_host_row_1[i], rtol=0, atol=0)
+                # Dummy block 0 slot 3 was masked to -1 and never overwritten.
+                self.assertTrue(torch.equal(resident_planes[i][0, 3], torch.zeros_like(dummy_sentinel)))
+
+        # 1. Eager verification.
+        out0, out1 = run_step()
+        verify_outputs(out0, out1)
+
+        # 2. CUDA Graph capture & replay verification (proves multi-stream CMP + offload graph DAG is valid).
+        runtime.reset()
+        for i in range(2):
+            host_planes[i][0, 5].zero_()
+        generations.add_(1)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=self.stream):
+            cap0, cap1 = run_step()
+        for _ in range(2):
+            self.stream.synchronize()
+            for i in range(2):
+                host_planes[i][0, 5].zero_()
+            generations.add_(1)
+            graph.replay()
+            verify_outputs(cap0, cap1)
 
 
 if __name__ == "__main__":

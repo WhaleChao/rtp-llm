@@ -616,6 +616,16 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         layer.fused_moe.fused_experts.forward_prepacked.assert_called_once()
         layer.fused_moe.fused_experts.forward.assert_not_called()
 
+        order = []
+        layer.set_before_routed_moe_hook(lambda: order.append("quiesce"))
+        layer.fused_moe.fused_experts.forward_prepacked.side_effect = (
+            lambda hidden: order.append("moe") or torch.full_like(hidden, 2.0)
+        )
+        layer.forward_prepacked(
+            torch.zeros(3, 4), torch.zeros(3, 8), torch.ones(3, 8)
+        )
+        self.assertEqual(order, ["quiesce", "moe"])
+
     def test_graph_clone_preserves_common_routing_and_collective_state(self):
         layer = self.make_moe_layer(ffn_tp_size=2)
         quiesce_hook = lambda: None
@@ -864,6 +874,55 @@ class Glm5CmpCallContractTest(unittest.TestCase):
                 object(),
             )
             self.assertEqual(reason is None, rows == 8)
+
+
+    def test_cmp_enables_with_offload_plans_without_default_layer_cache(self):
+        plan = SimpleNamespace(storage_index=0, begin=True, drain=True)
+        writer = SimpleNamespace()
+        self.cmp.self_attn.offload_plan = plan
+        self.cmp.self_attn.offload_writer = writer
+
+        def get_layer_cache(layer_idx, tag):
+            if tag == "default":
+                raise RuntimeError("offloaded default group has no LayerKVCache")
+            return SimpleNamespace(kv_cache_base=torch.empty(2, 64, 1, 132, dtype=torch.uint8))
+
+        offload_kv = SimpleNamespace(get_layer_cache=get_layer_cache)
+        offload_plans = {(0, "default"): plan}
+        for reuse_topk in (False, True):
+            with self.subTest(reuse_topk=reuse_topk):
+                self.cmp.ops = None
+                with (
+                    patch(
+                        "rtp_llm.models_py.modules.hybrid.glm5_cmp._load_ops"
+                    ) as load_ops,
+                    patch.object(self.cmp, "_initialize_for_cmp") as initialize,
+                ):
+                    selected = should_enable_glm5_cmp(
+                        [SimpleNamespace(cmp=self.cmp)],
+                        1,
+                        torch.empty(2, 6144, dtype=torch.bfloat16),
+                        self.inputs(2),
+                        offload_kv,
+                        force_reuse_topk_indices=reuse_topk,
+                        offload_plans=offload_plans,
+                    )
+                self.assertTrue(selected)
+                load_ops.assert_called_once()
+                initialize.assert_called_once_with(load_ops.return_value)
+
+        # Missing offload_writer disables CMP cleanly.
+        self.cmp.self_attn.offload_writer = None
+        self.assertFalse(
+            should_enable_glm5_cmp(
+                [SimpleNamespace(cmp=self.cmp)],
+                1,
+                torch.empty(2, 6144, dtype=torch.bfloat16),
+                self.inputs(2),
+                offload_kv,
+                offload_plans=offload_plans,
+            )
+        )
 
 
 if __name__ == "__main__":

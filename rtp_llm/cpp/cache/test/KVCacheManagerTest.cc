@@ -4640,6 +4640,62 @@ TEST_F(KVCacheManagerTest, InsertKVCacheSupportsDSV4MultiGroupHybridCache) {
     EXPECT_EQ(manager->freeBlocksNum(), free_before);
 }
 
+TEST_F(KVCacheManagerTest, OffloadHbmShareDenominatorProtectsHbmForShortRequests) {
+    // 12 total blocks: HBM [1..6] (6 free), Host [7..11] (5 free), block_size=8.
+    auto config =
+        makeSingleGroupCacheConfig(makeResolvedMlaSpec(TYPE_BF16, 16, 8, 8, "default"), CacheGroupType::FULL, 1, 12);
+    config.tiered_cache_configs.emplace("default", TieredCacheConfig{12, 7, 16, 3});
+    KVCacheManager manager(config);
+    ASSERT_TRUE(manager.init());
+
+    auto make_res = [&]() {
+        auto res = std::make_shared<BatchKVCacheResource>();
+        res->resetBatchSize(1);
+        res->initGroups(config.topologyPtr());
+        return res;
+    };
+
+    // Short request: 2 blocks (16 tokens) <= 6 / 3 -> allocated in HBM (< 7).
+    auto short_res = make_res();
+    auto short_tok = makeDSV4CompleteTokenIds(16, 32, 8);
+    MallocInfo short_info{short_res, short_tok};
+    short_info.reuse_cache         = false;
+    short_info.enable_cache_lookup = false;
+    ASSERT_TRUE(manager.malloc(short_info).success);
+    const auto short_blocks = short_res->blocks(0, "default");
+    ASSERT_EQ(short_blocks.size(), 2u);
+    EXPECT_LT(short_blocks[0], 7);
+    EXPECT_LT(short_blocks[1], 7);
+
+    // Long request: 3 blocks (24 tokens) > 4 / 3 -> allocated in Host (>= 7).
+    auto long_res = make_res();
+    auto long_tok = makeDSV4CompleteTokenIds(24, 48, 8);
+    MallocInfo long_info{long_res, long_tok};
+    long_info.reuse_cache         = false;
+    long_info.enable_cache_lookup = false;
+    ASSERT_TRUE(manager.malloc(long_info).success);
+    const auto long_blocks = long_res->blocks(0, "default");
+    ASSERT_EQ(long_blocks.size(), 3u);
+    for (const auto b : long_blocks) {
+        EXPECT_GE(b, 7);
+    }
+
+    // Extending long request stays on Host (>= 7) even though 4 HBM blocks remain free.
+    long_tok->setSeqLength(32);
+    ASSERT_TRUE(manager.malloc(long_info).success);
+    ASSERT_EQ(long_res->blocks(0, "default").size(), 4u);
+    EXPECT_GE(long_res->blocks(0, "default")[3], 7);
+
+    // Extending short request stays on HBM (< 7).
+    short_tok->setSeqLength(24);
+    ASSERT_TRUE(manager.malloc(short_info).success);
+    ASSERT_EQ(short_res->blocks(0, "default").size(), 3u);
+    EXPECT_LT(short_res->blocks(0, "default")[2], 7);
+
+    manager.free(FreeInfo{short_res, short_tok});
+    manager.free(FreeInfo{long_res, long_tok});
+}
+
 }  // namespace test
 
 }  // namespace rtp_llm

@@ -63,7 +63,8 @@ Sparse KV offload 的核心分工是：**cache group 描述 KV 怎么存，模�
 | `--enable_sparse_kv_offload` | `ENABLE_SPARSE_KV_OFFLOAD` | `0` | D 侧设为 `1` 开启 |
 | `--sparse_kv_offload_host_mb_per_rank` | `SPARSE_KV_OFFLOAD_HOST_MB_PER_RANK` | `0` | 每 rank 的 Host cache 预算（MiB）；要使用 Host backing 需显式设置正预算 |
 | `--sparse_kv_offload_hot_rows` | `SPARSE_KV_OFFLOAD_HOT_ROWS` | `2048` | 每请求、每 query 的热行数，必须不小于模型 `indexer_topk`；不改变模型 top-K |
-| `--sparse_kv_offload_policy` | `SPARSE_KV_OFFLOAD_POLICY` | `rr` | 请求内驱逐策略，可选 `rr` 或 `lru` |
+| `--sparse_kv_offload_policy` | `SPARSE_KV_OFFLOAD_POLICY` | `shared_rr` | 热缓存驱逐策略，可选 `shared_rr`（默认，全局共享时钟热池）、`rr`（请求分区隔离 RR）或 `lru`（请求分区隔离 LRU） |
+| `--sparse_kv_offload_hbm_share_denominator` | `SPARSE_KV_OFFLOAD_HBM_SHARE_DENOMINATOR` | `3` | 新请求可优先占用当前空闲 HBM 块份额的分母（超过空闲 HBM 的 `1/N` 时优先分到 Host，续分沿用上一块所在层）；设 `0` 关闭份额限制（总是优先用满 HBM），`1` 非法 |
 
 显式 CLI 参数优先于环境变量。`sparse_kv_offload_host_mb_per_rank=0` 表示零 Host 预算，不会自动选择 Host 容量；offload 是否开启由 `enable_sparse_kv_offload` 决定。
 
@@ -115,15 +116,16 @@ export ENABLE_REMOTE_CACHE=0
 ```
 
   例如并发 32、每轮 draft 3 token、`hot_rows=2048`，每个物理 KV storage 的热行上限为 `32 × 4 × 2048 = 262144`。V4 Flash（top-K=512）显存受限时可显式配置 `--sparse_kv_offload_hot_rows 512`（以并发 192、gamma=3、21 个 CSA 层为例，热缓存 plane 较 2048 可省约 `13.47 GiB/rank`，不含 draft 与 scratch）；GLM/DSA（top-K=2048）不能降到 512。
-- **MegaMoE 分层搬运**：`GenericMoeModel` 使用全卡协同 `MegaMoE`（`is_mega_moe_strategy()`）时自动启用 `paced_fetch=True`（16-CTA High-MLP + 分层延迟 `prefetch` + MoE 前 `quiesce`），无需手动配置环境变量（新模型适配层的选择规范见第 5.5 节）。
+- **MegaMoE 分层搬运与 GLM5 CMP 兼容**：`GenericMoeModel` 使用全卡协同 `MegaMoE`（`is_mega_moe_strategy()`）时自动启用 `paced_fetch=True`（16-CTA High-MLP + 分层延迟 `prefetch` + MoE 前 `quiesce`），无需手动配置环境变量（新模型适配层的选择规范见第 5.5 节）。GLM-5 / GLM-5.3 的 **CMP（CUDA Graph + Multistream + PDL）** 路径已原生适配 sparse KV offload：融合 KV 写入复用预分配 staging buffer，Indexer 流就绪后即触发 `begin()`，Attention 走 `forward_resident`，MoE `forward_prepacked()` 前同样执行 `quiesce`，无需关闭 CMP。
 - **测试参数与 BatchDecodeScheduler**：`--test_block_num` 仅用于测试定容，生产保留默认 `0`。启用 `--use_batch_decode_scheduler` 时，`--batch_decode_scheduler_batch_size` 必须在 `1..concurrency_limit` 范围内（启动与运行时 `UpdateSchedulerInfo` 均会校验，超限返回 `INVALID_ARGUMENT`）。
 
 ### 2.4 驱逐策略切换
 
 | 选择 | D 侧参数 | 含义 |
 |---|---|---|
-| 默认 | `--sparse_kv_offload_policy rr` | 请求分区内环形驱逐（RR） |
-| 试用 LRU | `--sparse_kv_offload_policy lru` | 请求分区内按最近访问轮次驱逐（LRU）；有额外维护成本，需实测 TPOT |
+| 默认 | `--sparse_kv_offload_policy shared_rr` | 全局共享时钟热池（RR）：低并发时活跃请求可共享全部 `R` 行 HBM 热缓存，同时保留按层延迟预取 + High-MLP 搬运 |
+| 严格请求隔离 RR | `--sparse_kv_offload_policy rr` | 请求分区内环形驱逐（RR），各请求热槽严格隔离 |
+| 严格请求隔离 LRU | `--sparse_kv_offload_policy lru` | 请求分区内按最近访问轮次驱逐（LRU）；有额外维护成本，需实测 TPOT |
 
 RR/LRU 均按请求配额驱逐，并保留本轮 backing-row 全局 IO 去重，不需要另开去重开关。
 
@@ -519,7 +521,7 @@ if plan.drain:
 
 ### 6.3 历史实验参考（GLM-5.3 FP4 / 早期 V4 Pro 原型）
 
-**GLM-5.3 FP4 128K RDMA 4P2D**（6×L20D，P：`TP1/DP4/EP4`，D：`TP1/DP2/EP2`，GPU KV 40 GiB/rank，Host KV 192 GiB/rank，RR `hot_rows=4096`，输入 131072 / 输出 128 token，关闭 MTP 与 reuse；实验期曾使用现已移除的 `RTP_LLM_SPARSE_KV_OFFLOAD_HBM_SHARE_DENOMINATOR=3`）：
+**GLM-5.3 FP4 128K RDMA 4P2D**（6×L20D，P：`TP1/DP4/EP4`，D：`TP1/DP2/EP2`，GPU KV 40 GiB/rank，Host KV 192 GiB/rank，RR `hot_rows=4096`，输入 131072 / 输出 128 token，关闭 MTP 与 reuse；对应现参数 `--sparse_kv_offload_hbm_share_denominator=3`（即默认值 `3`））：
 
 | Batch / D rank | 关闭 offload TPOT（ms） | 开启 offload TPOT（ms） | 关闭 offload Decode TPS | 开启 offload Decode TPS |
 |---:|---:|---:|---:|---:|

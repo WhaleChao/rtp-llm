@@ -37,9 +37,13 @@ constexpr size_t kOffloadWriteIndexBytesPerRow      = 3 * sizeof(int32_t);
 
 void validateOffloadPolicy(const KVCacheConfig& config) {
     const auto& policy = config.sparse_kv_offload_policy;
-    RTP_LLM_CHECK_WITH_INFO(policy == "rr" || policy == "lru",
-                            "sparse_kv_offload_policy must be rr or lru, got '%s'",
+    RTP_LLM_CHECK_WITH_INFO(policy == "shared_rr" || policy == "rr" || policy == "lru",
+                            "sparse_kv_offload_policy must be shared_rr, rr, or lru, got '%s'",
                             policy.c_str());
+    const int64_t denom = config.sparse_kv_offload_hbm_share_denominator;
+    RTP_LLM_CHECK_WITH_INFO(denom >= 0 && denom != 1 && denom <= std::numeric_limits<uint32_t>::max(),
+                            "sparse_kv_offload_hbm_share_denominator must be 0 or in [2, UINT32_MAX], got %ld",
+                            denom);
 }
 
 // Kernel blocks feeding a compressed (OpaqueKV) pool must be a whole number of
@@ -535,7 +539,12 @@ CacheConfig CacheConfigCreator::createWarmupConfig(const ModelConfig&       mode
                                         "offload warmup requires a positive selection for tag=%s",
                                         group.tag.c_str());
                 config.tiered_cache_configs.emplace(
-                    group.tag, TieredCacheConfig{blocks, 2, group.policy.offload.max_selected_rows});
+                    group.tag,
+                    TieredCacheConfig{
+                        blocks,
+                        2,
+                        group.policy.offload.max_selected_rows,
+                        static_cast<uint32_t>(kv_cache_config.sparse_kv_offload_hbm_share_denominator)});
             }
         }
         RTP_LLM_CHECK_WITH_INFO(!config.tiered_cache_configs.empty(),
@@ -811,7 +820,8 @@ uint32_t CacheConfigCreator::configureOffloadCapacity(CacheConfig&         confi
         const uint32_t selected = policy.offload.max_selected_rows;
         RTP_LLM_CHECK_WITH_INFO(policy.offload.max_requests > 0 && selected % policy.offload.max_requests == 0,
                                 "offload selection capacity must contain a whole hot-cache quota per request");
-        const TieredCacheConfig capacity{0, 0, selected};
+        const TieredCacheConfig capacity{
+            0, 0, selected, static_cast<uint32_t>(kv_cache_config.sparse_kv_offload_hbm_share_denominator)};
         const uint64_t resident = capacity.residentRows(page_rows);
         RTP_LLM_CHECK_WITH_INFO(
             selected > 0 && resident < static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),

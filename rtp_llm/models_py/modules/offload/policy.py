@@ -1,4 +1,4 @@
-"""Request-local eviction with selection-wide ownership and Host-read deduplication."""
+"""Shared and request-local eviction with selection-wide ownership and Host-read deduplication."""
 
 import triton
 import triton.language as tl
@@ -383,31 +383,123 @@ def protect(
     NUM_ROWS: tl.constexpr,
     TILE_SIZE: tl.constexpr,
     HBM_ROWS: tl.constexpr,
+    CHECK_BOUNDS: tl.constexpr = False,
 ):
     if tl.program_id(0) == 0:
         tl.store(MissCount, 0)
     i = tl.program_id(0) * TILE_SIZE + tl.arange(0, TILE_SIZE)
     token = tl.load(Ids + i, i < NUM_ROWS, other=-1)
-    valid = (
-        (i < NUM_ROWS)
-        & (token >= HBM_ROWS)
-        & (token < TOTAL_ROWS)
-        & (tl.load(Error) == 0)
-    )
+    has_bad = tl.full((), 0, tl.int32)
+    if CHECK_BOUNDS:
+        bad_row = (i < NUM_ROWS) & ((token < -1) | (token >= TOTAL_ROWS))
+        has_bad = tl.sum(bad_row.to(tl.int32), 0)
+        tl.atomic_or(Error, ERROR_INVALID_ROW, has_bad > 0, sem="relaxed")
+    ok = (tl.load(Error) == 0) & (has_bad == 0)
+    in_range = (i < NUM_ROWS) & (token >= 0) & (token < TOTAL_ROWS) & ok
+    valid = in_range & (token >= HBM_ROWS)
     host_row = tl.where(valid, token - HBM_ROWS, 0)
     slot = tl.load(Map + host_row, valid, other=-1)
     epoch = tl.load(Epoch)
-    tl.atomic_xchg(Protected + slot, epoch, valid & (slot >= 0))
+    # Every writer in protect() stores the identical scalar `epoch`, and
+    # admission only reads Protected after this kernel completes.
+    tl.store(Protected + slot, epoch, valid & (slot >= 0))
     generation = tl.load(
         Generations + token // ROWS_PER_BLOCK, valid & (slot >= 0), other=-1
     )
     version = tl.load(Versions + slot, valid & (slot >= 0), other=-1)
     refresh = valid & ((slot < 0) | (version != generation))
     physical = tl.where(
-        (token >= 0) & (token < HBM_ROWS), token, tl.where(valid, slot + HBM_ROWS, -1)
+        in_range & (token < HBM_ROWS), token, tl.where(valid, slot + HBM_ROWS, -1)
     )
     tl.store(Slots + i, tl.where(refresh, -2, physical), i < NUM_ROWS)
     tl.atomic_min(Owners + host_row, i, refresh)
+
+
+@triton.jit
+def admit_shared(
+    Ids,
+    Slots,
+    Owners,
+    Map,
+    Tags,
+    Versions,
+    Protected,
+    Epoch,
+    Clock,
+    Misses,
+    MissCount,
+    Generations,
+    Error,
+    ROWS_PER_BLOCK: tl.constexpr,
+    NUM_ROWS: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    HBM_ROWS: tl.constexpr,
+    TILE_SIZE: tl.constexpr,
+    SCAN_SIZE: tl.constexpr,
+):
+    if tl.load(Error) != 0:
+        return
+    i = tl.program_id(0) * TILE_SIZE + tl.arange(0, TILE_SIZE)
+    refresh = tl.load(Slots + i, i < NUM_ROWS, other=-1) == -2
+    if tl.sum(refresh.to(tl.int32), 0) == 0:
+        return
+    token = tl.load(Ids + i, refresh, other=HBM_ROWS).to(tl.int32)
+    host_row = tl.where(refresh, token - HBM_ROWS, 0)
+    owner = tl.load(Owners + host_row, refresh, other=-1)
+    slot = tl.load(Map + host_row, refresh, other=-1)
+    owned = refresh & (owner == i)
+    count_owned = tl.sum(owned.to(tl.int32), 0)
+    if count_owned == 0:
+        return
+    start = tl.atomic_add(MissCount, count_owned, sem="relaxed")
+    offset = tl.cumsum(owned.to(tl.int32), 0) - 1
+    tl.store(Misses + start + offset, i, owned)
+
+    generation = tl.load(Generations + token // ROWS_PER_BLOCK, owned, other=-1)
+    # Stale resident entries (recycled backing blocks) retain their GPU slot;
+    # update their version here and let fetch overwrite all group layers.
+    tl.store(Versions + slot, generation, owned & (slot >= 0))
+
+    pending = owned & (slot < 0)
+    count = tl.sum(pending.to(tl.int32), 0)
+    if count == 0:
+        return
+    epoch = tl.load(Epoch)
+    tokens = tl.sort(tl.where(pending, token, 0x7FFFFFFF), descending=False)
+    admitted = tl.full((), 0, tl.int32)
+    lane = tl.arange(0, TILE_SIZE)
+    lane64 = lane.to(tl.int64)
+    first_ticket = tl.atomic_add(Clock, count.to(tl.int64), sem="relaxed")
+    while admitted < count:
+        remaining = count - admitted
+        candidate = ((first_ticket + lane64) % CAPACITY).to(tl.int32)
+        in_scan = lane < SCAN_SIZE
+        available = in_scan & (
+            tl.load(Protected + candidate, in_scan, other=epoch) != epoch
+        )
+        rank = tl.cumsum(available.to(tl.int32), 0) - 1
+        attempt = available & (rank < remaining)
+        previous = tl.atomic_xchg(Protected + candidate, epoch, attempt)
+        claimed = attempt & (previous != epoch)
+        claim_rank = tl.cumsum(claimed.to(tl.int32), 0) - 1
+        new_token = tl.gather(tokens, tl.where(claimed, admitted + claim_rank, 0), 0)
+        new_host = tl.where(claimed, new_token - HBM_ROWS, 0)
+        new_gen = tl.load(
+            Generations + new_token // ROWS_PER_BLOCK, claimed, other=-1
+        )
+        old = tl.load(Tags + candidate, claimed, other=-1)
+        has_old = claimed & (old >= HBM_ROWS)
+        old_host = tl.where(has_old, old - HBM_ROWS, 0)
+        old_mapped = tl.load(Map + old_host, has_old, other=-1)
+        tl.store(Map + old_host, -1, has_old & (old_mapped == candidate))
+        tl.store(Tags + candidate, new_token, claimed)
+        tl.store(Versions + candidate, new_gen, claimed)
+        tl.store(Map + new_host, candidate, claimed)
+        admitted += tl.sum(claimed.to(tl.int32), 0)
+        if admitted < count:
+            first_ticket = tl.atomic_add(
+                Clock, tl.full((), SCAN_SIZE, tl.int64), sem="relaxed"
+            )
 
 
 @triton.jit
@@ -423,22 +515,24 @@ def finish_admission(
     TILE_SIZE: tl.constexpr,
 ):
     i = tl.program_id(0) * TILE_SIZE + tl.arange(0, TILE_SIZE)
+    no_error = tl.load(Error) == 0
     refresh = tl.load(Slots + i, i < NUM_ROWS, other=-1) == -2
     token = tl.load(Ids + i, refresh, other=HBM_ROWS)
     host_row = token - HBM_ROWS
     slot = tl.load(Map + host_row, refresh, other=-1)
     owner = tl.load(Owners + host_row, refresh, other=-1)
-    missing = refresh & (slot < 0)
+    missing = refresh & (slot < 0) & no_error
     tl.atomic_or(
         Error,
         ERROR_MISSING_ADMISSION,
         tl.sum(missing.to(tl.int32), 0) > 0,
         sem="relaxed",
     )
+    ok = tl.load(Error) == 0
     tl.store(
         Slots + i,
-        tl.where((slot >= 0) & (tl.load(Error) == 0), slot + HBM_ROWS, -1),
-        refresh,
+        tl.where((slot >= 0) & ok, slot + HBM_ROWS, -1),
+        refresh | ((i < NUM_ROWS) & (~ok)),
     )
     tl.store(Owners + host_row, 0x7FFFFFFF, refresh & (owner == i))
     if tl.program_id(0) == 0:

@@ -2504,7 +2504,11 @@ bool CoordinatorCacheManager::doInit() {
                 std::make_shared<SWACacheManager>(cache_group, group_pool, group_id, config_.reuse_cache_tail_blocks);
             swa_group_ids_.push_back(group_id);
         } else {
-            group = std::make_shared<FullCacheManager>(cache_group, group_pool, group_id);
+            const auto   tiered_it             = config_.tiered_cache_configs.find(cache_group.tag);
+            const size_t hbm_share_denominator = tiered_it != config_.tiered_cache_configs.end() ?
+                                                     tiered_it->second.hbm_share_denominator :
+                                                     0;
+            group = std::make_shared<FullCacheManager>(cache_group, group_pool, group_id, hbm_share_denominator);
             full_group_ids_.push_back(group_id);
         }
 

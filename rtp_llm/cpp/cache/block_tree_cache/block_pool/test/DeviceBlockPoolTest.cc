@@ -857,4 +857,47 @@ TEST(DeviceBlockPoolTest, InitFillBytePrefillsBackingBuffer) {
     }
 }
 
+TEST(DeviceBlockPoolTest, MallocForSequenceHonorsHbmShareDenominatorAndTierAffinity) {
+    // HBM blocks: [1..6] (6 free), Host blocks: [7..11] (5 free).
+    DeviceBlockPool pool(makeOffloadConfig(/*padded=*/false, /*total=*/12, /*hbm=*/7));
+    ASSERT_TRUE(pool.init());
+
+    // New short sequence (2 <= 6 / 3): allocates HBM blocks [1, 2]. Free HBM -> 4.
+    const auto short_init = pool.mallocForSequence(2, 2, 0, 3);
+    ASSERT_TRUE(short_init.has_value());
+    EXPECT_EQ(*short_init, (BlockIdList{1, 2}));
+
+    // New long sequence (2 > 4 / 3): allocates Host blocks [7, 8]. Free Host -> 3.
+    const auto long_init = pool.mallocForSequence(2, 2, 0, 3);
+    ASSERT_TRUE(long_init.has_value());
+    EXPECT_EQ(*long_init, (BlockIdList{7, 8}));
+
+    // Extending Host sequence (last_block=8 >= 7) stays on Host [9] despite free HBM.
+    const auto long_ext = pool.mallocForSequence(1, 3, 8, 3);
+    ASSERT_TRUE(long_ext.has_value());
+    EXPECT_EQ(*long_ext, (BlockIdList{9}));
+
+    // Extending HBM sequence (last_block=2 < 7) stays on HBM [3]. Free HBM -> 3.
+    const auto short_ext = pool.mallocForSequence(1, 3, 2, 3);
+    ASSERT_TRUE(short_ext.has_value());
+    EXPECT_EQ(*short_ext, (BlockIdList{3}));
+
+    // Host exhaustion spills cleanly into HBM: take remaining 2 Host [10, 11] + 1 HBM [4].
+    const auto long_spill = pool.mallocForSequence(3, 6, 9, 3);
+    ASSERT_TRUE(long_spill.has_value());
+    EXPECT_EQ(*long_spill, (BlockIdList{10, 11, 4}));
+
+    // Denominator 0 disables share policy and always prefers HBM first.
+    pool.incRef(*short_init);
+    pool.decRef(*short_init);  // releases HBM blocks 1, 2
+    pool.incRef(*long_init);
+    pool.decRef(*long_init);   // releases Host blocks 7, 8
+    const auto prefer_hbm = pool.mallocForSequence(2, 100, 0, 0);
+    ASSERT_TRUE(prefer_hbm.has_value());
+    EXPECT_EQ(*prefer_hbm, (BlockIdList{5, 6}));
+
+    // Denominator 1 is invalid.
+    EXPECT_ANY_THROW(pool.mallocForSequence(1, 1, 0, 1));
+}
+
 }  // namespace rtp_llm

@@ -181,6 +181,7 @@ std::string KVCacheConfig::to_string() const {
         << "sparse_kv_offload_host_mb_per_rank: " << sparse_kv_offload_host_mb_per_rank << "\n"
         << "sparse_kv_offload_hot_rows: " << sparse_kv_offload_hot_rows << "\n"
         << "sparse_kv_offload_policy: " << sparse_kv_offload_policy << "\n"
+        << "sparse_kv_offload_hbm_share_denominator: " << sparse_kv_offload_hbm_share_denominator << "\n"
         << "enable_device_cache: " << enable_device_cache << "\n"
         << "enable_memory_cache: " << enable_memory_cache << "\n"
         << "enable_disk_cache: " << enable_disk_cache << "\n"

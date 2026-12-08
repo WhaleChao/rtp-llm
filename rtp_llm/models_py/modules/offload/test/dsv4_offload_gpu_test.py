@@ -7,14 +7,26 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from rtp_llm.models_py.modules.dsv4.fp8.test.test_compressor_fp8_per_token import (
-    _build_compressor,
+from rtp_llm.models_py.modules.dsv4.fp8.test.fp8_test_utils import (
+    build_test_compressor as _build_compressor,
 )
 from rtp_llm.models_py.modules.dsv4.fp8.test.test_flash_mla_decode_kernel_layout import (
+    HEAD_DIM as _FLASH_MLA_HEAD_DIM,
+    NUM_HEADS as _FLASH_MLA_NUM_HEADS,
     _call_flash_mla,
-    _make_q,
     _pack_model1_fp8_cache,
 )
+
+
+def _make_q(batch_size: int, q_len: int, *, device: str = "cuda") -> torch.Tensor:
+    return torch.randn(
+        batch_size,
+        q_len,
+        _FLASH_MLA_NUM_HEADS,
+        _FLASH_MLA_HEAD_DIM,
+        dtype=torch.bfloat16,
+        device=device,
+    )
 from rtp_llm.models_py.modules.offload.layout import PagedRowLayout
 from rtp_llm.models_py.modules.offload.plan import LayerOffloadPlan
 from rtp_llm.models_py.modules.offload.runtime import KVWrite, SparseOffloadRuntime
@@ -285,10 +297,10 @@ class Dsv4OffloadGpuTest(unittest.TestCase):
         ):
             out = attn._forward_decode_compressed(
                 q=torch.zeros((1, 1, 576), device="cuda", dtype=torch.bfloat16),
-                cmp_local_raw=torch.zeros((1, 4), device="cuda", dtype=torch.int32),
+                cmp_raw=torch.zeros((1, 4), device="cuda", dtype=torch.int32),
                 bsz=1,
                 q_len=1,
-                attn_metadata=meta,
+                meta=meta,
                 cmp_attn_type="csa_kv",
                 prefetch_started=True,
             )
@@ -447,6 +459,50 @@ class Dsv4OffloadGpuTest(unittest.TestCase):
                 )
                 expected = expected_plane[ids.long() // 32, ids.long() % 32]
                 torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+
+
+    def test_dsv4_nn_module_submodules_not_shadowed_by_class_defaults(self):
+        from rtp_llm.models_py.model_desc.deepseek_v4_model import DeepSeekV4Model
+        from rtp_llm.models_py.modules.dsv4.fp8.attention import AttentionFP8
+
+        self.assertIsNot(AttentionFP8.__dict__.get("compressor", object()), None)
+        self.assertNotIn("v4", DeepSeekV4Model.__dict__)
+
+        attn = AttentionFP8.__new__(AttentionFP8)
+        torch.nn.Module.__init__(attn)
+        compressor = torch.nn.Module()
+        compressor.offload_plan = object()
+        compressor.offload_staging = object()
+        attn.compressor = compressor
+        attn.offload_plan = object()
+        attn._kv_cache = object()
+        attn._block_tables_by_type = {"csa_kv": object()}
+        self.assertIs(attn.compressor, compressor)
+
+        layer = torch.nn.Module()
+        layer.attn = attn
+        v4 = torch.nn.Module()
+        v4.layers = torch.nn.ModuleList([layer])
+
+        model = DeepSeekV4Model.__new__(DeepSeekV4Model)
+        torch.nn.Module.__init__(model)
+        model.v4 = None
+        self.assertIsNone(model.v4)
+        model.v4 = v4
+        self.assertIs(model.v4, v4)
+
+        model.release_model_offload_resources()
+        self.assertIsNone(attn.offload_plan)
+        self.assertIsNone(compressor.offload_plan)
+        self.assertIsNone(compressor.offload_staging)
+
+        model.release_model_kv_cache_resources()
+        self.assertIsNone(attn._kv_cache)
+        self.assertIsNone(attn._block_tables_by_type)
+
+        attn.compressor = None
+        self.assertIsNone(attn.compressor)
+        model.release_model_offload_resources()
 
 
 if __name__ == "__main__":

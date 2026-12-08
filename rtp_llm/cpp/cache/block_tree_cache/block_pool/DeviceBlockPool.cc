@@ -308,6 +308,27 @@ bool DeviceBlockPool::isOffload() const {
     return config().offload.has_value();
 }
 
+std::optional<BlockIdList> DeviceBlockPool::mallocForSequence(size_t       n,
+                                                              size_t       request_blocks,
+                                                              BlockIdxType last_block,
+                                                              size_t       hbm_share_denominator) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    checkInitializedNoLock();
+    RTP_LLM_CHECK_WITH_INFO(
+        hbm_share_denominator != 1, "sparse_kv_offload_hbm_share_denominator must be 0 or at least 2");
+    if (!isOffload() || !hbm_share_denominator || !request_blocks) {
+        return mallocNoLock(n);
+    }
+    const BlockIdxType hbm_boundary = static_cast<BlockIdxType>(config().offload->hbm_blocks);
+    if (hbm_boundary >= static_cast<BlockIdxType>(config().offload->total_blocks)) {
+        return mallocNoLock(n);
+    }
+    const bool prefer_host = last_block > 0 ?
+                                 last_block >= hbm_boundary :
+                                 request_blocks > lowerRangeFreeBlocksNoLock() / hbm_share_denominator;
+    return mallocNoLock(n, prefer_host);
+}
+
 const std::vector<OffloadStoragePtr>& DeviceBlockPool::allLayerOffloadStorage() const {
     return offload_storages_;
 }

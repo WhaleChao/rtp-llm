@@ -255,6 +255,8 @@ class Glm5MoeLayer(GenericMoeLayer):
         """Consume router/quant resources already prepared by GLM5 CMP."""
         if self.fake_balance_expert is not None:
             self.fake_balance_expert(topk_ids, topk_weights)
+        if self._before_routed_moe_hook is not None:
+            self._before_routed_moe_hook()
         if (
             self._cmp_moe_streams is not None and not torch.is_grad_enabled()
             and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
@@ -760,7 +762,6 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
         ):
             enable_cmp = (
                 expert_token_counts is None
-                and not self.offload_plans
                 and should_enable_glm5_cmp(
                     self.layers,
                     self.layer_num,
@@ -768,6 +769,7 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                     default_fmha,
                     self.kv_cache,
                     force_reuse_topk_indices=force_reuse_topk_indices,
+                    offload_plans=self.offload_plans,
                 )
             )
             if residual is None or residual.shape != hidden_states.shape or residual.dtype != hidden_states.dtype or residual.device != hidden_states.device:

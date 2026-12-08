@@ -462,6 +462,7 @@ class GenericMoeModel(GptModelBase):
             fmha_config=fmha_config,
             py_hw_kernel_config=py_hw_kernel_config,
         )
+        self.moe_config = moe_config
         # Determine attention_type from model_config.attn_config.use_mla
         self.embed_tokens = Embedding(
             model_config, parallelism_config, weights.get_global_weight(W.embedding)

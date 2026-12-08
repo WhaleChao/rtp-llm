@@ -302,7 +302,7 @@ class GptModelBase(nn.Module):
             logging.exception("Failed to drain sparse KV offload after forward error")
 
     def validate_sparse_kv_offload_inputs(self, attention_inputs: Any) -> None:
-        if not self.offload_plans:
+        if not self.offload_plans or attention_inputs is None:
             return
         try:
             groups = attention_inputs.values()

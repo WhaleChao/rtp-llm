@@ -55,7 +55,7 @@ struct CacheOffloadPolicy {
     bool                    enabled           = false;
     uint32_t                max_selected_rows = 0;
     uint32_t                max_requests      = 1;
-    std::string             eviction_policy   = "rr";
+    std::string             eviction_policy   = "shared_rr";
     // Equal IDs within a tag share runtime metadata; unset means one runtime per storage.
     std::optional<uint32_t> runtime_group;
 };

@@ -594,6 +594,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("sparse_kv_offload_host_mb_per_rank", &KVCacheConfig::sparse_kv_offload_host_mb_per_rank)
         .def_readwrite("sparse_kv_offload_hot_rows", &KVCacheConfig::sparse_kv_offload_hot_rows)
         .def_readwrite("sparse_kv_offload_policy", &KVCacheConfig::sparse_kv_offload_policy)
+        .def_readwrite("sparse_kv_offload_hbm_share_denominator",
+                       &KVCacheConfig::sparse_kv_offload_hbm_share_denominator)
         .def_readwrite("enable_memory_cache", &KVCacheConfig::enable_memory_cache)
         .def_readwrite("enable_disk_cache", &KVCacheConfig::enable_disk_cache)
         .def_readwrite("device_eviction_policy", &KVCacheConfig::device_eviction_policy)
@@ -742,27 +744,36 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.enable_sparse_kv_offload,
                                       self.sparse_kv_offload_host_mb_per_rank,
                                       self.sparse_kv_offload_hot_rows,
-                                      self.sparse_kv_offload_policy);
+                                      self.sparse_kv_offload_policy,
+                                      self.sparse_kv_offload_hbm_share_denominator);
             },
             [](py::tuple t) {
                 // Main's v35 (size 84) drops retired staging/block slots and adds btc_device_copy_backend.
-                // v36 appends the 4 offload fields (size 88). Earlier offload branch states appended
-                // 4 offload fields to v28/v29/v30/v33 (v29 size 87, v30 size 90, v31 size 92, v34 size 93).
+                // v36 appends the 5 offload fields (size 89). Earlier offload branch states appended
+                // 4 offload fields to v28/v29/v30 (v29 size 87, v30 size 90, v31 size 92) or
+                // 5 fields to v30/v33 (v32 size 93, v34 size 94).
                 const int wire_version = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
-                const bool has_v36_offload = wire_version == 36 && t.size() == 88;
-                const bool has_v34_offload = wire_version == 34 && t.size() == 93;
+                const bool has_v36_offload = wire_version == 36 && t.size() == 89;
+                const bool has_v34_offload = wire_version == 34 && t.size() == 94;
+                const bool has_v32_offload = wire_version == 32 && t.size() == 93;
                 const bool has_v31_offload = wire_version == 31 && t.size() == 92;
                 const bool has_v30_offload = wire_version == 30 && t.size() == 90;
                 const bool has_v29_offload = wire_version == 29 && t.size() == 87;
                 const bool has_offload_fields =
-                    has_v36_offload || has_v34_offload || has_v31_offload || has_v30_offload || has_v29_offload;
+                    has_v36_offload || has_v34_offload || has_v32_offload || has_v31_offload || has_v30_offload
+                    || has_v29_offload;
                 py::tuple offload_fields;
                 if (has_offload_fields) {
-                    const auto offset = t.size() - 4;
-                    offload_fields    = t[py::slice(offset, t.size(), 1)].cast<py::tuple>();
-                    t                 = t[py::slice(0, offset, 1)].cast<py::tuple>();
-                    t[1]              = py::int_(
-                        has_v36_offload ? 35 : (has_v34_offload ? 33 : (has_v31_offload ? 30 : (has_v30_offload ? 29 : 28))));
+                    const auto offload_count = (has_v36_offload || has_v34_offload || has_v32_offload) ? 5 : 4;
+                    const auto offset        = t.size() - offload_count;
+                    offload_fields           = t[py::slice(offset, t.size(), 1)].cast<py::tuple>();
+                    t                        = t[py::slice(0, offset, 1)].cast<py::tuple>();
+                    t[1]                     = py::int_(
+                        has_v36_offload
+                            ? 35
+                            : (has_v34_offload
+                                   ? 33
+                                   : ((has_v32_offload || has_v31_offload) ? 30 : (has_v30_offload ? 29 : 28))));
                 }
                 // Pickle version ladder after merging main #1643 (dsv41 btc):
                 // v9  = ours enable_linear_cache_reclaim (size 71);
@@ -1054,8 +1065,18 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                         throw std::runtime_error("sparse_kv_offload_hot_rows must be non-negative");
                     }
                     c.sparse_kv_offload_policy = offload_fields[3].cast<std::string>();
-                    if (c.sparse_kv_offload_policy != "rr" && c.sparse_kv_offload_policy != "lru") {
-                        throw std::runtime_error("sparse_kv_offload_policy must be rr or lru");
+                    if (c.sparse_kv_offload_policy != "shared_rr" && c.sparse_kv_offload_policy != "rr"
+                        && c.sparse_kv_offload_policy != "lru") {
+                        throw std::runtime_error("sparse_kv_offload_policy must be shared_rr, rr, or lru");
+                    }
+                    if (offload_fields.size() == 5) {
+                        c.sparse_kv_offload_hbm_share_denominator = offload_fields[4].cast<int64_t>();
+                        if (c.sparse_kv_offload_hbm_share_denominator < 0
+                            || c.sparse_kv_offload_hbm_share_denominator == 1
+                            || c.sparse_kv_offload_hbm_share_denominator > std::numeric_limits<uint32_t>::max()) {
+                            throw std::runtime_error(
+                                "sparse_kv_offload_hbm_share_denominator must be 0 or in [2, UINT32_MAX]");
+                        }
                     }
                 }
                 return c;

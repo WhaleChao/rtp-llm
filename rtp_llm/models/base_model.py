@@ -150,10 +150,23 @@ class BaseModel(object):
                     "sparse_kv_offload_host_mb_per_rank must be non-negative, "
                     f"got {kv_cache_config.sparse_kv_offload_host_mb_per_rank}"
                 )
-            if kv_cache_config.sparse_kv_offload_policy not in ("rr", "lru"):
+            if kv_cache_config.sparse_kv_offload_policy not in (
+                "shared_rr",
+                "rr",
+                "lru",
+            ):
                 raise ValueError(
-                    "sparse_kv_offload_policy must be rr or lru, "
+                    "sparse_kv_offload_policy must be shared_rr, rr, or lru, "
                     f"got {kv_cache_config.sparse_kv_offload_policy!r}"
+                )
+            if (
+                kv_cache_config.sparse_kv_offload_hbm_share_denominator < 0
+                or kv_cache_config.sparse_kv_offload_hbm_share_denominator == 1
+                or kv_cache_config.sparse_kv_offload_hbm_share_denominator > 2**32 - 1
+            ):
+                raise ValueError(
+                    "sparse_kv_offload_hbm_share_denominator must be 0 or in [2, 2**32 - 1], "
+                    f"got {kv_cache_config.sparse_kv_offload_hbm_share_denominator}"
                 )
             if kv_cache_config.sparse_kv_offload_host_mb_per_rank == 0:
                 logging.warning(

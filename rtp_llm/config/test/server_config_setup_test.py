@@ -525,7 +525,7 @@ class GenerateConfigTest(TestCase):
     def test_sparse_offload_policy_default_env_and_cli(self):
         with patch.dict("os.environ", _jit_env(), clear=True):
             self.assertEqual(
-                setup_args([]).kv_cache_config.sparse_kv_offload_policy, "rr"
+                setup_args([]).kv_cache_config.sparse_kv_offload_policy, "shared_rr"
             )
         with patch.dict(
             "os.environ", _jit_env(SPARSE_KV_OFFLOAD_POLICY="lru"), clear=True
@@ -580,6 +580,41 @@ class GenerateConfigTest(TestCase):
             self.assertEqual(cfg.sparse_kv_offload_hot_rows, 0)
             self.assertEqual(
                 pickle.loads(pickle.dumps(cfg)).sparse_kv_offload_hot_rows, 0
+            )
+            self.assertEqual(cfg.sparse_kv_offload_hbm_share_denominator, 3)
+            for bad_denom in ("-1", "1"):
+                with self.assertRaises(SystemExit):
+                    setup_args(
+                        [
+                            "--enable_sparse_kv_offload",
+                            "true",
+                            "--sparse_kv_offload_hbm_share_denominator",
+                            bad_denom,
+                        ]
+                    )
+            disabled_share = setup_args(
+                [
+                    "--enable_sparse_kv_offload",
+                    "true",
+                    "--sparse_kv_offload_hbm_share_denominator",
+                    "0",
+                ]
+            ).kv_cache_config
+            self.assertEqual(disabled_share.sparse_kv_offload_hbm_share_denominator, 0)
+        with patch.dict(
+            "os.environ",
+            _jit_env(SPARSE_KV_OFFLOAD_HBM_SHARE_DENOMINATOR="4"),
+            clear=True,
+        ):
+            self.assertEqual(
+                setup_args([]).kv_cache_config.sparse_kv_offload_hbm_share_denominator,
+                4,
+            )
+            self.assertEqual(
+                setup_args(
+                    ["--sparse_kv_offload_hbm_share_denominator", "0"]
+                ).kv_cache_config.sparse_kv_offload_hbm_share_denominator,
+                0,
             )
 
     def test_kv_cache_strategy_defaults_are_rollback_safe(self):
@@ -881,7 +916,7 @@ class GenerateConfigTest(TestCase):
         config.block_tree_disk_evict_high_watermark_ratio = 0.83
 
         state = config.__getstate__()
-        self.assertEqual(len(state), 88)
+        self.assertEqual(len(state), 89)
         self.assertEqual(state[:2], ("KVCacheConfig", 36))
 
         restored = pickle.loads(pickle.dumps(config))

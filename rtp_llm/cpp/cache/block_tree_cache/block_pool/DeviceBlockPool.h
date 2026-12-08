@@ -106,6 +106,10 @@ public:
     std::vector<torch::Tensor> allLayerCacheBase() const;
     std::vector<torch::Tensor> allLayerScaleCacheBase() const;
     bool                                          isOffload() const;
+    std::optional<BlockIdList>                    mallocForSequence(size_t       n,
+                                                                    size_t       request_blocks,
+                                                                    BlockIdxType last_block,
+                                                                    size_t       hbm_share_denominator);
     const std::vector<OffloadStoragePtr>&         allLayerOffloadStorage() const;
     std::vector<std::pair<BlockIdxType, int64_t>> takeOffloadVersionUpdates();
     void                                          markOffloadOverwrite(const BlockIdList& blocks);
