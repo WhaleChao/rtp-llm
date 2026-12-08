@@ -205,6 +205,35 @@ class RemoteSnapshotStore:
                             path.unlink()
 
 
+def _ensure_local_remote_root(root: Path, rwx: int) -> None:
+    if root.exists() or root.is_symlink():
+        return
+    if root.parent.is_dir() and os.access(root.parent, rwx):
+        dirs = (root,)
+    else:
+        workdir = os.environ.get("HIPPO_APP_WORKDIR", "").strip()
+        base = Path(workdir).expanduser() if workdir else None
+        if (
+            base
+            and base.is_absolute()
+            and root == base / "main" / "jit_cache"
+            and base.is_dir()
+            and os.access(base, rwx)
+            and not root.parent.is_symlink()
+        ):
+            dirs = (root.parent, root)
+        else:
+            return
+    for path in dirs:
+        try:
+            path.mkdir()
+        except FileExistsError:
+            pass
+        else:
+            with suppress(OSError):
+                path.chmod(0o777)
+
+
 def resolve_remote(value, version: str, scope_id: str):
     text, mounted = str(value or "").strip(), ""
     try:
@@ -214,9 +243,13 @@ def resolve_remote(value, version: str, scope_id: str):
 
             text = mounted = fetch(text, MountRwMode.RWMODE_RW, True)
         root = Path(text).expanduser()
-        if not text or not root.is_absolute() or not root.is_dir():
+        if not text or not root.is_absolute():
             raise OSError(f"invalid remote directory {text}")
         rwx = os.R_OK | os.W_OK | os.X_OK
+        if not mounted:
+            _ensure_local_remote_root(root, rwx)
+        if not root.is_dir():
+            raise OSError(f"invalid remote directory {text}")
         scope_root = root / version / scope_id
         for path in (scope_root.parent, scope_root):
             with suppress(OSError):  # trusted remote; FUSE may ignore chmod

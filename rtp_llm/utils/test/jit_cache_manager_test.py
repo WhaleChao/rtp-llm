@@ -688,6 +688,89 @@ class StoreTest(JitCacheTestBase):
         restored = snap_store.prepare_restore(self.root / "restored.staging")
         self.assertEqual((restored.staging / "tree/op.so").stat().st_mtime_ns, mtime_ns)
 
+    def test_resolve_remote_creates_missing_writable_leaf_and_hippo_auto_dir(self):
+        parent = self.root / "main"
+        parent.mkdir()
+        leaf = parent / "jit_cache"
+        self.assertFalse(leaf.exists())
+        snap_store = store.resolve_remote(str(leaf), "v2", "scope_leaf")
+        self.assertIsNotNone(snap_store)
+        self.assertEqual(snap_store.remote_root, leaf / "v2" / "scope_leaf")
+        self.assertTrue(snap_store.remote_root.is_dir())
+
+        hippo_workdir = self.root / "hippo_fresh"
+        hippo_workdir.mkdir()
+        auto_root = hippo_workdir / "main" / "jit_cache"
+        self.assertFalse(auto_root.parent.exists())
+        with mock.patch.dict(os.environ, {"HIPPO_APP_WORKDIR": str(hippo_workdir)}):
+            auto_store = store.resolve_remote(str(auto_root), "v2", "scope_auto")
+        self.assertIsNotNone(auto_store)
+        self.assertEqual(auto_store.remote_root, auto_root / "v2" / "scope_auto")
+        self.assertTrue(auto_store.remote_root.is_dir())
+
+    def test_resolve_remote_rejects_bad_or_unwritable_paths(self):
+        regular_file = self.root / "not_a_dir"
+        regular_file.write_bytes(b"x")
+        dangling_link = self.root / "dangling_remote"
+        dangling_link.symlink_to(self.root / "missing_target")
+        missing_mount = self.root / "missing_mount" / "nested" / "jit_cache"
+
+        for bad in (
+            "",
+            "relative/jit_cache",
+            str(regular_file),
+            str(dangling_link),
+            str(missing_mount),
+        ):
+            with self.subTest(bad=bad), self.assertLogs(level="WARNING"):
+                self.assertIsNone(store.resolve_remote(bad, "v2", "scope_bad"))
+        self.assertFalse((self.root / "missing_mount").exists())
+
+        if os.geteuid() != 0:
+            readonly_parent = self.root / "readonly_parent"
+            readonly_parent.mkdir()
+            readonly_parent.chmod(0o555)
+            self.addCleanup(readonly_parent.chmod, 0o755)
+            with self.assertLogs(level="WARNING"):
+                self.assertIsNone(
+                    store.resolve_remote(
+                        str(readonly_parent / "jit_cache"), "v2", "scope_ro"
+                    )
+                )
+            self.assertFalse((readonly_parent / "jit_cache").exists())
+
+    def test_snapshot_files_skips_vanishing_transient_triton_dirs(self):
+        component = replace(
+            next(item for item in jit.COMPONENTS if item.name == "triton"),
+            local_dir=self.root / "local" / "triton",
+        )
+        valid_dir = component.local_dir / "hash_ok"
+        valid_dir.mkdir(parents=True)
+        valid_file = valid_dir / "kernel.cubin"
+        valid_file.write_bytes(b"cubin")
+
+        transient_dir = valid_dir / "tmp.pid_99999_abcd"
+        transient_dir.mkdir()
+        (transient_dir / "kernel.cubin").write_bytes(b"staging")
+
+        vanishing_dir = component.local_dir / "hash_vanish"
+        vanishing_dir.mkdir()
+
+        manager = jit.JitCacheManager(
+            jit.Scope("test", component.local_dir.parent, (component,)), ""
+        )
+        real_scandir = os.scandir
+
+        def racing_scandir(path="."):
+            if path in (vanishing_dir, str(vanishing_dir)):
+                vanishing_dir.rmdir()
+                raise FileNotFoundError(2, "No such file or directory", str(path))
+            return real_scandir(path)
+
+        with mock.patch("os.scandir", side_effect=racing_scandir):
+            files = manager._snapshot_files()
+        self.assertEqual(files, {"triton/hash_ok/kernel.cubin": valid_file})
+
 
 @requires_shared_acl
 class ScopeTest(JitCacheTestBase):

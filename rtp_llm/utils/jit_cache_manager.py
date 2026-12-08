@@ -447,12 +447,25 @@ class JitCacheManager(FileSystemEventHandler):
             if item.name == "deep_gemm":
                 files.update(deepjit_snapshot_files(self.scope.root))
                 continue
-            for path in item.local_dir.rglob("*"):
-                with suppress(OSError):
-                    st, rel = path.lstat(), path.relative_to(item.local_dir).as_posix()
-                    packable = S_ISREG(st.st_mode) and os.access(path, os.R_OK)
-                    if packable and item.should_sync(rel, size=st.st_size):
-                        files[f"{item.name}/{rel}"] = path
+            if not item.local_dir.is_dir():
+                continue
+            for dirpath, dirnames, filenames in os.walk(
+                item.local_dir, onerror=lambda _err: None
+            ):
+                dirnames[:] = [
+                    name
+                    for name in dirnames
+                    if name != "tmp" and not name.startswith(("tmp.pid_", ".nvcc."))
+                ]
+                base = Path(dirpath)
+                for name in filenames:
+                    path = base / name
+                    with suppress(OSError):
+                        st = path.lstat()
+                        rel = path.relative_to(item.local_dir).as_posix()
+                        packable = S_ISREG(st.st_mode) and os.access(path, os.R_OK)
+                        if packable and item.should_sync(rel, size=st.st_size):
+                            files[f"{item.name}/{rel}"] = path
         return files
 
     def publish_pending_snapshot(self) -> None:

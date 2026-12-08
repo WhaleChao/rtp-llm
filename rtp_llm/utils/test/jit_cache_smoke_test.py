@@ -99,14 +99,24 @@ def _server_env() -> dict[str, str]:
 
 def _state(root: Path) -> State:
     result = {}
-    for path in root.rglob("*"):
-        with contextlib.suppress(OSError):
-            stat = path.stat()
-            if path.is_file() and stat.st_size:
-                result[path.relative_to(root).as_posix()] = (
-                    stat.st_size,
-                    stat.st_mtime_ns,
-                )
+    if not root.is_dir():
+        return result
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _err: None):
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if name != "tmp" and not name.startswith(("tmp.pid_", ".nvcc."))
+        ]
+        base = Path(dirpath)
+        for name in filenames:
+            path = base / name
+            with contextlib.suppress(OSError):
+                stat = path.stat()
+                if path.is_file() and stat.st_size:
+                    result[path.relative_to(root).as_posix()] = (
+                        stat.st_size,
+                        stat.st_mtime_ns,
+                    )
     return result
 
 
@@ -352,6 +362,7 @@ class JitCacheSmokeTest(unittest.TestCase):
             time.sleep(1)
         parent = remote_root.parent
         published = sorted(p.name for p in parent.iterdir()) if parent.is_dir() else []
+        self._dump_server_logs()
         self.fail(
             "production JIT publisher did not upload the smoke probe; "
             f"test scope_id={self.scope.scope_id}, remote scopes={published} "
@@ -475,6 +486,9 @@ class JitCacheSmokeTest(unittest.TestCase):
                 f"restored tree recompiled instead of reusing cache: "
                 f"{sorted(recompiled)[:20]}",
             )
+        except AssertionError:
+            self._dump_server_logs()
+            raise
         finally:
             self._stop_server()
 
