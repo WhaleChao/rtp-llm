@@ -8,9 +8,15 @@ from rtp_llm.resident_weights.test import _ckpt_test_util as tu
 
 def _fake_redis(zs, lock):
     class _R:
-        from_url = classmethod(lambda c, _u, **_k: c())
+        @classmethod
+        def from_url(cls, _u, **k):
+            assert k["protocol"] == 2
+            return cls()
+
         pipeline, close = (lambda s: s), (lambda s: None)
-        __init__ = lambda s: setattr(s, "ops", [])
+
+        def __init__(s):
+            s.ops = []
 
         def _q(s, op, *a):
             s.ops.append((op, *a))
@@ -153,6 +159,30 @@ class ProtocolPoolAndRdmaTest(tu.CkptTestBase):
             os.close(fd1)
             pool.release_rdma_lease("k1")
             self.assertEqual((len(closed), len(unmap)), (1, 1))
+            l1 = pool.acquire_rdma_lease("k1", 77)
+            if l1 is None:
+                self.assertTrue(pool.fill_from_file("k1", *idns[0], 0, 1024))
+                l1 = pool.acquire_rdma_lease("k1", 77)
+            self.assertTrue(pool.fill_from_file("k2", *idns[1], 0, 1024))
+            self.assertTrue(pool.fill_from_file("k3", *idns[2], 0, 1024))
+            self.assertEqual(len(pool._deferred_mrs), 1)
+            self.assertTrue(pool.fill_from_file("k1", *idns[0], 0, 1024))
+            l2 = pool.acquire_rdma_lease("k1", 77)
+            self.assertTrue(pool.fill_from_file("k2", *idns[1], 0, 1024))
+            self.assertTrue(pool.fill_from_file("k3", *idns[2], 0, 1024))
+            self.assertEqual(len(pool._deferred_mrs), 2)
+            self.assertTrue(pool.fill_from_file("k1", *idns[0], 0, 1024))
+            l3 = pool.acquire_rdma_lease("k1", 77)
+            self.assertNotEqual(l1[3], l2[3])
+            self.assertNotEqual(l2[3], l3[3])
+            pool.release_rdma_lease("k1", l1[3])
+            self.assertEqual((len(closed), len(pool._deferred_mrs)), (2, 1))
+            self.assertEqual(pool._rdma_mrs["k1"][4], 1)
+            pool.release_rdma_lease("k1", l2[3])
+            self.assertEqual((len(closed), len(pool._deferred_mrs)), (3, 0))
+            self.assertEqual(pool._rdma_mrs["k1"][4], 1)
+            pool.release_rdma_lease("k1", l3[3])
+            self.assertEqual(pool._rdma_mrs["k1"][4], 0)
             pool.close()
 
     def test_multi_nic_4rail_striping_and_legacy_1rail_fallback(self):
@@ -247,10 +277,10 @@ class DistributedClusterTest(tu.CkptTestBase):
         socks, nodes = self.c4(max_cache_bytes=4 << 20, peer_dead_timeout_s=0.6)
         blobs = [
             (
-                self.wb(f"s{i}.safetensors", bytes([70 + i]) * 262144),
-                bytes([70 + i]) * 262144,
+                self.wb(f"s{i}.safetensors", bytes([70 + i]) * 65536),
+                bytes([70 + i]) * 65536,
             )
-            for i in range(6)
+            for i in range(16)
         ]
         cli, owners = cs.CkptCacheClient(socks[0], 5.0, allow_rdma=False), set()
         for r in range(2):

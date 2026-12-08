@@ -137,6 +137,8 @@ class CkptCacheReaderTest(tu.CkptTestBase):
             if pl is not None and pl.chunks and not pl.chunks[0].is_local:
                 pl.close()
                 break
+        from rtp_llm.resident_weights import ckpt_reader as cr
+
         tsr = CachedShardSource(tcli)
         try:
             self.assertEqual(len(dict(tsr.iter_safetensors([tpath], "cpu"))), 32)
@@ -144,16 +146,47 @@ class CkptCacheReaderTest(tu.CkptTestBase):
             tsr2 = CachedShardSource(
                 cs.CkptCacheClient(socks[0], 5.0, allow_rdma=False)
             )
+            tsr3 = CachedShardSource(
+                cs.CkptCacheClient(socks[0], 5.0, allow_rdma=False)
+            )
             try:
                 out32 = dict(tsr2.iter_safetensors([tpath], "cpu"))
+                dr = tu.sum_pool_stats(nodes, ("remote_hits",))["remote_hits"] - r0
+                r1 = tu.sum_pool_stats(nodes, ("remote_hits",))["remote_hits"]
+                lt32 = {k: tsr3.load_tensor(tpath, k, None) for k in t32}
+                dr_lt = tu.sum_pool_stats(nodes, ("remote_hits",))["remote_hits"] - r1
+                self.assertEqual(dr_lt, 1)
+                self.assertTrue(all(torch.equal(lt32[k], v) for k, v in t32.items()))
+                tsr3.close_file(tpath)
+                self.assertEqual(len(tsr3._win_cache), 0)
             finally:
                 tsr2.close_all()
+                tsr3.close_all()
         finally:
             tsr.close_all()
-        dr = tu.sum_pool_stats(nodes, ("remote_hits",))["remote_hits"] - r0
         self.assertTrue(
             dr == 1 and all(torch.equal(out32[k], v) for k, v in t32.items())
         )
+        big = {
+            "a": torch.arange(180000, dtype=torch.float32),
+            "b": torch.arange(360000, dtype=torch.float32),
+            "c": torch.arange(160000, dtype=torch.float32),
+        }
+        bcli = cs.CkptCacheClient(socks[0], 5.0, allow_rdma=False)
+        for ti in range(16):
+            bpath = join(ddir, f"span_win_{ti}.safetensors")
+            safetensors.torch.save_file(big, bpath)
+            bpl = bcli.lookup_shard(bpath)
+            if bpl is not None and bpl.chunks and not bpl.chunks[0].is_local:
+                bpl.close()
+                break
+        bc = CachedShardSource(bcli)
+        try:
+            with patch.object(cr, "_WIN_BYTES", 1 << 20):
+                for k, v in big.items():
+                    self.assertTrue(torch.equal(bc.load_tensor(bpath, k, None), v))
+        finally:
+            bc.close_all()
         if "float8_e8m0fnu" in vars(torch):
             e8d = join(self.tmpdir, "e8")
             os.makedirs(e8d)

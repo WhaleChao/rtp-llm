@@ -62,7 +62,9 @@ class CkptTestBase(unittest.TestCase):
         ]
         [d.start() or self.daemons.append(d) for d in nodes]
         ps = [("127.0.0.1", n.bound_port) for n in nodes]
-        [setattr(d, "_static_peers", list(ps)) or d._probe_peers_once() for d in nodes]
+        for d in nodes:
+            d._static_peers = list(ps)
+            d._probe_peers_once()
         wait_ring_size(nodes[0], 4, 3.0)
         return socks, nodes
 

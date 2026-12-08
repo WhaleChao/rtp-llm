@@ -1,6 +1,6 @@
 """ShardReader abstraction, LocalFileSource, and CachedShardSource (Host-RAM cache)."""
 
-import json, logging, mmap, os, struct, threading, warnings
+import collections, json, logging, mmap, os, struct, threading, warnings
 import torch
 from rtp_llm.resident_weights import ckpt_rdma
 from rtp_llm.resident_weights.ckpt_store import (
@@ -14,6 +14,8 @@ from rtp_llm.resident_weights.ckpt_store import (
 from safetensors import safe_open
 
 _BOUNCE_COUNT = 4
+_WIN_BYTES = 32 << 20
+_MAX_WIN_CACHE = 8
 _PAIR = (
     "F64:float64 F32:float32 F16:float16 BF16:bfloat16 I64:int64 I32:int32"
     " I16:int16 I8:int8 U64:uint64 U32:uint32 U16:uint16 U8:uint8 BOOL:bool"
@@ -157,8 +159,15 @@ class CachedShardSource(LocalFileSource):
 
     def __init__(self, client):
         self._client, self._lock, self._open = client, threading.Lock(), {}
+        self._win_cache, self._win_inflight = collections.OrderedDict(), {}
+        self._rdma_sp_lock, self._cpu_sp = threading.Lock(), None
 
     is_cache_backed = staticmethod(lambda: True)
+
+    def _evict_chunk_windows_locked(self, entry):
+        cks = {ch.chunk_key for ch in entry[0].chunks}
+        for wk in [k for k in self._win_cache if k[0] in cks]:
+            self._win_cache.pop(wk, None)
 
     def _open_shard(self, path):
         key, ident = os.path.abspath(path), stat_file_identity(path)
@@ -170,7 +179,9 @@ class CachedShardSource(LocalFileSource):
             if cur is not None and (cur[0].mtime_ns, cur[0].size_bytes) == (mt, sz):
                 return cur
             if cur is not None:
-                _close_shard(self._open.pop(key))
+                old = self._open.pop(key)
+                self._evict_chunk_windows_locked(old)
+                _close_shard(old)
             plan = self._client.lookup_shard(path)
             if plan is None:
                 return None
@@ -199,6 +210,8 @@ class CachedShardSource(LocalFileSource):
     def close_file(self, file_path):
         with self._lock:
             entry = self._open.pop(os.path.abspath(file_path), None)
+            if entry is not None:
+                self._evict_chunk_windows_locked(entry)
         if entry is not None:
             _close_shard(entry, self._client)
 
@@ -206,8 +219,73 @@ class CachedShardSource(LocalFileSource):
         with self._lock:
             entries = list(self._open.values())
             self._open.clear()
+            self._win_cache.clear()
         [_close_shard(e, self._client) for e in entries]
+        with self._rdma_sp_lock:
+            sp, self._cpu_sp = self._cpu_sp, None
+        if sp is not None:
+            sp.close()
         self._client.close()
+
+    def _fetch_remote_window(self, o, c, wi):
+        wk = (c.chunk_key, wi)
+        with self._lock:
+            hit = self._win_cache[wk] if wk in self._win_cache else None
+            if hit is not None:
+                self._win_cache.move_to_end(wk)
+                return hit
+            st = self._win_inflight[wk] if wk in self._win_inflight else None
+            if st is None:
+                st = [threading.Event(), None]
+                self._win_inflight[wk] = st
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            st[0].wait()
+            return st[1]
+        ok, buf = False, None
+        try:
+            w0 = wi * _WIN_BYTES
+            wlen = min(_WIN_BYTES, c.length - w0)
+            if wlen > 0:
+                buf = torch.empty(wlen, dtype=torch.uint8)
+                if self._client.rdma_context_ptrs():
+                    with self._rdma_sp_lock:
+                        if self._cpu_sp is None:
+                            self._cpu_sp = _StreamPool(
+                                "cpu", self._client.rdma_context_ptrs()
+                            )
+                        if self._cpu_sp.has_rdma:
+                            ok = self._client.read_remote_range_rdma(
+                                c,
+                                o[0],
+                                w0,
+                                wlen,
+                                lambda: self._cpu_sp.slot_mr(0),
+                                _noop,
+                            )
+                            if ok:
+                                buf.copy_(self._cpu_sp.bufs[0][:wlen])
+                if not ok:
+                    mv = memoryview(buf.numpy())
+                    try:
+                        ok = self._client.stream_remote_range(
+                            c, o[0], w0, wlen, lambda: mv, _noop
+                        )
+                    finally:
+                        mv.release()
+        finally:
+            with self._lock:
+                if ok and buf is not None:
+                    self._win_cache[wk] = buf
+                    self._win_cache.move_to_end(wk)
+                    while len(self._win_cache) > _MAX_WIN_CACHE:
+                        self._win_cache.popitem(last=False)
+                self._win_inflight.pop(wk, None)
+                st[1] = buf if ok else None
+                st[0].set()
+        return buf if ok else None
 
     def get_header(self, path):
         try:
@@ -242,6 +320,18 @@ class CachedShardSource(LocalFileSource):
                 del src
                 sub.release()
                 mv.release()
+            return out
+        if sp is None and torch.device(dev).type == "cpu" and nbytes <= _WIN_BYTES * 2:
+            pos, end, wr = rel, rel + nbytes, 0
+            while pos < end:
+                wi = pos // _WIN_BYTES
+                win = self._fetch_remote_window(o, c, wi)
+                if win is None:
+                    return None
+                woff = pos - wi * _WIN_BYTES
+                take = min(len(win) - woff, end - pos)
+                dst[wr : wr + take].copy_(win[woff : woff + take])
+                pos, wr = pos + take, wr + take
             return out
         pool = sp or _StreamPool(dev, self._client.rdma_context_ptrs())
 

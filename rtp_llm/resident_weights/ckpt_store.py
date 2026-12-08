@@ -326,8 +326,9 @@ class MemfdPool:
         self._low_wm = max(0.05, min(self._high_wm, float(lo)))
         self._sample = sample_fn or (lambda u: sample_host_memory(u, pod_lim))
         self._lock, self._reg_lock = threading.Lock(), threading.Lock()
-        self._entries, self._rdma_mrs = OrderedDict(), {}
+        self._entries, self._rdma_mrs, self._mr_by_id = OrderedDict(), {}, {}
         self._deferred_mrs, self._inflight, self._hp_ref = {}, {}, [None]
+        self._next_mr_id = 0
         self._used, self._stats = 0, {k: 0 for k in _STAT_KEYS.split()}
 
     max_cache_bytes = property(lambda s: s._max_bytes)
@@ -364,13 +365,17 @@ class MemfdPool:
         if rec is not None:
             if rec[4] > 0:
                 rec[5] = True
-                self._deferred_mrs[key] = rec
+                self._deferred_mrs[rec[7]] = rec
             else:
+                self._mr_by_id.pop(rec[7], None)
                 garbage.append(rec)
 
-    def _unpin_locked(self, key, rec):
+    def _unpin_locked(self, rec):
         rec[4] = max(0, rec[4] - 1)
-        return self._deferred_mrs.pop(key, None) if rec[5] and rec[4] == 0 else None
+        if rec[5] and rec[4] == 0:
+            self._mr_by_id.pop(rec[7], None)
+            return self._deferred_mrs.pop(rec[7], None)
+        return None
 
     def _lease_hit_locked(self, key, ptrs):
         rec = _opt(self._rdma_mrs, key)
@@ -382,7 +387,7 @@ class MemfdPool:
         rec[4] += 1
         self._stats["rdma_hits"] += 1
         self._stats["rdma_bytes"] += rec[2]
-        return rec[1], [rec[3][p][1] for p in ptrs], rec[2]
+        return rec[1], [rec[3][p][1] for p in ptrs], rec[2], rec[7]
 
     @staticmethod
     def _reg_ctx_list(ptrs, addr, length, lw):
@@ -451,15 +456,18 @@ class MemfdPool:
                         pinned[4] -= 1
                         pinned = None
                     else:
-                        rec = [dup_fd, own_addr, ln, new_mrs, 0, False, is_rw]
+                        self._next_mr_id += 1
+                        rid = self._next_mr_id
+                        rec = [dup_fd, own_addr, ln, new_mrs, 0, False, is_rw, rid, key]
                         self._rdma_mrs[key] = rec
+                        self._mr_by_id[rid] = rec
                         dup_fd, own_addr = -1, 0
                     new_mrs = {}
                     return self._lease_hit_locked(key, ptrs)
         finally:
             if pinned is not None:
                 with self._lock:
-                    dead = self._unpin_locked(key, pinned)
+                    dead = self._unpin_locked(pinned)
                 if dead is not None:
                     _destroy_mr(dead)
             [ckpt_rdma.dereg_mr(m) for m, _ in new_mrs.values()]
@@ -467,10 +475,16 @@ class MemfdPool:
                 ckpt_rdma.munmap(own_addr, ln)
             close_fds((dup_fd,))
 
-    def release_rdma_lease(self, key):
+    def release_rdma_lease(self, key, lease_id=0):
         with self._lock:
-            rec = _opt(self._rdma_mrs, key) or _opt(self._deferred_mrs, key)
-            dead = self._unpin_locked(key, rec) if rec is not None else None
+            if lease_id:
+                rec = _opt(self._mr_by_id, lease_id)
+            else:
+                rec = next(
+                    (r for r in self._deferred_mrs.values() if r[8] == key),
+                    _opt(self._rdma_mrs, key),
+                )
+            dead = self._unpin_locked(rec) if rec is not None else None
         if dead is not None:
             _destroy_mr(dead)
 
@@ -595,6 +609,7 @@ class MemfdPool:
         with self._lock:
             left = list(self._deferred_mrs.values())
             self._deferred_mrs.clear()
+            self._mr_by_id.clear()
             hp, self._hp_ref[0] = self._hp_ref[0], None
         [_destroy_mr(r) for r in left]
         if hp is not None:
@@ -864,6 +879,7 @@ class CkptCacheClient:
             int(rep["length"]),
             int(rep["digest_block_bytes"]),
             digs,
+            int(_opt(rep, "lease_id", 0)),
         )
         leases[ref.chunk_key] = lease
         return lease
@@ -883,7 +899,7 @@ class CkptCacheClient:
                 lease = self._get_rdma_lease(peer, key, ref, plan)
                 if lease is None:
                     return False
-                raddr, rkeys, rlen, blk, digs = lease
+                raddr, rkeys, rlen, blk, digs, _lid = lease
                 al = _align_blocks(rel, ln, rlen, blk, digs)
                 if al is None:
                     self._drop_rdma_peer(key, peer)
@@ -954,9 +970,13 @@ class CkptCacheClient:
                 continue
             try:
                 with peer[2]:
-                    if c.chunk_key in peer[3]:
-                        peer[3].pop(c.chunk_key, None)
-                        req = {"op": "RDMA_RELEASE", "chunk_key": c.chunk_key}
+                    lease = peer[3].pop(c.chunk_key, None)
+                    if lease is not None:
+                        req = {
+                            "op": "RDMA_RELEASE",
+                            "chunk_key": c.chunk_key,
+                            "lease_id": lease[5],
+                        }
                         write_tcp_frame(peer[0], req, token=self._auth_token)
                         read_tcp_frame(peer[0], token=self._auth_token)
             except (OSError, CkptCacheError, EOFError):
@@ -1546,12 +1566,18 @@ class CkptCacheDaemon:
         bi = self.pool.get_block_digests(ckey)
         if info is None or bi is None:
             if info is not None:
-                self.pool.release_rdma_lease(ckey)
+                self.pool.release_rdma_lease(ckey, info[3])
             self._reply_tcp(conn, "BYPASS" if bi is None else "FALLBACK_TCP")
             return
-        held[ckey] = _opt(held, ckey, 0) + 1
+        held.setdefault(ckey, []).append(info[3])
         b64 = base64.b64encode(bi[1]).decode("ascii")
-        kw = {"chunk_key": ckey, "raddr": info[0], "rkey": info[1][0], "rkeys": info[1]}
+        kw = {
+            "chunk_key": ckey,
+            "raddr": info[0],
+            "rkey": info[1][0],
+            "rkeys": info[1],
+            "lease_id": info[3],
+        }
         kw.update(
             {"length": info[2], "digest_block_bytes": bi[0], "block_digests": b64}
         )
@@ -1590,17 +1616,27 @@ class CkptCacheDaemon:
                 if op == "RDMA_LEASE":
                     self._rdma_lease_reply(conn, req, sess_ctxs, held)
                 elif op == "RDMA_RELEASE":
-                    ckey = str(req["chunk_key"])
-                    if _opt(held, ckey, 0) > 0:
-                        held[ckey] -= 1
-                        self.pool.release_rdma_lease(ckey)
+                    ckey, lid = str(req["chunk_key"]), int(_opt(req, "lease_id", 0))
+                    ids = _opt(held, ckey)
+                    if ids:
+                        if lid and lid in ids:
+                            ids.remove(lid)
+                        else:
+                            lid = ids.pop(0)
+                        if not ids:
+                            held.pop(ckey, None)
+                        self.pool.release_rdma_lease(ckey, lid)
                     self._reply_tcp(conn, "OK")
                 else:
                     self._reply_tcp(conn, "ERR", error=f"unknown op: {op}")
         except Exception as exc:
             logging.warning("RDMA session error: %s", exc)
         finally:
-            [self.pool.release_rdma_lease(k) for k, n in held.items() for _ in range(n)]
+            [
+                self.pool.release_rdma_lease(k, lid)
+                for k, ids in held.items()
+                for lid in ids
+            ]
             _destroy_qps(qps)
 
     def _send_range(self, conn, req):
