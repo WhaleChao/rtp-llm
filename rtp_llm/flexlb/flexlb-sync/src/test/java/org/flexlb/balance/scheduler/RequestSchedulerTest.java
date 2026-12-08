@@ -72,7 +72,7 @@ class RequestSchedulerTest {
                 "prompt-logits",
                 "multimodal"
             })
-    void requestsThatCannotUseBatchAdmissionRetainQueueAdmission(String kind) {
+    void requestsThatCannotUseBatchAdmissionRetainQueueAdmission(String kind) throws Exception {
         FlexlbConfig config = SchedulingTestConfig.batchConfig();
         ConfigService service = mock(ConfigService.class);
         when(service.loadBalanceConfig()).thenReturn(config);
@@ -119,6 +119,11 @@ class RequestSchedulerTest {
                         new PlacementAvailability());
         try {
             assertSame(future, scheduler.submit(context));
+            // Wait until the global-queue planner has completed placement and parked the
+            // blocked request so background mock calls on router settle before verify().
+            RequestLifecycleTestSupport.awaitCondition(
+                    () -> scheduler.getBlockedRequestCount() == 1);
+            verify(router).select(context, null);
             verify(router, never()).select(context);
             assertTrue(BatchDeliveryStrategy.requiresClientRoute(context));
             assertFalse(future.isDone());

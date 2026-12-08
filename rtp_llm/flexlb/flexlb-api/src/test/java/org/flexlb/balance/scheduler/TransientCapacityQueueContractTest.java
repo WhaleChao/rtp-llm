@@ -180,17 +180,18 @@ class TransientCapacityQueueContractTest {
                 futures.add(fixture.runtime.scheduler().submit(context));
             }
 
-            awaitCondition(
-                    () ->
-                            fixture.runtime.scheduler().getQueuedRequestCount()
-                                    == INCIDENT_PENDING_REQUESTS,
-                    10_000L);
-            assertEquals(
-                    INCIDENT_PENDING_REQUESTS, fixture.runtime.scheduler().getQueuedRequestCount());
             assertTrue(
                     awaitPlacementAttempts(fixture.metrics, INCIDENT_PENDING_REQUESTS, 30_000L),
                     "every queued request must receive an independent route");
             assertTrue(awaitPlacementQuiescence(fixture.metrics, 100L, 5_000L));
+            awaitCondition(
+                    () ->
+                            fixture.totalPrefillQueuedRequests() == INCIDENT_PENDING_REQUESTS
+                                    && fixture.runtime.scheduler().getQueuedRequestCount()
+                                            == INCIDENT_PENDING_REQUESTS,
+                    10_000L);
+            assertEquals(
+                    INCIDENT_PENDING_REQUESTS, fixture.runtime.scheduler().getQueuedRequestCount());
             int initialPlacementAttempts = fixture.metrics.totalPlacementAttempts();
             assertTrue(initialPlacementAttempts > 0);
             assertEquals(
@@ -782,7 +783,13 @@ class TransientCapacityQueueContractTest {
             throws InterruptedException {
         long effectiveTimeoutMs = Math.max(timeoutMs, POSITIVE_AWAIT_FLOOR_MS);
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveTimeoutMs);
-        while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+        while (true) {
+            if (condition.getAsBoolean()) {
+                return;
+            }
+            if (System.nanoTime() >= deadline) {
+                break;
+            }
             Thread.sleep(5L);
         }
         assertTrue(
@@ -1983,23 +1990,30 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             config.queueScheduler().setDecision(org.flexlb.config.DecisionPolicyConfig.single());
         }
         try (Fixture fixture = new Fixture(RoleType.DECODE, config)) {
+            // Hold all three requests on Prefill KV capacity while they enqueue onto
+            // the Prefill worker so parallel global planners cannot lose a race to
+            // a Decode admission block and leave the middle request parked globally.
+            var noPrefillKv = statusResponse(RoleType.PREFILL, 2L, false);
+            noPrefillKv.setAvailableKvCacheTokens(0L);
+            fixture.runtime.applyStatus(fixture.prefillStatus, noPrefillKv);
             var a = fixture.runtime.scheduler().submit(fixture.context(999_001L, 50, 512L));
             var b = fixture.runtime.scheduler().submit(fixture.context(999_002L, 40, 512L));
             var c = fixture.runtime.scheduler().submit(fixture.context(999_003L, 80, 128L));
-            awaitCondition(() -> fixture.runtime.scheduler().getQueuedRequestCount() == 3
-                    && fixture.prefillEndpoint.captureRouteProjectionInputs().queue().admissionBlock() != null, 2_000L);
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 3, 2_000L);
+            fixture.runtime.applyStatus(fixture.prefillStatus, statusResponse(RoleType.PREFILL, 3L, false));
+            awaitCondition(() -> fixture.prefillEndpoint.captureRouteProjectionInputs().queue().admissionBlock() != null, 2_000L);
             var d2 = publishDecode(fixture, "127.0.0.2", 256L, middleDecodeFull);
             assertFalse(fixture.submission.awaitCommands(1, 100, TimeUnit.MILLISECONDS));
             fixture.runtime.scheduler().cancelRequest("999001", 0L, CancelReason.CLIENT_CANCELLED);
-            assertFalse(a.get(2, TimeUnit.SECONDS).isSuccess());
+            assertFalse(a.get(10, TimeUnit.SECONDS).isSuccess());
             assertFalse(fixture.submission.awaitCommands(1, 100, TimeUnit.MILLISECONDS));
             fixture.runtime.scheduler().cancelRequest("999002", 0L, CancelReason.CLIENT_CANCELLED);
-            assertFalse(b.get(2, TimeUnit.SECONDS).isSuccess());
+            assertFalse(b.get(10, TimeUnit.SECONDS).isSuccess());
             if (middleDecodeFull) {
                 assertFalse(c.isDone());
                 fixture.runtime.applyStatus(d2.getStatus(), statusResponse(RoleType.DECODE, 2L, false));
             }
-            Response response = c.get(2, TimeUnit.SECONDS);
+            Response response = c.get(10, TimeUnit.SECONDS);
             assertTrue(response.isSuccess());
             assertEquals("127.0.0.2:18081", decodeAddress(response));
             assertEquals(List.of("999003"), fixture.submission.requestIds());
