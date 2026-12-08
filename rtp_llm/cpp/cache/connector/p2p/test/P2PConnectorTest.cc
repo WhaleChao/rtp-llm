@@ -774,14 +774,17 @@ TEST_F(P2PConnectorTest, HandleRead_PrefillFailureInterruptsPendingWorkerRead) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     EXPECT_GT(tp_broadcast_servers_[0]->service()->getP2PRequestCallCount(P2PConnectorBroadcastType::HANDLE_READ), 0);
+    const ErrorInfo cause(ErrorCode::MM_PROCESS_ERROR, "failed to read multimodal output over RDMA");
     connector_->streamStore()->markTerminal(
-        key, stream->deadlineMs(), P2PConnectorResourceStore::TerminalReason::FAILED);
+        key, stream->deadlineMs(), P2PConnectorResourceStore::TerminalReason::FAILED, cause);
     const auto status = pending.wait_for(std::chrono::seconds(1));
     EXPECT_EQ(status, std::future_status::ready);
     if (status != std::future_status::ready) {
         connector_->streamStore()->markCancelled(key, stream->deadlineMs());
     }
-    EXPECT_NE(pending.get().error_code(), ErrorCodePB::NONE_ERROR);
+    const auto response = pending.get();
+    EXPECT_EQ(response.error_code(), ErrorCodePB::MM_PROCESS_ERROR);
+    EXPECT_EQ(response.error_message(), cause.ToString());
 }
 
 TEST_F(P2PConnectorTest, HandleRead_ReturnInternal_WhenWaitSideChannelTimeout) {

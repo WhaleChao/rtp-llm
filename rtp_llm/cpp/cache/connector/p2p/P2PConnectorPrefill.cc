@@ -373,14 +373,22 @@ void P2PConnectorPrefill::processRead(const P2PConnectorStartLoadRequestPB& requ
     };
     auto      send_start_us = currentTimeUs();
     ErrorInfo error_info    = read_scheduler_->sendKVCache(unique_key,
-                                                        request_id,
-                                                        decode_transfer_servers,
-                                                        transfer_deadline_ms,
-                                                        prepared_plan ? &*prepared_plan : nullptr,
-                                                        direct_cancel,
-                                                        request_deadline_ms,
-                                                        communication_timeout_ms);
-    auto      send_cost_us  = currentTimeUs() - send_start_us;
+                                                     request_id,
+                                                     decode_transfer_servers,
+                                                     transfer_deadline_ms,
+                                                     prepared_plan ? &*prepared_plan : nullptr,
+                                                     direct_cancel,
+                                                     request_deadline_ms,
+                                                     communication_timeout_ms);
+    auto send_cost_us = currentTimeUs() - send_start_us;
+    if (error_info.code() == ErrorCode::P2P_CONNECTOR_WORKER_HANDLE_READ_CANCELLED) {
+        // A Prefill execution failure also cancels the pending HANDLE_READ workers.
+        // Return its original cause even if their failure callbacks have not arrived.
+        auto cause = resource_entry->publication_failure.snapshot().error;
+        if (cause.hasError() && cause.code() != ErrorCode::CANCELLED) {
+            error_info = std::move(cause);
+        }
+    }
     if (error_info.hasError()) {
         RTP_LLM_LOG_ERROR("[PD-DIAG] handleRead sendKVCache failed, unique_key=%s, send_cost_us=%ld, error=%s",
                           unique_key.c_str(),
