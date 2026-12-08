@@ -660,16 +660,15 @@ expectDsv4TierTopology(const std::shared_ptr<KVCacheManager>& manager, const Cac
         EXPECT_TRUE(group_set_types.emplace(group_set->groupType()).second);
         const auto& expected_group_tags =
             group_set->groupType() == CacheGroupType::SWA ? kDsv4SwaGroupTags : kDsv4FullGroupTags;
-        const std::string expected_type_name = group_set->groupType() == CacheGroupType::SWA ? "swa" : "full";
         EXPECT_EQ(group_set->groupTags(), expected_group_tags);
         ASSERT_FALSE(group_set->groupTags().empty());
         ASSERT_EQ(group_set->groupTags().size(), group_set->devicePools().size());
         ASSERT_NE(group_set->hostPool(), nullptr);
-        EXPECT_EQ(group_set->hostPool()->poolName(), "block_tree_host_" + expected_type_name);
+        EXPECT_EQ(group_set->hostPool()->poolName(), expected_group_tags.front());
         EXPECT_GT(group_set->hostPool()->freeBlocksNum(), 0u);
         if (layout == TierLayout::HOST_DISK) {
             ASSERT_NE(group_set->diskPool(), nullptr);
-            EXPECT_EQ(group_set->diskPool()->poolName(), "block_tree_disk_" + expected_type_name);
+            EXPECT_EQ(group_set->diskPool()->poolName(), expected_group_tags.front());
             EXPECT_GT(group_set->diskPool()->freeBlocksNum(), 0u);
         } else {
             EXPECT_EQ(group_set->diskPool(), nullptr);
