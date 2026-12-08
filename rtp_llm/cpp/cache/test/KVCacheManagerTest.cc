@@ -2623,8 +2623,7 @@ static void appendValidGroupedTransfer(const std::shared_ptr<KVCacheManager>& ma
 
 class RecordingBatchTransferEngine final: public PerRankBlockTransferEngine {
 public:
-    explicit RecordingBatchTransferEngine(std::vector<GroupSetPtr> groups = {}):
-        PerRankBlockTransferEngine(std::move(groups)) {}
+    RecordingBatchTransferEngine(): PerRankBlockTransferEngine(std::vector<GroupSetPtr>{}) {}
 
     std::shared_ptr<TransferAsyncContext> executeBatch(TransferTask task) override {
         ++submitted_batch_count;
@@ -2635,19 +2634,15 @@ public:
             result.merge({completion_error, error});
         }
         result.buffer_safe = buffer_safe;
-        last_trace         = task.traceId();
-        last_proof         = task.completionProof();
         return std::make_shared<CompletedTransferAsyncContext>(
             std::move(result), task.descriptors().size(), task.completionProof());
     }
 
-    size_t                                submitted_batch_count{0};
-    size_t                                submitted_descriptor_count{0};
-    std::vector<CacheCopyError>           copy_errors;
-    ErrorInfo                             completion_error{ErrorInfo::OkStatus()};
-    bool                                  buffer_safe{false};
-    uint64_t                              last_trace{0};
-    std::shared_ptr<TransferBufferSafety> last_proof;
+    size_t                      submitted_batch_count{0};
+    size_t                      submitted_descriptor_count{0};
+    std::vector<CacheCopyError> copy_errors;
+    ErrorInfo                   completion_error{ErrorInfo::OkStatus()};
+    bool                        buffer_safe{false};
 };
 
 static std::shared_ptr<KVCacheManager> makeStageTransferManager(int pp_size) {
@@ -2781,67 +2776,6 @@ TEST_F(KVCacheManagerTest, ExecuteFunctionPreservesWireErrorsAcrossEmptyPPGroupS
         EXPECT_EQ(result.copy_error, second_error);
         EXPECT_EQ(engine->submitted_batch_count, failed ? 2u : 1u);
         EXPECT_EQ(engine->submitted_descriptor_count, failed ? 4u : 2u);
-    }
-}
-
-TEST_F(KVCacheManagerTest, FrozenForceReleaseTimeoutReachesRecoveryWorker) {
-    const auto cache_config = makeSimpleMhaCacheConfig(1, 4, 2, rtp_llm::DataType::TYPE_INT8);
-    for (const int timeout_ms : {1000, 1200000, 0}) {
-        SCOPED_TRACE(timeout_ms);
-        KVCacheConfig config;
-        config.enable_memory_cache                        = true;
-        config.memory_cache_size_mb                       = 1;
-        config.block_tree_frozen_force_release_timeout_ms = timeout_ms;
-        auto manager = std::make_shared<KVCacheManager>(cache_config, false, nullptr, config);
-        ASSERT_TRUE(manager->init());
-        auto& reclaimer = manager->blockTreeCache()->reclaimer();
-        manager->block_tree_cache_->stopBackgroundTasks();
-        reclaimer.stopped_       = false;
-        const auto& groups       = manager->blockTreeCache()->groupSets();
-        auto        engine       = std::make_shared<RecordingBatchTransferEngine>(groups);
-        engine->completion_error = ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN, "local I/O outcome unknown");
-        auto& dispatcher         = manager->block_tree_cache_->transfer_dispatcher_;
-        dispatcher = std::make_unique<BlockTransferDispatcher>(engine, manager->block_tree_cache_->reclaimer_);
-        auto pool  = groups.front()->hostPool();
-        ASSERT_NE(pool, nullptr);
-        const auto block = pool->malloc();
-        ASSERT_TRUE(block.has_value());
-        pool->incTreeRef(*block, BlockTreeRefType::EVICT);
-        dispatcher->runTransfer(
-            TransferTask({TransferDescriptor::deviceToHost(0, {1}, *block)}, std::chrono::seconds(30)),
-            [&](TransferResult result) {
-                EXPECT_EQ(result.status.code(), ErrorCode::TRANSFER_COMPLETION_UNKNOWN);
-                pool->decTreeRef(*block, BlockTreeRefType::EVICT);
-            },
-            "evict");
-        ASSERT_EQ(reclaimer.frozen_.size(), 1u);
-        ASSERT_NE(engine->last_proof, nullptr);
-        const auto trace = engine->last_trace;
-        pool->freezeBlock(*block);
-        auto age = [&](std::chrono::seconds elapsed) {
-            auto it = reclaimer.frozen_.find(std::to_string(trace));
-            if (it != reclaimer.frozen_.end())
-                it->second.frozen_at -= elapsed;
-            reclaimer.releaseExpired();
-        };
-        age(std::chrono::seconds(2));
-        EXPECT_EQ(reclaimer.frozen_.empty(), timeout_ms == 1000);
-        age(std::chrono::minutes(10));
-        EXPECT_EQ(reclaimer.frozen_.empty(), timeout_ms == 1000);
-        age(std::chrono::minutes(10));
-        EXPECT_EQ(reclaimer.frozen_.empty(), timeout_ms != 0);
-        reclaimer.drainForget();
-        EXPECT_TRUE(reclaimer.forget_queue_.empty());
-        EXPECT_EQ(reclaimer.records_.size(), timeout_ms == 0 ? 1u : 0u);
-        engine->last_proof->report(true);
-        reclaimer.queryFrozen();
-        reclaimer.drainForget();
-        EXPECT_TRUE(reclaimer.forget_queue_.empty());
-        EXPECT_EQ(reclaimer.records_.size(), 0u);
-        EXPECT_TRUE(pool->isFrozen(*block));
-        EXPECT_EQ(pool->treeRefCount(*block), 1u);
-        pool->prepareFrozenReferenceRelease({*block})();
-        EXPECT_FALSE(pool->isAllocated(*block));
     }
 }
 

@@ -25,6 +25,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferRequestConverter.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/MultiRankBlockTransferEngine.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/test/CompletionRpcTestServer.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BoundedThreadTestUtils.h"
 #include "rtp_llm/cpp/cache/AsyncContext.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/test/PerRankBlockTransferEngineTestUtils.h"
@@ -1443,6 +1444,139 @@ TEST_F(MultiRankBlockTransferEngineTest, HostLoadRpcFailureFreezesOnlyTargetBefo
     EXPECT_EQ(device_pool->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
     EXPECT_EQ(host_pool->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
     EXPECT_EQ(device_pool->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
+}
+
+class TimedOutCopyEngine final: public PerRankBlockTransferEngine {
+public:
+    using PerRankBlockTransferEngine::PerRankBlockTransferEngine;
+    std::promise<std::shared_ptr<TransferBufferSafety>> submitted_proof;
+
+    std::shared_ptr<TransferAsyncContext> executeBatch(TransferTask task) override {
+        submitted_proof.set_value(task.completionProof());
+        TransferResult result(ErrorInfo(ErrorCode::DEADLINE_EXCEEDED, "copy completion pending"));
+        return std::make_shared<CompletedTransferAsyncContext>(
+            std::move(result), task.descriptors().size(), task.completionProof());
+    }
+};
+
+void checkHostLoadRpcTimeout(TransferCompletionStatePB expected_state) {
+    using namespace std::chrono_literals;
+    if (!cudaAvailable()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+
+    WorkerRecoveryObserver recovery_peer(expected_state);
+    BlockTreeReclaimer safe_worker;
+    auto peer = makeBroadcastCache(nullptr);
+    ASSERT_NE(peer, nullptr);
+    auto engine = std::make_shared<TimedOutCopyEngine>(peer->groupSets());
+    auto proof = engine->submitted_proof.get_future();
+    BlockTreeCacheTestPeer::setPerRankBlockTransferEngineForTest(*peer, engine);
+    std::promise<FunctionRequestPB> original;
+    auto captured = original.get_future();
+
+    CompletionRpcTestServer safe_server(0, [&](size_t rank, const auto& request, auto& response) {
+        if (request.has_mem_request()) {
+            TransferResult result(TransferStatus::OK);
+            result.buffer_safe = true;
+            result.expandBlockErrors(request.mem_request().copy_items_size());
+            BlockTransferRequestConverter::encodeTransferResult(*response.mutable_mem_response(), result);
+        } else if (!BlockTreeReclaimer::executeFunction(&safe_worker, rank, request, response)) {
+            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "unhandled recovery request");
+        }
+        return grpc::Status::OK;
+    });
+    CompletionRpcTestServer peer_server(1, [&](size_t rank, const auto& request, auto& response) {
+        if (request.has_mem_request()) {
+            original.set_value(request);
+            if (recovery_peer.missing()) {
+                return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "timeout before worker admission");
+            }
+        }
+        if (request.has_completion_query() && !recovery_peer.queriesAllowed()) {
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, "completion proof withheld");
+        }
+        if (!BlockTreeCache::executeFunction(peer.get(), rank, request, response)) {
+            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "unhandled worker request");
+        }
+        recovery_peer.observe(response, request.completion_forget().transfer_released());
+        return grpc::Status::OK;
+    });
+    ASSERT_TRUE(safe_server.start());
+    ASSERT_TRUE(peer_server.start());
+    const std::vector<std::string> addresses{safe_server.address(), peer_server.address()};
+    auto broadcast_manager = std::make_shared<BroadcastManager>(addresses);
+    ASSERT_TRUE(broadcast_manager->init());
+
+    auto host_pool = makeHostPool(256, 4);
+    auto group = makeBroadcastGroup("rpc_unknown_load", host_pool);
+    const auto target = prepareDeviceTarget(group);
+    ASSERT_NE(target, NULL_BLOCK_IDX);
+    const auto source = allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::CACHE);
+    ASSERT_NE(source, NULL_BLOCK_IDX);
+    auto device_pool = group->devicePools().front();
+    BlockTreeCacheConfig config;
+    config.enable_host_cache = true;
+    RecoveryTestOptions recovery;
+    recovery.interval_ms = 10;
+    recovery.force_release_timeout_ms = recovery_peer.missing() ? 0 : recovery_peer.force_timeout.count();
+    auto cache = makeBlockTreeCacheForTest({group}, config, nullptr, broadcast_manager, nullptr, recovery);
+    std::vector<std::vector<GroupSetResource>> resources(1, std::vector<GroupSetResource>(1));
+    resources[0][0].host_block = source;
+    ASSERT_TRUE(insertGroupSetResources(*cache, {100}, resources));
+    auto match = cache->match({100});
+    auto context = std::dynamic_pointer_cast<LoadAsyncContext>(match.async_context);
+    ASSERT_NE(context, nullptr);
+    context->setTargetBlocks(0, {target});
+    ASSERT_TRUE(context->commit());
+    context->waitDone();
+    ASSERT_FALSE(context->success());
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+    device_pool->decRef(target);
+    ASSERT_TRUE(device_pool->isFrozen(target));
+    EXPECT_FALSE(host_pool->isFrozen(source));
+
+    ASSERT_EQ(captured.wait_for(0s), std::future_status::ready);
+    const auto request = captured.get();
+    const auto trace = std::to_string(request.mem_request().transfer_trace_id());
+    auto& registry = peer->reclaimer();
+    using State = BlockTreeReclaimer::State;
+    ASSERT_EQ(registry.localState(trace), recovery_peer.missing() ? State::UNKNOWN : State::RUNNING);
+    recovery_peer.allowQueries();
+    ASSERT_TRUE(recovery_peer.waitForQuery(trace));
+    if (!recovery_peer.missing()) {
+        auto& reclaimer = cache->reclaimer();
+        reclaimer.releaseExpired();
+        ASSERT_TRUE(device_pool->isFrozen(target));
+        ASSERT_TRUE(advanceFrozenTaskToDeadline(reclaimer, trace, recovery_peer.force_timeout));
+    }
+    ASSERT_TRUE(recovery_peer.waitForForget(trace));
+    EXPECT_FALSE(device_pool->isFrozen(target));
+    EXPECT_FALSE(device_pool->isAllocated(target));
+    if (recovery_peer.missing()) {
+        ASSERT_EQ(registry.localState(trace), State::REJECTED);
+        FunctionResponsePB late;
+        ASSERT_TRUE(BlockTreeCache::executeFunction(peer.get(), 1, request, late));
+        EXPECT_EQ(late.mem_response().error_info().error_code(), static_cast<int64_t>(ErrorCode::INVALID_PARAMS));
+        EXPECT_TRUE(late.mem_response().buffer_safe());
+        EXPECT_EQ(proof.wait_for(0s), std::future_status::timeout);
+    } else {
+        ASSERT_TRUE(workerTaskIsInactive(registry, trace));
+        ASSERT_EQ(proof.wait_for(0s), std::future_status::ready);
+        auto late_proof = proof.get();
+        ASSERT_NE(late_proof, nullptr);
+        EXPECT_FALSE(late_proof->bufferSafe());
+        late_proof->report(true);
+    }
+    EXPECT_TRUE(workerTaskIsInactive(registry, trace));
+}
+
+TEST_F(MultiRankBlockTransferEngineTest, HostLoadForceReleasesWhenPeerStillRunning) {
+    checkHostLoadRpcTimeout(TRANSFER_COMPLETION_RUNNING);
+}
+
+TEST_F(MultiRankBlockTransferEngineTest, HostLoadMissingAtPeerUnfreezesAndRejectsLateCopy) {
+    checkHostLoadRpcTimeout(TRANSFER_COMPLETION_UNKNOWN);
 }
 
 TEST_F(MultiRankBlockTransferEngineTest, EvictionRpcFailureFreezesOnlyTargetAndRetainsSourceCache) {

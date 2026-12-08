@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 
+#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeReclaimer.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionTaskRunner.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/LinearGroupSet.h"
@@ -512,6 +513,20 @@ void reserveEvictionSourceForTest(BlockTreeEvictor& evictor, const TransferDescr
 
 void prepareGroupSetsForTest(std::vector<GroupSetPtr>& group_sets) {
     prepareGroupSets(group_sets);
+}
+
+bool advanceFrozenTaskToDeadline(BlockTreeReclaimer& owner, const std::string& trace, std::chrono::milliseconds timeout) {
+    std::lock_guard<std::mutex> lock(owner.mutex_);
+    const auto task = owner.frozen_.find(trace);
+    if (task == owner.frozen_.end())
+        return false;
+    task->second.frozen_at -= timeout;
+    return true;
+}
+
+bool workerTaskIsInactive(const BlockTreeReclaimer& worker, const std::string& trace) {
+    const auto state = worker.localState(trace);
+    return state == BlockTreeReclaimer::State::UNKNOWN || state == BlockTreeReclaimer::State::REJECTED;
 }
 
 std::unique_ptr<BlockTreeCache> makeBlockTreeCacheForTest(std::vector<GroupSetPtr>                   group_sets,

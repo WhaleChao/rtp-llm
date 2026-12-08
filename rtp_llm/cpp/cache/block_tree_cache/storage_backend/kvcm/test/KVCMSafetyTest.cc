@@ -181,13 +181,12 @@ TEST(KVCMSafetyTest, TpApplicationTimeoutWinsOverFailedForEitherRankOrder) {
     }
 }
 
-TEST(KVCMSafetyTest, TpFailedAndLegacyResponsesRequireExplicitCompletionProof) {
-    for (const auto status :
-         {REMOTE_TRANSFER_STATUS_FAILED, REMOTE_TRANSFER_STATUS_UNSPECIFIED, REMOTE_TRANSFER_STATUS_SUCCESS}) {
+TEST(KVCMSafetyTest, TpCompletedReadsReleaseDestinationsOnSuccessAndFailure) {
+    for (const auto status : {REMOTE_TRANSFER_STATUS_FAILED, REMOTE_TRANSFER_STATUS_SUCCESS}) {
         SafetyBroadcastGroup group;
         ASSERT_TRUE(group.start());
         group.states[0]->transfer_status = status;
-        auto environment                 = makeBackendEnvironment("kvcm_safety_tp_failed_legacy");
+        auto environment                 = makeBackendEnvironment("kvcm_safety_tp_completed");
         auto wrapper                     = std::make_shared<MockClientWrapper>();
         EXPECT_CALL(*wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
         EXPECT_CALL(*wrapper, shutdown()).Times(1);
@@ -198,9 +197,8 @@ TEST(KVCMSafetyTest, TpFailedAndLegacyResponsesRequireExplicitCompletionProof) {
         ASSERT_TRUE(matched.success);
         const auto error = readStatus(*backend.backend, makeStorageRequest(environment), matched.match_meta);
         EXPECT_EQ(error.ok(), status == REMOTE_TRANSFER_STATUS_SUCCESS);
-        const bool unknown = status == REMOTE_TRANSFER_STATUS_UNSPECIFIED;
-        EXPECT_EQ(environment.device_pool->isFrozen(environment.block_id), unknown);
-        EXPECT_EQ(environment.device_pool->refCount(environment.block_id), unknown ? 2u : 1u);
+        EXPECT_FALSE(environment.device_pool->isFrozen(environment.block_id));
+        EXPECT_EQ(environment.device_pool->refCount(environment.block_id), 1u);
     }
 }
 

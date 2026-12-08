@@ -146,7 +146,7 @@ snapshotRequests(const std::shared_ptr<KVCMBroadcastState>& state) {
     return state->requests;
 }
 
-class MockClientWrapper final: public kvcm::ClientWrapper {
+class MockClientWrapper: public kvcm::ClientWrapper {
 public:
     MockClientWrapper(): ClientWrapper(std::make_unique<kvcm::MockClientFactory>()) {
         ON_CALL(*this, loadKvCachesForTagWithStatus(_, _, _, _))

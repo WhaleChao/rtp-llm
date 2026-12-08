@@ -144,6 +144,9 @@ private:
     std::atomic<size_t>              submit_count_{0};
 };
 
+bool advanceFrozenTaskToDeadline(BlockTreeReclaimer& owner, const std::string& trace, std::chrono::milliseconds timeout);
+bool workerTaskIsInactive(const BlockTreeReclaimer& worker, const std::string& trace);
+
 struct RecoveryTestOptions {
     int     rank{0};
     int64_t interval_ms{0};

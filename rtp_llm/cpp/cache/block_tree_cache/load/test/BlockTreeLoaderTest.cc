@@ -1861,6 +1861,7 @@ TEST(BlockTreeLoaderTest, UnknownDiskCompletionFreezesOnlyItsTargetBeforeHostCom
     auto refs = bindTargets(*env, owner);
     ASSERT_TRUE(owner->commit());
     ASSERT_TRUE(engine->waitForBatches(2));
+    env->cache->task_pool_->waitForIdle();
     engine->completeResult(1, ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN, "disk completion unknown"), false);
     EXPECT_FALSE(owner->done());
     auto&       reclaimer    = env->cache->reclaimer();
