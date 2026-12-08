@@ -729,16 +729,19 @@ class CkptCacheReaderTest(tu.CkptTestBase):
 
             return _fn
 
-        with patch.object(cli, "lookup_shard", return_value=al_plan), patch.object(
-            cli, "release_shard_leases", return_value=None
-        ), patch.object(ckpt_rdma, "reg_mr", side_effect=fake_reg), patch.object(
+        self.assertGreaterEqual(cr._DIRECT_RDMA_THRESHOLD, 32 << 20)
+        with patch.object(cr, "_DIRECT_RDMA_THRESHOLD", 4 << 20), patch.object(
+            cli, "lookup_shard", return_value=al_plan
+        ), patch.object(cli, "release_shard_leases", return_value=None), patch.object(
+            ckpt_rdma, "reg_mr", side_effect=fake_reg
+        ), patch.object(
             ckpt_rdma, "dereg_mr", side_effect=dereg_ptrs.append
         ), patch.object(
             cli, "read_remote_range_rdma", side_effect=fake_rdma_read_from(p_al)
         ), patch.object(
             ckpt_rdma, "close_ctx", return_value=None
         ):
-            # Case A: direct 4MiB aligned RDMA writes straight into returned tensor memory.
+            # Case A: direct >=threshold aligned RDMA writes straight into returned tensor memory.
             got_big = rdr.load_tensor(p_al, "big", None)
             self.assertTrue(torch.equal(got_big, big))
             self.assertIn((10, got_big.data_ptr(), big_len, True), reg_ptrs)
@@ -753,6 +756,62 @@ class CkptCacheReaderTest(tu.CkptTestBase):
             self.assertTrue(torch.equal(got_small, small))
             self.assertEqual(len(rdr._win_cache), 0)
             rdr.close_all()
+
+    def test_parallel_open_shard_and_oversized_strided_probe(self):
+        # 1. Lock-free _open_shard allows distinct shards to open concurrently without head-of-line lock blocking.
+        pa = self.wb("open_a.safetensors", b"")
+        pb = self.wb("open_b.safetensors", b"")
+        safetensors.torch.save_file({"a": torch.arange(16, dtype=torch.float32)}, pa)
+        safetensors.torch.save_file({"b": torch.arange(16, dtype=torch.float32)}, pb)
+        cli = cs.CkptCacheClient(tu.unique_socket("par_open"), 2.0, False)
+        rdr = CachedShardSource(cli)
+        both_in = threading.Barrier(2, timeout=2.0)
+
+        def fake_lookup(path, hot_only=False, prewarm=False):
+            del hot_only, prewarm
+            both_in.wait()
+            fk, ref, pl = tu.make_remote_plan(path, "127.0.0.1", 61234)
+            del fk, ref
+            return pl
+
+        with patch.object(cli, "lookup_shard", side_effect=fake_lookup), patch.object(
+            cli, "release_shard_leases", return_value=None
+        ):
+            outs = [None, None]
+            t1 = threading.Thread(
+                target=lambda: outs.__setitem__(0, rdr._open_shard(pa))
+            )
+            t2 = threading.Thread(
+                target=lambda: outs.__setitem__(1, rdr._open_shard(pb))
+            )
+            t1.start()
+            t2.start()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+            self.assertIsNotNone(outs[0])
+            self.assertIsNotNone(outs[1])
+            rdr.close_all()
+
+        # 2. Strided 16-shard probe in should_bypass_oversized_cold exits after <=16 probes on 40 cold shards.
+        files40 = []
+        for i in range(40):
+            fp = self.wb(f"big_{i:02d}.safetensors", b"x" * 1024)
+            files40.append(fp)
+        cli2 = cs.CkptCacheClient(tu.unique_socket("strided"), 2.0, False)
+        rdr2 = CachedShardSource(cli2)
+        probes = [0]
+
+        def miss_probe(path, hot_only=False, prewarm=False):
+            del path, hot_only, prewarm
+            probes[0] += 1
+            return None
+
+        with patch.object(
+            cli2, "cluster_capacity", return_value=(16384, 16384, 2, 8192)
+        ), patch.object(cli2, "lookup_shard", side_effect=miss_probe):
+            self.assertTrue(rdr2.should_bypass_oversized_cold(files40))
+        self.assertLessEqual(probes[0], 16)
+        rdr2.close_all()
 
 
 if __name__ == "__main__":

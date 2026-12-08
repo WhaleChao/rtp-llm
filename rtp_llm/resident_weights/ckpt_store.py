@@ -37,6 +37,8 @@ _PARALLEL_FILL_THRESHOLD, _PARALLEL_FILL_STRIPE = 64 << 20, 16 << 20
 HEARTBEAT_INTERVAL_S, PEER_DEAD_TIMEOUT_S = 5.0, 15.0
 _MAX_LIVE_PEERS, _AUTH_MAX_SKEW_S, _STATS_INTERVAL_S = 1024, 60.0, 60.0
 _INV_LOG_MAX, _PREWARM_WORKERS, _PREWARM_MAX_PENDING = 4096, 4, 64
+_MAX_CONCURRENT_FILLS, _FILL_WAIT_S, _MEM_SAMPLE_TTL_S = 4, 5.0, 0.5
+_RDMA_TEMP_FALLBACK_S = 30.0
 _REDIS_PREFIX, _SEALS = "ckpt_cache:pool:", 0x000F
 _STAT_KEYS = (
     "local_hits remote_hits rdma_hits rdma_bytes cold_fills"
@@ -95,14 +97,19 @@ class CkptCacheError(RuntimeError):
     """Protocol or framing error inside ckpt_store."""
 
 
-def make_peer(pid, host, port, max_b, used_b, free_b, epoch=0, inv_ver=0, caps=()):
+def make_peer(
+    pid, host, port, max_b, used_b, free_b, epoch=0, inv_ver=0, caps=(), avail_cap=None
+):
+    mb = max(0, int(max_b))
+    ac = mb if avail_cap is None else max(0, int(avail_cap))
     return {
         "peer_id": str(pid),
         "host": str(host),
         "port": int(port),
-        "max_bytes": max(0, int(max_b)),
+        "max_bytes": mb,
         "used_bytes": max(0, int(used_b)),
         "free_bytes": max(0, int(free_b)),
+        "avail_cap": ac,
         "epoch": int(epoch),
         "inv_ver": max(0, int(inv_ver)),
         "caps": list(caps),
@@ -315,7 +322,21 @@ def select_owner(key, peers, target_free):
         pid = str(p["peer_id"])
         dig = hashlib.blake2b(f"{pid}:{key}".encode(), digest_size=8).digest()
         h64 = struct.unpack("!Q", dig)[0]
-        w = max(0.05, min(1.0, max(0, int(p["free_bytes"])) / denom))
+        if target_free <= 0:
+            w = 1.0
+        else:
+            mb = max(1, int(_opt(p, "max_bytes", 0)) or denom)
+            ac = int(_opt(p, "avail_cap", -1))
+            if ac < 0:
+                ub = max(0, int(_opt(p, "used_bytes", 0)))
+                fb = max(0, int(_opt(p, "free_bytes", 0)))
+                ac = mb if (mb > 0 and ub >= mb) else min(mb, ub + fb)
+            if ac <= 0:
+                w = 0.01
+            else:
+                cap_f = min(1.0, max(0.0, ac) / mb)
+                free_f = min(1.0, max(0, int(p["free_bytes"])) / denom)
+                w = max(0.05, cap_f * (0.5 + 0.5 * free_f))
         rank = (w / -math.log(min((h64 + 1) / 2**64, 0.9999999999999999)), h64, pid)
         if best is None or rank > best[0]:
             best = (rank, p)
@@ -485,17 +506,32 @@ def sample_host_memory(pool_used, pod_limit=0):
 class MemfdPool:
     """Thread-safe Host-RAM LRU cache backed by sealed memfds and refcounted MRs."""
 
-    def __init__(self, max_bytes, hi=0.80, lo=0.68, pod_lim=0, sample_fn=None):
+    def __init__(
+        self,
+        max_bytes,
+        hi=0.80,
+        lo=0.68,
+        pod_lim=0,
+        sample_fn=None,
+        max_concurrent_fills=_MAX_CONCURRENT_FILLS,
+        fill_wait_s=_FILL_WAIT_S,
+    ):
         self._max_bytes = max(0, int(max_bytes))
         self._high_wm = max(0.1, min(0.99, float(hi)))
         self._low_wm = max(0.05, min(self._high_wm, float(lo)))
         self._sample = sample_fn or (lambda u: sample_host_memory(u, pod_lim))
+        self._has_custom_sample = sample_fn is not None
         self._lock = threading.Lock()
         self._entries, self._rdma_mrs, self._mr_by_id = OrderedDict(), {}, {}
         self._deferred_mrs, self._inflight, self._reg_inflight = {}, {}, {}
         self._hp_ref, self._rp_ref = [None], [None]
         self._next_mr_id = 0
         self._evicted_bytes = 0
+        self._deferred_bytes = 0
+        self._inflight_bytes = 0
+        self._mem_cache = None
+        self._fill_sem = threading.Semaphore(max(1, int(max_concurrent_fills)))
+        self._fill_wait_s = max(0.05, float(fill_wait_s))
         self._inv_ver, self._inv_log = 0, deque(maxlen=_INV_LOG_MAX)
         self._tls = threading.local()
         self._used, self._stats = 0, {k: 0 for k in _STAT_KEYS.split()}
@@ -549,14 +585,39 @@ class MemfdPool:
             removed = [k for k, op in state.items() if op == "-"]
             return cur, since_ver, None, added, removed
 
+    def _sample_cached(self, used):
+        if self._has_custom_sample:
+            return self._sample(used)
+        now = time.monotonic()
+        with self._lock:
+            if self._mem_cache is not None:
+                ts, c_used, c_hu, c_hl = self._mem_cache
+                if now - ts <= _MEM_SAMPLE_TTL_S and abs(used - c_used) < (16 << 20):
+                    return c_hu, c_hl
+        hu, hl = self._sample(used)
+        with self._lock:
+            self._mem_cache = (time.monotonic(), used, hu, hl)
+        return hu, hl
+
     def budget_snapshot(self):
         with self._lock:
             cap, used = self._max_bytes, self._used
-        hu, hl = self._sample(used)
-        fc = max(0, cap - used)
+            def_b, inf_b = self._deferred_bytes, self._inflight_bytes
+        hu, hl = self._sample_cached(used + def_b)
+        fc = max(0, cap - used - def_b - inf_b)
         if hl <= 0:
             return cap, used, fc
-        return cap, used, min(fc, max(0, int(self._high_wm * hl) - hu))
+        return cap, used, min(fc, max(0, int(self._high_wm * hl) - hu - inf_b))
+
+    def reclaimable_capacity(self):
+        with self._lock:
+            cap, used = self._max_bytes, self._used
+            def_b, inf_b = self._deferred_bytes, self._inflight_bytes
+        hu, hl = self._sample_cached(used + def_b)
+        if hl <= 0:
+            return max(0, cap - def_b - inf_b)
+        non_cache = max(0, hu - used - def_b)
+        return max(0, min(cap, int(self._high_wm * hl) - non_cache) - def_b - inf_b)
 
     def dup_for_read(self, key, is_remote=True, count_hit=True):
         with self._lock:
@@ -578,10 +639,14 @@ class MemfdPool:
             return
         if rec[4] > 0:
             rec[5] = True
+            if rec[7] not in self._deferred_mrs:
+                self._deferred_bytes += int(rec[2])
             self._deferred_mrs[rec[7]] = rec
         else:
             self._mr_by_id.pop(rec[7], None)
-            self._deferred_mrs.pop(rec[7], None)
+            if rec[7] in self._deferred_mrs:
+                self._deferred_bytes = max(0, self._deferred_bytes - int(rec[2]))
+                self._deferred_mrs.pop(rec[7], None)
             garbage.append(rec)
 
     def _drop_entry_locked(self, key, ent, garbage):
@@ -610,7 +675,10 @@ class MemfdPool:
         rec[4] = max(0, rec[4] - 1)
         if rec[5] and rec[4] == 0:
             self._mr_by_id.pop(rec[7], None)
-            return self._deferred_mrs.pop(rec[7], None)
+            dead = self._deferred_mrs.pop(rec[7], None)
+            if dead is not None:
+                self._deferred_bytes = max(0, self._deferred_bytes - int(dead[2]))
+            return dead
         return None
 
     def _lease_hit_locked(self, key, ptrs):
@@ -812,6 +880,7 @@ class MemfdPool:
             self._tls.last_bypass_reason = "" if ok else st[2]
             return ok
         ok, ro_fd, garbage = False, None, []
+        sem_acq, reserved = False, 0
         t0, t_read, t_hash, reason, used_after, ev_after = (
             time.monotonic(),
             0.0,
@@ -821,15 +890,22 @@ class MemfdPool:
             ev0,
         )
         try:
-            if self._ensure_headroom(ln):
-                _FILL_TLS.last_direct = False
-                tr0 = time.monotonic()
-                ro_fd = loader_fn(path, mt, sz, off, ln)
-                t_read = time.monotonic() - tr0
-                if ro_fd is None:
-                    reason = "memfd_fill_failed"
+            sem_acq = self._fill_sem.acquire(timeout=self._fill_wait_s)
+            if not sem_acq:
+                reason = "fill_busy"
             else:
-                reason = "host_mem_high_watermark"
+                with self._lock:
+                    self._inflight_bytes += ln
+                    reserved = ln
+                if self._ensure_headroom(ln, already_reserved=True):
+                    _FILL_TLS.last_direct = False
+                    tr0 = time.monotonic()
+                    ro_fd = loader_fn(path, mt, sz, off, ln)
+                    t_read = time.monotonic() - tr0
+                    if ro_fd is None:
+                        reason = "memfd_fill_failed"
+                else:
+                    reason = "host_mem_high_watermark"
             if ro_fd is not None:
                 fk = file_key or make_file_key(os.path.realpath(path), mt, sz)
                 hp = (
@@ -853,6 +929,8 @@ class MemfdPool:
                         self._entries[key] = [ro_fd, ln, digs]
                         self._record_inv_locked("+", key)
                         self._used += ln
+                        self._inflight_bytes = max(0, self._inflight_bytes - reserved)
+                        reserved = 0
                         self._stats["cold_fills"] += 1
                         ro_fd, ok = None, True
                     else:
@@ -897,6 +975,11 @@ class MemfdPool:
                 )
             return ok
         finally:
+            if reserved > 0:
+                with self._lock:
+                    self._inflight_bytes = max(0, self._inflight_bytes - reserved)
+            if sem_acq:
+                self._fill_sem.release()
             [_destroy_mr(r) for r in garbage]
             close_fds((ro_fd,) if ro_fd is not None else ())
             with self._lock:
@@ -915,23 +998,26 @@ class MemfdPool:
             freed += ent[1]
         return freed >= target_free
 
-    def _ensure_headroom(self, needed):
+    def _ensure_headroom(self, needed, already_reserved=False):
         garbage = []
         try:
             with self._lock:
-                need = self._used + needed - self._max_bytes
+                extra = 0 if already_reserved else needed
+                need = self._used + self._inflight_bytes + extra - self._max_bytes
                 ok = needed <= self._max_bytes and self._evict_locked(need, garbage)
-                used = self._used
+                used_phy = self._used + self._deferred_bytes
+                inf_b = self._inflight_bytes + extra
             if not ok:
                 return False
             for _ in range(2):
-                hu, hl = self._sample(used)
-                if hl <= 0 or hu + needed <= int(self._high_wm * hl):
+                hu, hl = self._sample(used_phy)
+                if hl <= 0 or hu + inf_b <= int(self._high_wm * hl):
                     return True
                 with self._lock:
-                    ev = max(0, hu + needed - int(self._low_wm * hl))
+                    ev = max(0, hu + inf_b - int(self._low_wm * hl))
                     self._evict_locked(ev, garbage)
-                    used = self._used
+                    used_phy = self._used + self._deferred_bytes
+                    inf_b = self._inflight_bytes + (0 if already_reserved else needed)
             return False
         finally:
             [_destroy_mr(r) for r in garbage]
@@ -958,7 +1044,9 @@ class MemfdPool:
             dead_ids = [rid for rid, r in self._deferred_mrs.items() if r[4] <= 0]
             for rid in dead_ids:
                 self._mr_by_id.pop(rid, None)
-                garbage.append(self._deferred_mrs.pop(rid))
+                r = self._deferred_mrs.pop(rid)
+                self._deferred_bytes = max(0, self._deferred_bytes - int(r[2]))
+                garbage.append(r)
         [_destroy_mr(r) for r in garbage]
         return n
 
@@ -967,6 +1055,7 @@ class MemfdPool:
         with self._lock:
             left = list(self._deferred_mrs.values())
             self._deferred_mrs.clear()
+            self._deferred_bytes = 0
             self._mr_by_id.clear()
             hp, self._hp_ref[0] = self._hp_ref[0], None
             rp, self._rp_ref[0] = self._rp_ref[0], None
@@ -981,6 +1070,8 @@ class MemfdPool:
             d = {**self._stats, "mem_used_bytes": self._used}
             d["max_cache_bytes"] = self._max_bytes
             d["entry_count"] = len(self._entries)
+            d["deferred_bytes"] = self._deferred_bytes
+            d["inflight_bytes"] = self._inflight_bytes
             return d
 
 
@@ -1023,6 +1114,22 @@ def _parse_chunk_desc(d, fds, used):
 _close_peer = lambda p: (_qclose(p[0]), _destroy_qps([qp for _cp, qp in p[1]]))
 
 
+def _enable_keepalive(sock):
+    sd = socket.__dict__
+    try:
+        if "SO_KEEPALIVE" in sd:
+            sock.setsockopt(socket.SOL_SOCKET, sd["SO_KEEPALIVE"], 1)
+        for opt, val in (
+            ("TCP_KEEPIDLE", 15),
+            ("TCP_KEEPINTVL", 5),
+            ("TCP_KEEPCNT", 3),
+        ):
+            if opt in sd:
+                sock.setsockopt(socket.IPPROTO_TCP, sd[opt], val)
+    except OSError:
+        pass
+
+
 class CkptCacheClient:
     """Fail-open client over local UDS, optional 1-sided RDMA Read, and TCP fallback."""
 
@@ -1053,6 +1160,7 @@ class CkptCacheClient:
         self._rdma_ctxs = []
         self._rdma_peers = {}
         self._rdma_disabled = set()
+        self._rdma_temp_disabled = {}
         self._peer_cooldown = {}
         self._hp_ref = [None]
         self._tls = threading.local()
@@ -1144,7 +1252,11 @@ class CkptCacheClient:
         if not ctxs or not self._auth_token:
             return None
         with self._rdma_lock:
-            if key in self._rdma_disabled or key in self._rdma_peers:
+            if (
+                key in self._rdma_disabled
+                or time.monotonic() < _opt(self._rdma_temp_disabled, key, 0.0)
+                or key in self._rdma_peers
+            ):
                 return _opt(self._rdma_peers, key)
         created, t0 = [], time.monotonic()
         for cp, inf in ctxs:
@@ -1161,14 +1273,22 @@ class CkptCacheClient:
                 sock.close()
                 _destroy_qps(qps)
                 if _opt(rep, "status") == "FALLBACK_TCP":
+                    rsn = str(_opt(rep, "reason", ""))
                     logging.warning(
-                        "ckpt_cache RDMA peer %s:%d requested FALLBACK_TCP; using TCP",
+                        "ckpt_cache RDMA peer %s:%d requested FALLBACK_TCP (reason=%s); using TCP",
                         host,
                         port,
+                        rsn or "unknown",
                     )
                     with self._rdma_lock:
-                        self._rdma_disabled.add(key)
+                        if rsn in ("", "no_rdma"):
+                            self._rdma_disabled.add(key)
+                        else:
+                            self._rdma_temp_disabled[key] = (
+                                time.monotonic() + _RDMA_TEMP_FALLBACK_S
+                            )
                 return None
+            _enable_keepalive(sock)
             rrs = _opt(rep, "rails")
             rrs = rrs if type(rrs) is list and rrs else [rep]
             k = min(len(qps), len(rrs))
@@ -1196,10 +1316,12 @@ class CkptCacheClient:
             _destroy_qps(qps)
             return None
 
-    def _drop_rdma_peer(self, key, target, permanent=False):
+    def _drop_rdma_peer(self, key, target, permanent=False, temp_s=0.0):
         with self._rdma_lock:
             if permanent:
                 self._rdma_disabled.add(key)
+            elif temp_s > 0.0:
+                self._rdma_temp_disabled[key] = time.monotonic() + temp_s
             if target is not None and _opt(self._rdma_peers, key) is target:
                 self._rdma_peers.pop(key, None)
             else:
@@ -1474,17 +1596,24 @@ class CkptCacheClient:
             reason = str(_opt(rep, "reason", ""))
             elapsed = time.monotonic() - t0
             if status == "FALLBACK_TCP":
+                rsn = reason or "fallback_tcp"
+                perm = reason in ("", "no_rdma")
                 self._set_tls(
                     last_rdma_status="transport_err",
-                    last_bypass_reason=reason or "fallback_tcp",
+                    last_bypass_reason=rsn,
                 )
                 logging.warning(
                     "ckpt_cache RDMA_LEASE peer %s:%d requested FALLBACK_TCP (reason=%s); using TCP",
                     key[0],
                     key[1],
-                    reason or "fallback_tcp",
+                    rsn,
                 )
-                self._drop_rdma_peer(key, peer, permanent=True)
+                self._drop_rdma_peer(
+                    key,
+                    peer,
+                    permanent=perm,
+                    temp_s=0.0 if perm else _RDMA_TEMP_FALLBACK_S,
+                )
             else:
                 reason = reason or str(status or "bypass")
                 self._set_tls(last_rdma_status="bypass", last_bypass_reason=reason)
@@ -1543,7 +1672,11 @@ class CkptCacheClient:
             peer = self._get_rdma_peer(ref.host, ref.port)
             if peer is None:
                 with self._rdma_lock:
-                    disabled = key in self._rdma_disabled or not self._rdma_ctxs
+                    disabled = (
+                        key in self._rdma_disabled
+                        or time.monotonic() < _opt(self._rdma_temp_disabled, key, 0.0)
+                        or not self._rdma_ctxs
+                    )
                 self._set_tls(
                     last_rdma_status="disabled" if disabled else "transport_err"
                 )
@@ -1812,6 +1945,8 @@ class CkptCacheClient:
 
 def _hosts_match(conn_ip, peer_host):
     cip, h, loop = _norm_ip(conn_ip), _norm_ip(peer_host), {"127.0.0.1", "::1"}
+    if cip == h:
+        return True
     if h in ("localhost", "127.0.0.1", "::1"):
         pips = loop
     else:
@@ -2024,6 +2159,7 @@ class CkptCacheDaemon:
             self._epoch,
             self.pool.inventory_version,
             self._caps,
+            avail_cap=self.pool.reclaimable_capacity(),
         )
 
     def _active_ring(self, distributed):
@@ -2045,7 +2181,7 @@ class CkptCacheDaemon:
         if reuse:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(addr)
-        s.listen(128)
+        s.listen(512)
         s.settimeout(0.5)
         return s
 
@@ -2358,7 +2494,12 @@ class CkptCacheDaemon:
             if cached is not None:
                 plan.append((idx, off, ln, ckey, True, cached))
                 continue
-            owner = select_owner(ckey, ring, tf)
+            elig = [
+                p
+                for p in ring
+                if int(_opt(p, "avail_cap", _opt(p, "max_bytes", 0))) >= ln
+            ]
+            owner = select_owner(ckey, elig if elig else ring, tf)
             plan.append((idx, off, ln, ckey, False, owner))
         return plan
 
@@ -2596,7 +2737,15 @@ class CkptCacheDaemon:
         ep = int(_opt(raw_peer, "epoch", 0))
         iv = int(_opt(raw_peer, "inv_ver", 0))
         caps = tuple(str(x) for x in (_opt(raw_peer, "caps") or ()))
-        p = make_peer(*[raw_peer[k] for k in ks], ep, iv, caps)
+        ac_raw = _opt(raw_peer, "avail_cap", None)
+        if ac_raw is None:
+            mb = max(0, int(raw_peer["max_bytes"]))
+            ub = max(0, int(raw_peer["used_bytes"]))
+            fb = max(0, int(raw_peer["free_bytes"]))
+            ac = mb if (mb > 0 and ub >= mb) else min(mb, ub + fb)
+        else:
+            ac = max(0, int(ac_raw))
+        p = make_peer(*[raw_peer[k] for k in ks], ep, iv, caps, avail_cap=ac)
         p["last_seen"] = time.monotonic()
         pid = p["peer_id"]
         if pid == self.peer_id:
@@ -2675,24 +2824,31 @@ class CkptCacheDaemon:
             self._reply_tcp(conn, "ERR", error="peer_not_allowed")
             return
         need_full = self._record_peer(rp, req)
+        peer_wants_inv = (
+            ("inv" in _opt(rp, "caps", ()))
+            or ("known_epoch" in req)
+            or bool(_opt(req, "want_inv", False))
+        )
         extra = {}
-        if need_full:
-            extra["want_inv"] = True
-        k_ep = int(_opt(req, "known_epoch", -1))
-        k_v = int(_opt(req, "known_inv_ver", -1))
-        if _opt(req, "want_inv", False) or k_ep != self._epoch:
-            k_v = -1
-        cur_v, base_v, full_keys, added, removed = self.pool.inventory_diff(k_v)
-        if full_keys is not None:
-            extra["inv_ver"] = cur_v
-            extra["inv_keys"] = full_keys
-        elif added or removed:
-            extra["inv_ver"] = cur_v
-            extra["inv_base"] = base_v
-            extra["inv_added"] = added
-            extra["inv_removed"] = removed
+        if peer_wants_inv:
+            if need_full:
+                extra["want_inv"] = True
+            k_ep = int(_opt(req, "known_epoch", -1))
+            k_v = int(_opt(req, "known_inv_ver", -1))
+            if _opt(req, "want_inv", False) or k_ep != self._epoch:
+                k_v = -1
+            cur_v, base_v, full_keys, added, removed = self.pool.inventory_diff(k_v)
+            if full_keys is not None:
+                extra["inv_ver"] = cur_v
+                extra["inv_keys"] = full_keys
+            elif added or removed:
+                extra["inv_ver"] = cur_v
+                extra["inv_base"] = base_v
+                extra["inv_added"] = added
+                extra["inv_removed"] = removed
         sp = self._self_peer()
-        sp["inv_ver"] = cur_v
+        if peer_wants_inv:
+            sp["inv_ver"] = cur_v
         self._reply_tcp(conn, "OK", peer=sp, **extra)
 
     def _close_conn(self, conn):
@@ -2834,8 +2990,9 @@ class CkptCacheDaemon:
 
     def _handle_rdma_session(self, conn, init_req):
         if not self._rdma_ctxs:
-            self._reply_tcp(conn, "FALLBACK_TCP")
+            self._reply_tcp(conn, "FALLBACK_TCP", reason="no_rdma")
             return
+        _enable_keepalive(conn)
         qps, srv_hs, sess_ctxs, held = [], [], [], {}
         try:
             for (s_ptr, s_info), rr in self._match_rails(init_req):
@@ -2848,11 +3005,11 @@ class CkptCacheDaemon:
                 sess_ctxs.append(s_ptr)
         except Exception:
             _destroy_qps(qps)
-            self._reply_tcp(conn, "FALLBACK_TCP")
+            self._reply_tcp(conn, "FALLBACK_TCP", reason="qp_connect_failed")
             return
         try:
             self._reply_tcp(conn, "OK", **srv_hs[0], rails=srv_hs)
-            conn.settimeout(min(1800.0, max(300.0, DEFAULT_RPC_TIMEOUT_S * 10)))
+            conn.settimeout(min(600.0, max(120.0, DEFAULT_RPC_TIMEOUT_S * 4)))
             while not self._stop_ev.is_set():
                 try:
                     req, _ = read_tcp_header(conn)

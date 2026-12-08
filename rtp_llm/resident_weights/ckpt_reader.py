@@ -34,7 +34,7 @@ from safetensors import safe_open
 _BOUNCE_COUNT = 4
 _WIN_BYTES = 32 << 20
 _MAX_WIN_CACHE = 4
-_DIRECT_RDMA_THRESHOLD = 4 << 20
+_DIRECT_RDMA_THRESHOLD = 32 << 20
 _FB_PREAD_THRESHOLD = 4 << 20
 _FB_SPAN_BYTES = 64 << 20
 _FB_GAP_BYTES = 4 << 20
@@ -352,6 +352,7 @@ class CachedShardSource(LocalFileSource):
         oversize_ratio=0.85,
     ):
         self._client, self._lock, self._open = client, threading.Lock(), {}
+        self._open_inflight = {}
         self._win_cache, self._win_inflight = collections.OrderedDict(), {}
         self._rdma_sp_lock, self._cpu_sp = threading.Lock(), None
         self._tls = threading.local()
@@ -395,11 +396,29 @@ class CachedShardSource(LocalFileSource):
             cluster_cap = 0
         if cluster_cap <= 0:
             return False
-        model_b = self._resolve_model_bytes(file_list, model_total_bytes)
+        sized = [
+            (p, ident[2])
+            for p in file_list
+            for ident in (stat_file_identity(p),)
+            if ident is not None
+        ]
+        tot = sum(sz for _p, sz in sized)
+        model_b = max(int(model_total_bytes or 0), self._model_total_bytes, tot)
         if model_b <= int(cluster_cap * self._oversize_ratio):
             return False
-        hot_bytes = 0
-        for p in file_list:
+        if not sized:
+            return True
+        if len(sized) > 16:
+            step = len(sized) / 16.0
+            sample_idx = {int(i * step) for i in range(16)}
+            order = [sized[i] for i in sorted(sample_idx)] + [
+                sized[i] for i in range(len(sized)) if i not in sample_idx
+            ]
+        else:
+            sample_idx, order = set(range(len(sized))), sized
+        hot_bytes, rem_bytes, sample_done = 0, tot, 0
+        for p, sz in order:
+            rem_bytes -= sz
             try:
                 pl = self._client.lookup_shard(p, hot_only=True, prewarm=False)
             except TypeError:
@@ -409,6 +428,11 @@ class CachedShardSource(LocalFileSource):
                 pl.close()
                 if hot_bytes * 2 >= model_b:
                     return False
+            sample_done += 1
+            if len(sized) > 16 and sample_done == len(sample_idx) and hot_bytes == 0:
+                return True
+            if (hot_bytes + rem_bytes) * 2 < model_b:
+                return True
         return True
 
     @staticmethod
@@ -472,33 +496,81 @@ class CachedShardSource(LocalFileSource):
         _r, mt, sz = ident
         eff_hot = self._hot_only if hot_only is None else bool(hot_only)
         eff_pw = self._prewarm_on_miss if prewarm is None else bool(prewarm)
-        with self._lock:
-            cur = self._open[key] if key in self._open else None
-            if cur is not None and (cur[0].mtime_ns, cur[0].size_bytes) == (mt, sz):
-                return cur
-            if cur is not None:
-                old = self._open.pop(key)
-                self._evict_chunk_windows_locked(old)
-                _close_shard(old)
+        while True:
+            leader, st, stale_old = False, None, None
+            with self._lock:
+                cur = self._open[key] if key in self._open else None
+                if cur is not None and (cur[0].mtime_ns, cur[0].size_bytes) == (
+                    mt,
+                    sz,
+                ):
+                    return cur
+                if cur is not None:
+                    stale_old = self._open.pop(key)
+                    self._evict_chunk_windows_locked(stale_old)
+                st = self._open_inflight[key] if key in self._open_inflight else None
+                if st is None:
+                    st = [threading.Event(), None, eff_hot]
+                    self._open_inflight[key] = st
+                    leader = True
+            if stale_old is not None:
+                _close_shard(stale_old, self._client)
+            if not leader:
+                st[0].wait()
+                if st[1] is not None:
+                    return st[1]
+                if not eff_hot and st[2]:
+                    continue
+                return None
             tl0 = time.monotonic()
-            plan = self._lookup_plan(path, eff_hot, eff_pw)
-            lookup_s = time.monotonic() - tl0
-            if plan is None:
-                self._tls.lookup_s = lookup_s
-                self._tls.hdr_s = 0.0
-                return None
-            th0 = time.monotonic()
+            plan, hdr_res, lookup_s, hdr_s, entry, to_close = (
+                None,
+                None,
+                0.0,
+                0.0,
+                None,
+                [],
+            )
             try:
-                db, hdr = self._load_header(plan)
-            except Exception:
+                plan = self._lookup_plan(path, eff_hot, eff_pw)
+                lookup_s = time.monotonic() - tl0
+                if plan is not None:
+                    th0 = time.monotonic()
+                    try:
+                        db, hdr = self._load_header(plan)
+                        hdr_res = (db, hdr)
+                    except Exception:
+                        plan.close()
+                        plan = None
+                    hdr_s = time.monotonic() - th0
+                if plan is not None and hdr_res is not None:
+                    new_ent = [plan, hdr_res[0], hdr_res[1], {}]
+                    with self._lock:
+                        cur = self._open[key] if key in self._open else None
+                        if cur is not None and (
+                            cur[0].mtime_ns,
+                            cur[0].size_bytes,
+                        ) == (mt, sz):
+                            to_close.append(new_ent)
+                            entry = cur
+                        else:
+                            if cur is not None:
+                                stale = self._open.pop(key)
+                                self._evict_chunk_windows_locked(stale)
+                                to_close.append(stale)
+                            self._open[key] = new_ent
+                            entry = new_ent
                 self._tls.lookup_s = lookup_s
-                self._tls.hdr_s = time.monotonic() - th0
-                plan.close()
-                return None
-            self._tls.lookup_s = lookup_s
-            self._tls.hdr_s = time.monotonic() - th0
-            self._open[key] = [plan, db, hdr, {}]
-            return self._open[key]
+                self._tls.hdr_s = hdr_s
+                return entry
+            finally:
+                with self._lock:
+                    if key in self._open_inflight and self._open_inflight[key] is st:
+                        self._open_inflight.pop(key, None)
+                    st[1] = entry
+                    st[0].set()
+                for dead in to_close:
+                    _close_shard(dead, self._client)
 
     @staticmethod
     def _load_header(plan):
@@ -639,8 +711,10 @@ class CachedShardSource(LocalFileSource):
         ptr, mrs, lks = seg_dst.data_ptr(), [], {}
         if not ptr:
             return False
+        nb = max(1, (take + DIGEST_BLOCK_BYTES - 1) // DIGEST_BLOCK_BYTES)
+        use_ptrs = rdma_ptrs[: min(len(rdma_ptrs), nb)]
         try:
-            for cp in rdma_ptrs:
+            for cp in use_ptrs:
                 mp, lk, _rk, _e = ckpt_rdma.reg_mr(cp, ptr, take, lw=True)
                 if not mp:
                     return False

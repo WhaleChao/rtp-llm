@@ -1458,6 +1458,176 @@ class DistributedClusterTest(tu.CkptTestBase):
             self.assertIsNotNone(pl_a2)
             self.assertIsNotNone(pl_c)
         self.assertEqual(d_hw.pool.stats()["evictions"], 0)
+        hcli.close()
+
+    def test_fill_semaphore_inflight_deferred_smooth_weights_and_transient_rdma(self):
+        # 1. _fill_sem caps concurrent fills + tracks _inflight_bytes / _deferred_bytes.
+        pool = cs.MemfdPool(4096, max_concurrent_fills=1, fill_wait_s=0.1)
+        p1 = self.wb("s1.safetensors", b"1" * 1024)
+        p2 = self.wb("s2.safetensors", b"2" * 1024)
+        id1 = cs.stat_file_identity(p1)
+        id2 = cs.stat_file_identity(p2)
+        entered, release = threading.Event(), threading.Event()
+        seen_snap = []
+
+        def slow_loader(path, mt, sz, off, ln):
+            seen_snap.append(
+                (pool.stats()["inflight_bytes"], pool.budget_snapshot()[2])
+            )
+            entered.set()
+            release.wait(2.0)
+            return cs.create_sealed_memfd_from_file(path, mt, sz, off, ln)
+
+        res1 = []
+        t1 = threading.Thread(
+            target=lambda: res1.append(
+                pool.fill_from_file("k1:0", *id1, 0, 1024, loader_fn=slow_loader)
+            )
+        )
+        t1.start()
+        self.assertTrue(entered.wait(2.0))
+        self.assertEqual(seen_snap[0], (1024, 3072))
+        self.assertEqual(pool.reclaimable_capacity(), 3072)
+        # Second fill times out cleanly on busy _fill_sem with fast fill_busy bypass.
+        self.assertFalse(pool.fill_from_file("k2:0", *id2, 0, 1024))
+        self.assertEqual(pool.last_bypass_reason(), "fill_busy")
+        release.set()
+        t1.join(timeout=2.0)
+        self.assertEqual(res1, [True])
+        self.assertEqual(pool.stats()["inflight_bytes"], 0)
+        self.assertEqual(pool.stats()["deferred_bytes"], 0)
+        pool.close()
+
+        # 2. Smooth select_owner (empty vs full-cache peer <= 2:1) & avail_cap routing exclusion.
+        p_empty = cs.make_peer(
+            "10.0.0.1:1", "10.0.0.1", 1, 100 << 20, 0, 100 << 20, avail_cap=100 << 20
+        )
+        p_full = cs.make_peer(
+            "10.0.0.2:1", "10.0.0.2", 1, 100 << 20, 100 << 20, 0, avail_cap=100 << 20
+        )
+        p_host_pressured = cs.make_peer(
+            "10.0.0.3:1", "10.0.0.3", 1, 100 << 20, 0, 0, avail_cap=0
+        )
+        tf = 25 << 20
+        cnt_e = sum(
+            1
+            for i in range(400)
+            if cs.select_owner(f"k-{i}", [p_empty, p_full], tf)["peer_id"]
+            == p_empty["peer_id"]
+        )
+        # Empty gets ~2x full (not 20x), and host-pressured avail_cap=0 gets ~1% fallback weight.
+        self.assertLess(cnt_e, 330)
+        self.assertGreater(cnt_e, 200)
+        cnt_p = sum(
+            1
+            for i in range(200)
+            if cs.select_owner(f"k-{i}", [p_empty, p_host_pressured], tf)["peer_id"]
+            == p_host_pressured["peer_id"]
+        )
+        self.assertLess(cnt_p, 15)
+
+        d_rt = tu.make_daemon(
+            tu.unique_socket("rt"), max_cache_bytes=16 << 20, auth_token="t"
+        )
+        d_rt._advertise_host, d_rt.bound_port, d_rt.peer_id = (
+            "127.0.0.1",
+            61234,
+            "127.0.0.1:61234",
+        )
+        ring = [
+            cs.make_peer(
+                "127.0.0.1:61234",
+                "127.0.0.1",
+                61234,
+                16 << 20,
+                16 << 20,
+                0,
+                avail_cap=0,
+            ),
+            cs.make_peer(
+                "127.0.0.2:61234",
+                "127.0.0.2",
+                61234,
+                16 << 20,
+                0,
+                16 << 20,
+                avail_cap=16 << 20,
+            ),
+        ]
+        for i in range(16):
+            plan_i = d_rt._route_layout(f"fk{i}", 1 << 20, ring, allow_subchunk=False)
+            self.assertEqual(plan_i[0][5]["peer_id"], "127.0.0.2:61234")
+        d_rt.stop()
+
+        # 3. Transient FALLBACK_TCP (rdma_session_limit) cools down instead of permanently disabling RDMA;
+        #    reason='no_rdma' still disables permanently.
+        cli = cs.CkptCacheClient(tu.unique_socket("fb_t"), 2.0, True, auth_token="tok")
+        cli._rdma_init = True
+        cli._rdma_ctxs = [(10, None)]
+        fake_sock = type("S", (), {"close": lambda self: None})()
+        with patch.object(
+            ckpt_rdma, "qp_create", return_value=(1, {"dev": "d"})
+        ), patch.object(ckpt_rdma, "qp_destroy", return_value=None):
+            with patch.object(
+                cli,
+                "_rpc",
+                return_value=(
+                    fake_sock,
+                    {"status": "FALLBACK_TCP", "reason": "rdma_session_limit"},
+                    0,
+                ),
+            ):
+                self.assertIsNone(cli._get_rdma_peer("127.0.0.2", 61234))
+            self.assertNotIn(("127.0.0.2", 61234), cli._rdma_disabled)
+            self.assertIn(("127.0.0.2", 61234), cli._rdma_temp_disabled)
+            with patch.object(
+                cli,
+                "_rpc",
+                return_value=(
+                    fake_sock,
+                    {"status": "FALLBACK_TCP", "reason": "no_rdma"},
+                    0,
+                ),
+            ):
+                self.assertIsNone(cli._get_rdma_peer("127.0.0.3", 61234))
+            self.assertIn(("127.0.0.3", 61234), cli._rdma_disabled)
+        cli.close()
+
+        # 4. Old peer heartbeat without 'inv' cap / 'known_epoch' receives no inv_keys bloat.
+        d_hb = tu.make_daemon(
+            tu.unique_socket("hb_o"), max_cache_bytes=4 << 20, auth_token="tok"
+        )
+        try:
+            d_hb.start()
+            self.daemons.append(d_hb)
+            self.assertTrue(d_hb.pool.fill_from_file("k:0", *id1, 0, 1024))
+            with d_hb._peers_lock:
+                d_hb._static_peers = [("127.0.0.1", 61999)]
+            rep = cs._tcp_rpc(
+                "127.0.0.1",
+                d_hb.bound_port,
+                {
+                    "op": "HEARTBEAT",
+                    "peer": {
+                        "peer_id": "127.0.0.1:61999",
+                        "host": "127.0.0.1",
+                        "port": 61999,
+                        "max_bytes": 1000,
+                        "used_bytes": 0,
+                        "free_bytes": 1000,
+                    },
+                },
+                1.0,
+                1.0,
+                token="tok",
+            )
+            self.assertEqual(rep["status"], "OK")
+            self.assertNotIn("inv_keys", rep)
+            self.assertIn("avail_cap", rep["peer"])
+        finally:
+            if d_hb in self.daemons:
+                self.daemons.remove(d_hb)
+                d_hb.stop()
 
 
 if __name__ == "__main__":
