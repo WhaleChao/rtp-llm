@@ -733,6 +733,13 @@ class GrammarValidator:
                     continue
 
                 if not conn.poll(self._compile_timeout_s):
+                    # A partial thread-pool startup in xgrammar 0.2.9 can hang at
+                    # RLIMIT_AS. Inspect the worker before retiring its process.
+                    if self._sandbox_address_space_exhausted(proc.pid):
+                        retire_owned()
+                        raise GrammarCheckOverloaded(
+                            "sandbox grammar compiler exhausted its address space"
+                        )
                     logger.warning(
                         _with_request_id(
                             f"GrammarValidator: sandbox compile timed out after {self._compile_timeout_s:g}s; retiring the worker"
@@ -1022,17 +1029,10 @@ class GrammarValidator:
         A bad-case compile may SIGSEGV this process. The parent always treats process
         death as transient infrastructure failure and never caches it as a rejection.
         """
-        if self._worker_memory_limit_bytes > 0:
-            # RLIMIT_AS is absolute, so add the configured headroom to the spawned
-            # worker's initialized Python/xgrammar/compiler address-space baseline.
-            try:
-                cap = self._current_vsz_bytes() + self._worker_memory_limit_bytes
-                resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
-            except Exception as e:
-                logger.warning(
-                    f"GrammarValidator: failed to set sandbox worker memory limit ({e}); continuing without this cap"
-                )
         backend_ready = self._backend is not None
+        # A deliberately small inherited or configured limit may still fit the request.
+        # Only preempt compilation when a worker has lost headroom since it became ready.
+        had_headroom_at_start = not self._sandbox_address_space_exhausted()
         try:
             conn.send(("__ready__", backend_ready))
         except (EOFError, OSError):
@@ -1057,10 +1057,21 @@ class GrammarValidator:
             except (OSError, ValueError):
                 pass
             try:
+                if had_headroom_at_start and self._sandbox_address_space_exhausted():
+                    raise MemoryError("sandbox worker address space exhausted")
                 self._compile(kind, spec_str)
                 status = _WorkerStatus.VALID
             except Exception as e:
                 status, exit_after_reply, compile_error = _compile_exception_reply(e)
+                if not exit_after_reply and self._sandbox_address_space_exhausted():
+                    # This worker is at its RLIMIT_AS cap: every later compile of any
+                    # grammar fails the same way, so retire it instead of returning a
+                    # verdict that would keep a spent worker in the pool.
+                    status = _WorkerStatus.OVERLOADED
+                    exit_after_reply = True
+                    compile_error = (
+                        f"{compile_error} (sandbox worker address space exhausted)"
+                    )
             try:
                 conn.send((status, exit_after_reply, compile_error))
             except (EOFError, OSError):
@@ -1071,10 +1082,53 @@ class GrammarValidator:
     # -- helpers ------------------------------------------------------------ #
 
     @staticmethod
-    def _current_vsz_bytes() -> int:
-        """Return this process's current virtual address space (VmSize)."""
-        with open("/proc/self/statm") as f:
+    def _current_vsz_bytes(pid: int = 0) -> int:
+        """Return the current virtual address space (VmSize) of a worker."""
+        with open(f"/proc/{pid or 'self'}/statm") as f:
             return int(f.read().split()[0]) * resource.getpagesize()
+
+    @staticmethod
+    def _address_space_soft_limit(pid: int = 0) -> int:
+        """Read RLIMIT_AS in bytes, or RLIM_INFINITY. A zero PID means self."""
+        if pid == 0:
+            return resource.getrlimit(resource.RLIMIT_AS)[0]
+
+        label = "Max address space"
+        with open(f"/proc/{pid}/limits") as limits:
+            for line in limits:
+                if line.startswith(label):
+                    soft = line[len(label) :].split()[0]
+                    return resource.RLIM_INFINITY if soft == "unlimited" else int(soft)
+        raise ValueError(f"Missing {label} in /proc/{pid}/limits")
+
+    @classmethod
+    def _set_worker_memory_limit(cls, headroom_bytes: int) -> None:
+        """Cap this initialized worker without relaxing an inherited address-space limit."""
+        if headroom_bytes > 0:
+            cap = cls._current_vsz_bytes() + headroom_bytes
+            inherited = cls._address_space_soft_limit()
+            if inherited != resource.RLIM_INFINITY:
+                cap = min(cap, inherited)
+            resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+
+    # A worker this close to its RLIMIT_AS cap cannot complete a meaningful compile,
+    # and stays unusable for every later grammar, so it must be replaced rather than
+    # kept in the pool.
+    _ADDRESS_SPACE_RETIRE_MARGIN_BYTES = 64 * 1024 * 1024
+
+    def _sandbox_address_space_exhausted(self, pid: int = 0) -> bool:
+        """Return whether this worker is close enough to its RLIMIT_AS cap to be spent."""
+        try:
+            soft = self._address_space_soft_limit(pid)
+            if soft == resource.RLIM_INFINITY:
+                return False
+            return (
+                self._current_vsz_bytes(pid) + self._ADDRESS_SPACE_RETIRE_MARGIN_BYTES
+                >= soft
+            )
+        except (OSError, ValueError, IndexError, MemoryError):
+            # A worker may exit during inspection or lack memory for the probe itself.
+            return False
 
     @staticmethod
     @functools.lru_cache(maxsize=1)
@@ -1261,7 +1315,7 @@ def _spawned_sandbox_worker(
         validator._initialize_compiler(
             tokenizer_info_json, grammar_config, admission_config
         )
-        validator._worker_memory_limit_bytes = worker_memory_limit_bytes
+        validator._set_worker_memory_limit(worker_memory_limit_bytes)
         validator._worker_fault_file = fault_file
     except BaseException as e:
         try:
