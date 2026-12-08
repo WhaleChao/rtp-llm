@@ -183,7 +183,256 @@ class ProtocolPoolAndRdmaTest(tu.CkptTestBase):
             self.assertEqual(pool._rdma_mrs["k1"][4], 1)
             pool.release_rdma_lease("k1", l3[3])
             self.assertEqual(pool._rdma_mrs["k1"][4], 0)
+            pool.release_rdma_lease("other", l3[3])
+            pool.release_rdma_lease("k1", -1)
+            l4 = pool.acquire_rdma_lease("k1", 77)
+            self.assertEqual(l4[3], l3[3])
+            pool.release_rdma_lease("k1", l4[3])
+            pool._deferred_mrs[9999] = [-1, 0, 0, {}, 0, True, False, 9999, "k1"]
+            pool._mr_by_id[9999] = pool._deferred_mrs[9999]
+            pool.clear()
+            self.assertEqual((pool._deferred_mrs, pool._mr_by_id), ({}, {}))
             pool.close()
+
+    def test_rdma_session_deferred_mr_stale_release_and_leak_free(self):
+        tok = "rdma_sess_tok"
+        files = [self.wb(f"f{i}.safetensors", bytes([65 + i]) * 1024) for i in range(3)]
+        ids = [cs.stat_file_identity(p) for p in files]
+        fks = [cs.make_file_key(*ident) for ident in ids]
+        cks = [f"{fk}:0" for fk in fks]
+        sinfo = ckpt_rdma.RdmaInfo()
+        sinfo.dev_name = b"mlx5_0"
+        sinfo.gid = (ctypes.c_uint8 * 16)(*([1] * 16))
+        lk, next_addr, next_mr = threading.Lock(), 0x10000, 1000
+        mmaps, unmaps, regs, deregs = [], [], [], []
+        live_fds, counts = set(), [0, 0]
+        orig_open, orig_dup = os.open, os.dup
+        orig_memfd, orig_close_fds = cs._MEMFD, cs.close_fds
+
+        def tracked_open(path, flags, *a, **kw):
+            fd = orig_open(path, flags, *a, **kw)
+            if type(path) is str and path.startswith((self.tmpdir, "/proc/self/fd/")):
+                with lk:
+                    live_fds.add(fd)
+                    counts[0] += 1
+            return fd
+
+        def tracked_dup(fd):
+            nfd = orig_dup(fd)
+            with lk:
+                live_fds.add(nfd)
+                counts[0] += 1
+            return nfd
+
+        def tracked_memfd(name, flags):
+            fd = orig_memfd(name, flags)
+            if fd >= 0:
+                with lk:
+                    live_fds.add(fd)
+                    counts[0] += 1
+            return fd
+
+        def tracked_close_fds(fds):
+            fl = [fd for fd in fds if fd >= 0]
+            with lk:
+                for fd in fl:
+                    if fd in live_fds:
+                        live_fds.remove(fd)
+                        counts[1] += 1
+            orig_close_fds(fl)
+
+        def fake_mmap(_fd, ln):
+            nonlocal next_addr
+            with lk:
+                addr = next_addr
+                next_addr += 0x1000
+                mmaps.append((addr, ln))
+            return addr
+
+        def fake_munmap(addr, ln):
+            with lk:
+                unmaps.append((addr, ln))
+
+        def fake_reg(cp, *_a, **_k):
+            nonlocal next_mr
+            with lk:
+                mp = next_mr
+                next_mr += 1
+                regs.append(mp)
+            return mp, 11, 700 + cp, 0
+
+        def fake_dereg(mp):
+            with lk:
+                deregs.append(mp)
+
+        nop = lambda *_: None
+        pm = dict(
+            open_ctxs=lambda *_a, **_k: [(100, sinfo)],
+            close_ctx=nop,
+            rail_key=lambda _inf: "eth0",
+            qp_create=lambda cp, inf: (
+                9000 + cp,
+                {
+                    "qpn": cp,
+                    "psn": 1,
+                    "lid": 0,
+                    "gid": inf.gid_hex,
+                    "mtu": 3,
+                    "dev": "eth0",
+                },
+            ),
+            qp_connect=nop,
+            qp_destroy=nop,
+            mmap_ro=fake_mmap,
+            munmap=fake_munmap,
+            reg_mr=fake_reg,
+            dereg_mr=fake_dereg,
+        )
+        with (
+            patch.multiple(ckpt_rdma, **pm),
+            patch.object(os, "open", tracked_open),
+            patch.object(os, "dup", tracked_dup),
+            patch.object(cs, "_MEMFD", tracked_memfd),
+            patch.object(cs, "close_fds", tracked_close_fds),
+        ):
+            srv = tu.make_daemon(
+                tu.unique_socket("rsess"),
+                auth_token=tok,
+                allowed_roots=(self.tmpdir,),
+                transport="rdma",
+                max_cache_bytes=2048,
+            )
+            srv.start()
+            self.daemons.append(srv)
+            try:
+                with socket.create_connection(("127.0.0.1", srv.bound_port), 2.0) as s:
+
+                    def rpc(req):
+                        cs.write_tcp_frame(s, req, token=tok)
+                        return cs.read_tcp_frame(s, token=tok)[0]
+
+                    hs = rpc(
+                        {
+                            "op": "RDMA_CONNECT",
+                            "qpn": 1,
+                            "psn": 1,
+                            "lid": 0,
+                            "gid": "00" * 16,
+                            "mtu": 3,
+                            "dev": "eth0",
+                        }
+                    )
+                    self.assertEqual(hs["status"], "OK")
+                    r1 = rpc(
+                        {
+                            "op": "RDMA_LEASE",
+                            "path": files[0],
+                            "file_key": fks[0],
+                            "chunk_index": 0,
+                        }
+                    )
+                    self.assertEqual((r1["status"], r1["chunk_key"]), ("OK", cks[0]))
+                    l1 = r1["lease_id"]
+                    self.assertGreater(l1, 0)
+                    self.assertEqual(srv.pool._rdma_mrs[cks[0]][4], 1)
+
+                    self.assertTrue(
+                        srv.pool.fill_from_file(
+                            cks[1], *ids[1], 0, 1024, file_key=fks[1]
+                        )
+                    )
+                    self.assertTrue(
+                        srv.pool.fill_from_file(
+                            cks[2], *ids[2], 0, 1024, file_key=fks[2]
+                        )
+                    )
+                    self.assertNotIn(cks[0], srv.pool._rdma_mrs)
+                    self.assertEqual(list(srv.pool._deferred_mrs), [l1])
+                    self.assertEqual(len(unmaps), 0)
+
+                    self.assertTrue(
+                        srv.pool.fill_from_file(
+                            cks[0], *ids[0], 0, 1024, file_key=fks[0]
+                        )
+                    )
+                    r2 = rpc(
+                        {
+                            "op": "RDMA_LEASE",
+                            "path": files[0],
+                            "file_key": fks[0],
+                            "chunk_index": 0,
+                        }
+                    )
+                    self.assertEqual(r2["status"], "OK")
+                    l2 = r2["lease_id"]
+                    self.assertNotEqual(l1, l2)
+                    self.assertEqual(list(srv.pool._deferred_mrs), [l1])
+                    self.assertEqual(set(srv.pool._mr_by_id), {l1, l2})
+
+                    rel1 = rpc(
+                        {"op": "RDMA_RELEASE", "chunk_key": cks[0], "lease_id": l1}
+                    )
+                    self.assertEqual(rel1["status"], "OK")
+                    self.assertEqual(srv.pool._deferred_mrs, {})
+                    self.assertEqual(set(srv.pool._mr_by_id), {l2})
+                    self.assertEqual(srv.pool._rdma_mrs[cks[0]][4], 1)
+                    self.assertEqual((len(unmaps), len(deregs)), (1, 1))
+
+                    stale = rpc(
+                        {"op": "RDMA_RELEASE", "chunk_key": cks[0], "lease_id": l1}
+                    )
+                    self.assertEqual(stale["status"], "OK")
+                    self.assertEqual(srv.pool._rdma_mrs[cks[0]][4], 1)
+                    self.assertEqual((len(unmaps), len(deregs)), (1, 1))
+
+                    xkey = rpc(
+                        {"op": "RDMA_RELEASE", "chunk_key": cks[1], "lease_id": l2}
+                    )
+                    self.assertEqual(xkey["status"], "OK")
+                    self.assertEqual(srv.pool._rdma_mrs[cks[0]][4], 1)
+
+                    rel2 = rpc(
+                        {"op": "RDMA_RELEASE", "chunk_key": cks[0], "lease_id": l2}
+                    )
+                    self.assertEqual(rel2["status"], "OK")
+                    self.assertEqual(srv.pool._rdma_mrs[cks[0]][4], 0)
+                    srv.pool.clear()
+                    self.assertEqual(
+                        (
+                            srv.pool._deferred_mrs,
+                            srv.pool._mr_by_id,
+                            srv.pool._rdma_mrs,
+                        ),
+                        ({}, {}, {}),
+                    )
+
+                    r3 = rpc(
+                        {
+                            "op": "RDMA_LEASE",
+                            "path": files[0],
+                            "file_key": fks[0],
+                            "chunk_index": 0,
+                        }
+                    )
+                    l3 = r3["lease_id"]
+                    srv.pool.clear()
+                    self.assertEqual(list(srv.pool._deferred_mrs), [l3])
+                    leg = rpc({"op": "RDMA_RELEASE", "chunk_key": cks[0]})
+                    self.assertEqual(leg["status"], "OK")
+                    self.assertEqual(
+                        (srv.pool._deferred_mrs, srv.pool._mr_by_id), ({}, {})
+                    )
+            finally:
+                srv.stop()
+                self.daemons.remove(srv)
+            self.assertEqual(
+                (srv.pool._deferred_mrs, srv.pool._mr_by_id, srv.pool._rdma_mrs),
+                ({}, {}, {}),
+            )
+            self.assertEqual(sorted(mmaps), sorted(unmaps))
+            self.assertEqual(sorted(regs), sorted(deregs))
+            self.assertGreater(counts[0], 0)
+            self.assertEqual((counts[0], live_fds), (counts[1], set()))
 
     def test_multi_nic_4rail_striping_and_legacy_1rail_fallback(self):
         sz, calls = 4 << 20, []

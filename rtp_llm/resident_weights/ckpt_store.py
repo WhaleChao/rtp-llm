@@ -111,8 +111,9 @@ class ShardPlan:
 def _destroy_mr(rec):
     [ckpt_rdma.dereg_mr(mp) for mp, _ in rec[3].values()]
     rec[3].clear()
-    ckpt_rdma.munmap(rec[1], rec[2])
-    rec[1] = 0
+    if rec[1]:
+        ckpt_rdma.munmap(rec[1], rec[2])
+        rec[1] = 0
     close_fds((rec[0],))
     rec[0] = -1
 
@@ -358,17 +359,21 @@ class MemfdPool:
             ent = _opt(self._entries, key)
             return (DIGEST_BLOCK_BYTES, ent[2], int(ent[1])) if ent else None
 
+    def _retire_mr_locked(self, rec, garbage):
+        if rec is None:
+            return
+        if rec[4] > 0:
+            rec[5] = True
+            self._deferred_mrs[rec[7]] = rec
+        else:
+            self._mr_by_id.pop(rec[7], None)
+            self._deferred_mrs.pop(rec[7], None)
+            garbage.append(rec)
+
     def _drop_entry_locked(self, key, ent, garbage):
         self._used -= ent[1]
         close_fds((ent[0],))
-        rec = self._rdma_mrs.pop(key, None)
-        if rec is not None:
-            if rec[4] > 0:
-                rec[5] = True
-                self._deferred_mrs[rec[7]] = rec
-            else:
-                self._mr_by_id.pop(rec[7], None)
-                garbage.append(rec)
+        self._retire_mr_locked(self._rdma_mrs.pop(key, None), garbage)
 
     def _unpin_locked(self, rec):
         rec[4] = max(0, rec[4] - 1)
@@ -420,7 +425,7 @@ class MemfdPool:
             hit = self._lease_hit_locked(key, ptrs)
             if hit is not None or key not in self._entries:
                 return hit
-        dup_fd, own_addr, ln, new_mrs, pinned = -1, 0, 0, {}, None
+        dup_fd, own_addr, ln, new_mrs, pinned, stale_mrs = -1, 0, 0, {}, None, []
         try:
             with self._reg_lock:
                 with self._lock:
@@ -447,15 +452,16 @@ class MemfdPool:
                     logging.warning("RDMA reg_mr fail %s len=%d err=%d", key, ln, err)
                     return None
                 with self._lock:
-                    if key not in self._entries:
+                    if _opt(self._entries, key) is not ent:
                         return None
                     if pinned is not None:
                         if _opt(self._rdma_mrs, key) is not pinned:
                             return None
                         pinned[3].update(new_mrs)
-                        pinned[4] -= 1
+                        pinned[4] = max(0, pinned[4] - 1)
                         pinned = None
                     else:
+                        self._retire_mr_locked(self._rdma_mrs.pop(key, None), stale_mrs)
                         self._next_mr_id += 1
                         rid = self._next_mr_id
                         rec = [dup_fd, own_addr, ln, new_mrs, 0, False, is_rw, rid, key]
@@ -470,6 +476,7 @@ class MemfdPool:
                     dead = self._unpin_locked(pinned)
                 if dead is not None:
                     _destroy_mr(dead)
+            [_destroy_mr(r) for r in stale_mrs]
             [ckpt_rdma.dereg_mr(m) for m, _ in new_mrs.values()]
             if own_addr:
                 ckpt_rdma.munmap(own_addr, ln)
@@ -478,7 +485,9 @@ class MemfdPool:
     def release_rdma_lease(self, key, lease_id=0):
         with self._lock:
             if lease_id:
-                rec = _opt(self._mr_by_id, lease_id)
+                rec = _opt(self._mr_by_id, lease_id) if lease_id > 0 else None
+                if rec is not None and rec[8] != key:
+                    rec = None
             else:
                 rec = next(
                     (r for r in self._deferred_mrs.values() if r[8] == key),
@@ -601,6 +610,12 @@ class MemfdPool:
                 self._drop_entry_locked(k, ent, garbage)
             self._entries.clear()
             self._used = 0
+            for k in list(self._rdma_mrs):
+                self._retire_mr_locked(self._rdma_mrs.pop(k), garbage)
+            dead_ids = [rid for rid, r in self._deferred_mrs.items() if r[4] <= 0]
+            for rid in dead_ids:
+                self._mr_by_id.pop(rid, None)
+                garbage.append(self._deferred_mrs.pop(rid))
         [_destroy_mr(r) for r in garbage]
         return n
 
@@ -1618,14 +1633,17 @@ class CkptCacheDaemon:
                 elif op == "RDMA_RELEASE":
                     ckey, lid = str(req["chunk_key"]), int(_opt(req, "lease_id", 0))
                     ids = _opt(held, ckey)
+                    rel_id = None
                     if ids:
-                        if lid and lid in ids:
+                        if lid == 0:
+                            rel_id = ids.pop(0)
+                        elif lid > 0 and lid in ids:
                             ids.remove(lid)
-                        else:
-                            lid = ids.pop(0)
+                            rel_id = lid
                         if not ids:
                             held.pop(ckey, None)
-                        self.pool.release_rdma_lease(ckey, lid)
+                    if rel_id is not None:
+                        self.pool.release_rdma_lease(ckey, rel_id)
                     self._reply_tcp(conn, "OK")
                 else:
                     self._reply_tcp(conn, "ERR", error=f"unknown op: {op}")
