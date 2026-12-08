@@ -29,6 +29,9 @@ _HDR = struct.Struct("!4sI")
 DEFAULT_SOCKET, DEFAULT_PORT = "rtp_llm_ckpt_cache", 61234
 DIGEST_BLOCK_BYTES, MAX_HEADER_BYTES = 1 << 20, 16 << 20
 CONNECT_TIMEOUT_S, DEFAULT_RPC_TIMEOUT_S, UNAVAILABLE_COOLDOWN_S = 0.1, 60.0, 60.0
+PEER_TIMEOUT_COOLDOWN_S, PEER_TIMEOUT_MAX_COOLDOWN_S = 180.0, 600.0
+PEER_PROBE_TIMEOUT_S, LOCAL_LOOKUP_FAST_TIMEOUT_S = 15.0, 10.0
+_PARALLEL_FILL_THRESHOLD, _PARALLEL_FILL_STRIPE = 64 << 20, 16 << 20
 HEARTBEAT_INTERVAL_S, PEER_DEAD_TIMEOUT_S = 5.0, 15.0
 _MAX_LIVE_PEERS, _AUTH_MAX_SKEW_S, _STATS_INTERVAL_S = 1024, 60.0, 60.0
 _REDIS_PREFIX, _SEALS = "ckpt_cache:pool:", 0x000F
@@ -261,6 +264,34 @@ def select_owner(key, peers, target_free):
     return best[1] if best is not None else None
 
 
+def _fill_memfd_parallel(sfd, wfd, path, off, length):
+    mm = mmap.mmap(wfd, length, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    mv = memoryview(mm)
+    try:
+        stripes = [
+            (pos, min(_PARALLEL_FILL_STRIPE, length - pos))
+            for pos in range(0, length, _PARALLEL_FILL_STRIPE)
+        ]
+        workers = min(8, max(2, len(stripes)))
+
+        def _copy_stripe(item):
+            pos, slen = item
+            cur = 0
+            while cur < slen:
+                chunk = os.pread(sfd, slen - cur, off + pos + cur)
+                if not chunk:
+                    raise EOFError(f"unexpected EOF in {path}")
+                end = cur + len(chunk)
+                mv[pos + cur : pos + end] = chunk
+                cur = end
+
+        with ThreadPoolExecutor(workers, thread_name_prefix="ckpt_fill") as ex:
+            list(ex.map(_copy_stripe, stripes))
+    finally:
+        mv.release()
+        mm.close()
+
+
 def create_sealed_memfd_from_file(path, mt, sz, off, length):
     if off < 0 or length < 0 or off + length > sz:
         return None
@@ -274,17 +305,20 @@ def create_sealed_memfd_from_file(path, mt, sz, off, length):
         if wfd < 0:
             raise OSError(ctypes.get_errno(), "memfd_create")
         os.ftruncate(wfd, length)
-        os.lseek(sfd, off, os.SEEK_SET)
-        rem = length
-        while rem > 0:
-            buf = os.read(sfd, min(8 << 20, rem))
-            if not buf:
-                raise EOFError(f"unexpected EOF in {path}")
-            with memoryview(buf) as mv:
-                pos = 0
-                while pos < len(mv):
-                    pos += os.write(wfd, mv[pos:])
-            rem -= len(buf)
+        if length >= _PARALLEL_FILL_THRESHOLD and "pread" in os.__dict__:
+            _fill_memfd_parallel(sfd, wfd, path, off, length)
+        else:
+            os.lseek(sfd, off, os.SEEK_SET)
+            rem = length
+            while rem > 0:
+                buf = os.read(sfd, min(8 << 20, rem))
+                if not buf:
+                    raise EOFError(f"unexpected EOF in {path}")
+                with memoryview(buf) as mv:
+                    pos = 0
+                    while pos < len(mv):
+                        pos += os.write(wfd, mv[pos:])
+                rem -= len(buf)
         if _FADVISE_OK and length > 0:
             try:
                 os.posix_fadvise(sfd, off, length, os.POSIX_FADV_DONTNEED)
@@ -296,7 +330,7 @@ def create_sealed_memfd_from_file(path, mt, sz, off, length):
         rfd = os.open(f"/proc/self/fd/{wfd}", os.O_RDONLY | os.O_CLOEXEC)
         ret, rfd = rfd, -1
         return ret
-    except OSError as exc:
+    except (OSError, EOFError) as exc:
         logging.warning("ckpt_store fill failed for %s: %s", path, exc)
         return None
     finally:
@@ -330,10 +364,18 @@ class MemfdPool:
         self._entries, self._rdma_mrs, self._mr_by_id = OrderedDict(), {}, {}
         self._deferred_mrs, self._inflight, self._hp_ref = {}, {}, [None]
         self._next_mr_id = 0
+        self._evicted_bytes = 0
+        self._tls = threading.local()
         self._used, self._stats = 0, {k: 0 for k in _STAT_KEYS.split()}
 
     max_cache_bytes = property(lambda s: s._max_bytes)
     _hash_pool = property(lambda s: s._hp_ref[0])
+
+    def last_bypass_reason(self):
+        try:
+            return str(self._tls.last_bypass_reason)
+        except AttributeError:
+            return ""
 
     def budget_snapshot(self):
         with self._lock:
@@ -396,13 +438,24 @@ class MemfdPool:
 
     @staticmethod
     def _reg_ctx_list(ptrs, addr, length, lw):
-        mrs = {}
-        for cp in ptrs:
+        def _reg_one(cp):
             mp, _lk, rk, err = ckpt_rdma.reg_mr(cp, addr, length, lw=lw, rr=True)
-            if not mp:
-                [ckpt_rdma.dereg_mr(m) for m, _ in mrs.values()]
-                return False, {}, err
-            mrs[cp] = (mp, rk)
+            return cp, mp, rk, err
+
+        if len(ptrs) > 1 and length >= _PARALLEL_FILL_THRESHOLD:
+            with ThreadPoolExecutor(len(ptrs), thread_name_prefix="ckpt_reg") as ex:
+                results = list(ex.map(_reg_one, ptrs))
+        else:
+            results = [_reg_one(cp) for cp in ptrs]
+        mrs, first_err = {}, 0
+        for cp, mp, rk, err in results:
+            if mp:
+                mrs[cp] = (mp, rk)
+            elif not first_err:
+                first_err = err
+        if first_err or len(mrs) != len(ptrs):
+            [ckpt_rdma.dereg_mr(m) for m, _ in mrs.values()]
+            return False, {}, first_err or 12
         return True, mrs, 0
 
     def _mmap_and_reg(self, uniq, dup_fd, ln):
@@ -512,23 +565,51 @@ class MemfdPool:
         if ln < 0 or ln > self._max_bytes:
             with self._lock:
                 self._stats["bypasses"] += 1
+                used_b = self._used
+            self._tls.last_bypass_reason = "size_exceeds_max_cache"
+            logging.warning(
+                "ckpt_store bypass shard=%s size=%.1fMiB reason=%s pool_used=%.2f/%.2fGiB",
+                os.path.basename(path),
+                ln / (1 << 20),
+                "size_exceeds_max_cache",
+                used_b / (1 << 30),
+                self._max_bytes / (1 << 30),
+            )
             return False
         leader = False
         with self._lock:
             if key in self._entries:
                 self._entries.move_to_end(key)
+                self._tls.last_bypass_reason = ""
                 return True
             st = _opt(self._inflight, key)
             if st is None:
-                st = self._inflight.setdefault(key, [threading.Event(), False])
+                st = self._inflight.setdefault(key, [threading.Event(), False, ""])
                 leader = True
+                ev0 = self._evicted_bytes
         if not leader:
             st[0].wait()
-            return bool(st[1])
+            ok = bool(st[1])
+            self._tls.last_bypass_reason = "" if ok else st[2]
+            return ok
         ok, ro_fd, garbage = False, None, []
+        t0, t_read, t_hash, reason, used_after, ev_after = (
+            time.monotonic(),
+            0.0,
+            0.0,
+            "",
+            0,
+            ev0,
+        )
         try:
             if self._ensure_headroom(ln):
+                tr0 = time.monotonic()
                 ro_fd = loader_fn(path, mt, sz, off, ln)
+                t_read = time.monotonic() - tr0
+                if ro_fd is None:
+                    reason = "memfd_fill_failed"
+            else:
+                reason = "host_mem_high_watermark"
             if ro_fd is not None:
                 fk = file_key or make_file_key(os.path.realpath(path), mt, sz)
                 hp = (
@@ -538,10 +619,12 @@ class MemfdPool:
                 )
                 digs = b""
                 if ln > 0:
+                    th0 = time.monotonic()
                     with mmap.mmap(
                         ro_fd, ln, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ
                     ) as mm, memoryview(mm) as mv:
                         digs = _hash_blocks(mv, ln, DIGEST_BLOCK_BYTES, fk, hp)
+                    t_hash = time.monotonic() - th0
                 with self._lock:
                     if self._evict_locked(self._used + ln - self._max_bytes, garbage):
                         old = self._entries.pop(key, None)
@@ -551,15 +634,48 @@ class MemfdPool:
                         self._used += ln
                         self._stats["cold_fills"] += 1
                         ro_fd, ok = None, True
-            if not ok:
+                    else:
+                        reason = "evict_failed"
+                    used_after, ev_after = self._used, self._evicted_bytes
+            else:
+                with self._lock:
+                    used_after, ev_after = self._used, self._evicted_bytes
+            if ok:
+                self._tls.last_bypass_reason = ""
+                total_s = max(time.monotonic() - t0, 1e-6)
+                logging.info(
+                    "ckpt_store cold_fill shard=%s size=%.1fMiB read_s=%.2f hash_s=%.2f total_s=%.2f rate=%.1fMiB/s evicted=%.1fMiB pool_used=%.2f/%.2fGiB",
+                    os.path.basename(path),
+                    ln / (1 << 20),
+                    t_read,
+                    t_hash,
+                    total_s,
+                    (ln / (1 << 20)) / total_s,
+                    max(0, ev_after - ev0) / (1 << 20),
+                    used_after / (1 << 30),
+                    self._max_bytes / (1 << 30),
+                )
+            else:
+                reason = reason or "memfd_fill_failed"
+                self._tls.last_bypass_reason = reason
                 with self._lock:
                     self._stats["bypasses"] += 1
+                    used_after = self._used
+                logging.warning(
+                    "ckpt_store bypass shard=%s size=%.1fMiB reason=%s pool_used=%.2f/%.2fGiB",
+                    os.path.basename(path),
+                    ln / (1 << 20),
+                    reason,
+                    used_after / (1 << 30),
+                    self._max_bytes / (1 << 30),
+                )
             return ok
         finally:
             [_destroy_mr(r) for r in garbage]
             close_fds((ro_fd,) if ro_fd is not None else ())
             with self._lock:
                 self._inflight.pop(key, None)
+                st[2] = "" if ok else (reason or "memfd_fill_failed")
                 st[1] = ok
                 st[0].set()
 
@@ -569,6 +685,7 @@ class MemfdPool:
             victim, ent = self._entries.popitem(last=False)
             self._stats["evictions"] += 1
             self._drop_entry_locked(victim, ent, garbage)
+            self._evicted_bytes += ent[1]
             freed += ent[1]
         return freed >= target_free
 
@@ -688,6 +805,7 @@ class CkptCacheClient:
         rdma_dev="",
         auth_token="",
         unavailable_cooldown_s=UNAVAILABLE_COOLDOWN_S,
+        peer_timeout_cooldown_s=PEER_TIMEOUT_COOLDOWN_S,
     ):
         self._socket_name = (socket_name or "").strip()
         self._timeout_s = max(0.2, float(timeout_s))
@@ -695,23 +813,82 @@ class CkptCacheClient:
         self._rdma_dev = rdma_dev
         self._auth_token = auth_token.strip()
         self._unavail_cd = max(0.0, float(unavailable_cooldown_s))
+        self._peer_cooldown_s = max(0.0, float(peer_timeout_cooldown_s))
         self._unavail_lock = threading.Lock()
         self._rdma_lock = threading.Lock()
         self._unavail_until = 0.0
         self._logged_unavail = False
+        self._local_tmo_streak = 0
+        self._local_fast_until = 0.0
         self._rdma_init = False
         self._rdma_ctxs = []
         self._rdma_peers = {}
         self._rdma_disabled = set()
+        self._peer_cooldown = {}
         self._hp_ref = [None]
+        self._tls = threading.local()
+        self._logged_bypass_reasons = set()
 
     _hash_pool = property(lambda s: s._hp_ref[0])
     rdma_context_ptrs = lambda s: [p for p, _ in s._ensure_rdma()]
     rdma_context_ptr = lambda s: (s.rdma_context_ptrs() or [0])[0]
 
-    def _rpc(self, host, port, req, keep=False):
-        c_to = min(1.0, self._timeout_s)
-        return _tcp_rpc(host, port, req, c_to, self._timeout_s, keep, self._auth_token)
+    def _set_tls(self, **kw):
+        for k, v in kw.items():
+            setattr(self._tls, k, v)
+
+    def last_rdma_status(self):
+        try:
+            return str(self._tls.last_rdma_status)
+        except AttributeError:
+            return ""
+
+    def last_lookup_status(self):
+        try:
+            return str(self._tls.last_lookup_status)
+        except AttributeError:
+            return ""
+
+    def last_bypass_reason(self):
+        try:
+            return str(self._tls.last_bypass_reason)
+        except AttributeError:
+            return ""
+
+    def _peer_cooldown_check(self, key):
+        with self._rdma_lock:
+            rec = _opt(self._peer_cooldown, key)
+            if rec is None:
+                return False, self._timeout_s, 0.0, False
+            now = time.monotonic()
+            if now < rec[0]:
+                first = not rec[2]
+                rec[2] = True
+                return True, 0.0, rec[0] - now, first
+            return False, min(self._timeout_s, PEER_PROBE_TIMEOUT_S), 0.0, False
+
+    def _peer_record_timeout(self, key):
+        if self._peer_cooldown_s <= 0.0:
+            return 0.0, 0
+        now = time.monotonic()
+        with self._rdma_lock:
+            prev = _opt(self._peer_cooldown, key)
+            streak = (prev[1] + 1) if prev is not None else 1
+            cd = min(
+                PEER_TIMEOUT_MAX_COOLDOWN_S,
+                self._peer_cooldown_s * (2 ** min(streak - 1, 2)),
+            )
+            self._peer_cooldown[key] = [now + cd, streak, False]
+            return cd, streak
+
+    def _peer_clear_cooldown(self, key):
+        with self._rdma_lock:
+            self._peer_cooldown.pop(key, None)
+
+    def _rpc(self, host, port, req, keep=False, timeout_s=None):
+        to = self._timeout_s if timeout_s is None else max(0.2, float(timeout_s))
+        c_to = min(1.0, to)
+        return _tcp_rpc(host, port, req, c_to, to, keep, self._auth_token)
 
     def _mark_unavail(self, reason):
         with self._unavail_lock:
@@ -737,7 +914,7 @@ class CkptCacheClient:
         with self._rdma_lock:
             if key in self._rdma_disabled or key in self._rdma_peers:
                 return _opt(self._rdma_peers, key)
-        created = []
+        created, t0 = [], time.monotonic()
         for cp, inf in ctxs:
             cr = ckpt_rdma.qp_create(cp, inf)
             if cr is not None:
@@ -752,6 +929,11 @@ class CkptCacheClient:
                 sock.close()
                 _destroy_qps(qps)
                 if _opt(rep, "status") == "FALLBACK_TCP":
+                    logging.warning(
+                        "ckpt_cache RDMA peer %s:%d requested FALLBACK_TCP; using TCP",
+                        host,
+                        port,
+                    )
                     with self._rdma_lock:
                         self._rdma_disabled.add(key)
                 return None
@@ -768,7 +950,14 @@ class CkptCacheClient:
                     _close_peer(peer)
                     return prev
                 self._rdma_peers[key] = peer
-                return peer
+            logging.info(
+                "ckpt_cache RDMA connected peer=%s:%d rails=%d elapsed=%.3fs",
+                host,
+                port,
+                k,
+                time.monotonic() - t0,
+            )
+            return peer
         except (OSError, CkptCacheError, EOFError, ValueError) as exc:
             logging.warning("RDMA peer connect err %s:%d: %s", host, port, exc)
             _qclose(sock)
@@ -799,35 +988,84 @@ class CkptCacheClient:
 
     def lookup_shard(self, path):
         if not self._socket_name:
+            self._set_tls(last_lookup_status="unavail", last_bypass_reason="empty_socket")
             return None
+        now = time.monotonic()
         with self._unavail_lock:
-            if time.monotonic() < self._unavail_until:
+            if now < self._unavail_until:
+                self._set_tls(
+                    last_lookup_status="unavail", last_bypass_reason="cooldown"
+                )
                 return None
+            call_to = (
+                min(self._timeout_s, LOCAL_LOOKUP_FAST_TIMEOUT_S)
+                if now < self._local_fast_until
+                else self._timeout_s
+            )
         ident = stat_file_identity(path)
         if ident is None:
+            self._set_tls(last_lookup_status="unavail", last_bypass_reason="stat_failed")
             return None
         real, mtime_ns, size = ident
         fkey = make_file_key(real, mtime_ns, size)
         req = {"op": "LOOKUP_SHARD", "protocol": PROTOCOL_VERSION, "path": real}
         req.update({"file_key": fkey, "mtime_ns": mtime_ns, "size_bytes": size})
+        t0 = time.monotonic()
         try:
-            rep, fds = self._uds_call(req)
+            rep, fds = self._uds_call(req, timeout_s=call_to)
         except TimeoutError as exc:
-            logging.warning("ckpt_cache LOOKUP_SHARD timeout %s: %s", real, exc)
+            elapsed = time.monotonic() - t0
+            with self._unavail_lock:
+                self._local_tmo_streak += 1
+                streak = self._local_tmo_streak
+                if streak >= 2 and self._peer_cooldown_s > 0.0:
+                    self._local_fast_until = time.monotonic() + self._peer_cooldown_s
+            self._set_tls(
+                last_lookup_status="timeout", last_bypass_reason="lookup_timeout"
+            )
+            logging.warning(
+                "ckpt_cache LOOKUP_SHARD timeout shard=%s elapsed=%.2fs timeout_s=%.1f streak=%d: %s",
+                os.path.basename(real),
+                elapsed,
+                call_to,
+                streak,
+                exc,
+            )
             return None
         except (OSError, store.StoreError, EOFError) as exc:
+            self._set_tls(last_lookup_status="unavail", last_bypass_reason=str(exc))
             self._mark_unavail(exc)
             return None
         got_p = _opt(rep, "protocol")
         if got_p != PROTOCOL_VERSION:
             close_fds(fds)
+            self._set_tls(
+                last_lookup_status="unavail", last_bypass_reason="protocol_mismatch"
+            )
             self._mark_unavail(f"protocol mismatch got={got_p} exp={PROTOCOL_VERSION}")
             return None
         with self._unavail_lock:
             self._unavail_until, self._logged_unavail = 0.0, False
         if _opt(rep, "status") != "OK":
+            elapsed = time.monotonic() - t0
+            reason = str(
+                _opt(rep, "reason", _opt(rep, "status", "bypass")) or "bypass"
+            )
+            self._set_tls(last_lookup_status="bypass", last_bypass_reason=reason)
+            with self._unavail_lock:
+                first = reason not in self._logged_bypass_reasons
+                if first:
+                    self._logged_bypass_reasons.add(reason)
+            if first or elapsed > 1.0:
+                logging.warning(
+                    "ckpt_cache LOOKUP_SHARD bypass shard=%s reason=%s elapsed=%.2fs",
+                    os.path.basename(real),
+                    reason,
+                    elapsed,
+                )
             close_fds(fds)
             return None
+        self._set_tls(last_lookup_status="ok", last_bypass_reason="")
         tok = _opt(rep, "auth_token", "")
         if tok and not self._auth_token:
             self._auth_token = str(tok)
@@ -837,6 +1075,10 @@ class CkptCacheClient:
         except BaseException:
             close_fds(fds)
             return None
+        if any(c.is_local for c in chunks):
+            with self._unavail_lock:
+                self._local_tmo_streak = 0
+                self._local_fast_until = 0.0
         close_fds([fd for i, fd in enumerate(fds) if i not in used])
         return ShardPlan(fkey, real, mtime_ns, size, chunks)
 
@@ -876,13 +1118,38 @@ class CkptCacheClient:
         lease = _opt(leases, ref.chunk_key)
         if lease is not None:
             return lease
+        t0 = time.monotonic()
         req = {"op": "RDMA_LEASE", "path": plan.path}
         req["file_key"], req["chunk_index"] = plan.file_key, ref.index
         write_tcp_frame(sock, req, token=self._auth_token)
         rep, _ = read_tcp_frame(sock, token=self._auth_token)
-        if _opt(rep, "status") != "OK":
-            if _opt(rep, "status") == "FALLBACK_TCP":
+        status = _opt(rep, "status")
+        if status != "OK":
+            reason = str(_opt(rep, "reason", ""))
+            elapsed = time.monotonic() - t0
+            if status == "FALLBACK_TCP":
+                self._set_tls(
+                    last_rdma_status="transport_err",
+                    last_bypass_reason=reason or "fallback_tcp",
+                )
+                logging.warning(
+                    "ckpt_cache RDMA_LEASE peer %s:%d requested FALLBACK_TCP (reason=%s); using TCP",
+                    key[0],
+                    key[1],
+                    reason or "fallback_tcp",
+                )
                 self._drop_rdma_peer(key, peer, permanent=True)
+            else:
+                reason = reason or str(status or "bypass")
+                self._set_tls(last_rdma_status="bypass", last_bypass_reason=reason)
+                logging.warning(
+                    "ckpt_cache RDMA_LEASE bypass peer=%s:%d shard=%s reason=%s elapsed=%.2fs",
+                    key[0],
+                    key[1],
+                    os.path.basename(plan.path),
+                    reason,
+                    elapsed,
+                )
             return None
         r_raw = _opt(rep, "rkeys")
         ok_l = type(r_raw) is list and r_raw
@@ -901,76 +1168,150 @@ class CkptCacheClient:
 
     def read_remote_range_rdma(self, ref, plan, rel, ln, acq_mr, on_chunk):
         if ln == 0:
+            self._set_tls(last_rdma_status="ok")
             return True
         if ref.is_local or ln < 0 or rel < 0 or not self._auth_token:
+            self._set_tls(last_rdma_status="disabled")
             return False
-        peer = self._get_rdma_peer(ref.host, ref.port)
-        if peer is None:
-            return False
-        tmo_ms, key = int(self._timeout_s * 1000), (ref.host, ref.port)
-        _sock, rails, plock, _leases, _ = peer
-        try:
-            with plock:
-                lease = self._get_rdma_lease(peer, key, ref, plan)
-                if lease is None:
-                    return False
-                raddr, rkeys, rlen, blk, digs, _lid = lease
-                al = _align_blocks(rel, ln, rlen, blk, digs)
-                if al is None:
-                    self._drop_rdma_peer(key, peer)
-                    return False
-
-                def rd_one(pos, a1):
-                    laddr, lks, mv = acq_mr()
-                    cap = len(mv)
-                    if cap < min(blk, a1 - pos):
-                        raise CkptCacheError("RDMA bounce buffer smaller than block")
-                    mcap = max(1, cap // blk) * blk
-                    end = a1 if (a1 - pos <= cap) else min(a1, pos + mcap)
-                    nb = (end - pos + blk - 1) // blk
-                    lkm = {rails[0][0]: lks} if (type(lks) is int and rails) else lks
-                    act = [
-                        (qp, lkm[cp], rkeys[i])
-                        for i, (cp, qp) in enumerate(rails[: len(rkeys)])
-                        if type(lkm) is dict and cp in lkm
-                    ]
-                    if not act:
-                        raise CkptCacheError("no matching RDMA rail key")
-                    k = 1 if (len(act) == 1 or nb < 2) else min(len(act), nb)
-                    s = peer[4] % len(act)
-                    peer[4] = (s + 1) % len(act)
-                    q, r = divmod(nb, k)
-                    ops, bcur, bo = [], pos, 0
-                    for j in range(k):
-                        seg = min((q + (1 if j < r else 0)) * blk, end - bcur)
-                        qp, lk, rk = act[(s + j) % len(act)]
-                        ops.append((qp, laddr + bo, lk, raddr + bcur, rk, seg))
-                        bcur, bo = bcur + seg, bo + seg
-                    ckpt_rdma.qp_read_multi(ops, tmo_ms)
-                    return end, mv, True
-
-                a0, a1 = al
-                sd = digs[(a0 // blk) * 16 : ((a1 + blk - 1) // blk) * 16]
-                ok = self._emit_verified_blocks(
-                    rel,
-                    ln,
-                    a0,
-                    a1,
-                    blk,
-                    sd,
-                    plan.file_key,
-                    rd_one,
-                    lambda: b"",
-                    on_chunk,
+        t0, key, shard = time.monotonic(), (ref.host, ref.port), os.path.basename(plan.path)
+        in_cd, eff_to, rem_cd, first_skip = self._peer_cooldown_check(key)
+        if in_cd:
+            self._set_tls(
+                last_rdma_status="cooldown", last_bypass_reason="peer_timeout_cooldown"
+            )
+            if first_skip:
+                logging.info(
+                    "ckpt_cache RDMA peer cooldown skip peer=%s:%d remaining=%.0fs shard=%s",
+                    ref.host,
+                    ref.port,
+                    rem_cd,
+                    shard,
                 )
-                if not ok:
-                    self._drop_rdma_peer(key, peer)
-                return ok
-        except (OSError, CkptCacheError, EOFError, KeyError, ValueError) as exc:
-            msg = "RDMA read err %s:%d %s: %s"
-            logging.warning(msg, ref.host, ref.port, ref.chunk_key, exc)
-            self._drop_rdma_peer(key, peer)
             return False
+        for attempt in range(2):
+            phase = "connect"
+            peer = self._get_rdma_peer(ref.host, ref.port)
+            if peer is None:
+                with self._rdma_lock:
+                    disabled = key in self._rdma_disabled or not self._rdma_ctxs
+                self._set_tls(
+                    last_rdma_status="disabled" if disabled else "transport_err"
+                )
+                return False
+            tmo_ms = int(eff_to * 1000)
+            _sock, rails, plock, _leases, _ = peer
+            try:
+                with plock:
+                    phase = "lease"
+                    if peer[0] is not None:
+                        peer[0].settimeout(eff_to)
+                    lease = self._get_rdma_lease(peer, key, ref, plan)
+                    if lease is None:
+                        if not self.last_rdma_status():
+                            self._set_tls(last_rdma_status="bypass")
+                        return False
+                    phase = "read"
+                    raddr, rkeys, rlen, blk, digs, _lid = lease
+                    al = _align_blocks(rel, ln, rlen, blk, digs)
+                    if al is None:
+                        self._set_tls(last_rdma_status="transport_err")
+                        self._drop_rdma_peer(key, peer)
+                        return False
+
+                    def rd_one(pos, a1):
+                        laddr, lks, mv = acq_mr()
+                        cap = len(mv)
+                        if cap < min(blk, a1 - pos):
+                            raise CkptCacheError("RDMA bounce buffer smaller than block")
+                        mcap = max(1, cap // blk) * blk
+                        end = a1 if (a1 - pos <= cap) else min(a1, pos + mcap)
+                        nb = (end - pos + blk - 1) // blk
+                        lkm = {rails[0][0]: lks} if (type(lks) is int and rails) else lks
+                        act = [
+                            (qp, lkm[cp], rkeys[i])
+                            for i, (cp, qp) in enumerate(rails[: len(rkeys)])
+                            if type(lkm) is dict and cp in lkm
+                        ]
+                        if not act:
+                            raise CkptCacheError("no matching RDMA rail key")
+                        k = 1 if (len(act) == 1 or nb < 2) else min(len(act), nb)
+                        s = peer[4] % len(act)
+                        peer[4] = (s + 1) % len(act)
+                        q, r = divmod(nb, k)
+                        ops, bcur, bo = [], pos, 0
+                        for j in range(k):
+                            seg = min((q + (1 if j < r else 0)) * blk, end - bcur)
+                            qp, lk, rk = act[(s + j) % len(act)]
+                            ops.append((qp, laddr + bo, lk, raddr + bcur, rk, seg))
+                            bcur, bo = bcur + seg, bo + seg
+                        ckpt_rdma.qp_read_multi(ops, tmo_ms)
+                        return end, mv, True
+
+                    a0, a1 = al
+                    sd = digs[(a0 // blk) * 16 : ((a1 + blk - 1) // blk) * 16]
+                    ok = self._emit_verified_blocks(
+                        rel,
+                        ln,
+                        a0,
+                        a1,
+                        blk,
+                        sd,
+                        plan.file_key,
+                        rd_one,
+                        lambda: b"",
+                        on_chunk,
+                    )
+                    if ok:
+                        self._peer_clear_cooldown(key)
+                        self._set_tls(last_rdma_status="ok")
+                    else:
+                        self._set_tls(last_rdma_status="transport_err")
+                        self._drop_rdma_peer(key, peer)
+                    return ok
+            except TimeoutError as exc:
+                cd, streak = self._peer_record_timeout(key)
+                self._set_tls(last_rdma_status="timeout")
+                logging.warning(
+                    "ckpt_cache RDMA timeout phase=%s peer=%s:%d shard=%s elapsed=%.2fs cooldown=%.0fs streak=%d: %s",
+                    phase,
+                    ref.host,
+                    ref.port,
+                    shard,
+                    time.monotonic() - t0,
+                    cd,
+                    streak,
+                    exc,
+                )
+                self._drop_rdma_peer(key, peer)
+                return False
+            except (OSError, CkptCacheError, EOFError, KeyError, ValueError) as exc:
+                if attempt == 0 and phase == "lease" and type(exc) in (
+                    EOFError,
+                    ConnectionError,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                ):
+                    logging.info(
+                        "ckpt_cache RDMA idle session closed on %s:%d; reconnecting shard=%s",
+                        ref.host,
+                        ref.port,
+                        shard,
+                    )
+                    self._drop_rdma_peer(key, peer)
+                    continue
+                self._set_tls(last_rdma_status="transport_err")
+                logging.warning(
+                    "ckpt_cache RDMA err phase=%s peer=%s:%d shard=%s elapsed=%.2fs: %s",
+                    phase,
+                    ref.host,
+                    ref.port,
+                    shard,
+                    time.monotonic() - t0,
+                    exc,
+                )
+                self._drop_rdma_peer(key, peer)
+                return False
+        return False
 
     def release_shard_leases(self, plan):
         if not self._auth_token:
@@ -1003,12 +1344,32 @@ class CkptCacheClient:
             return True
         if bad or not self._auth_token:
             return False
+        key = (ref.host, ref.port)
+        in_cd, eff_to, _rem_cd, _first_skip = self._peer_cooldown_check(key)
+        if in_cd:
+            self._set_tls(last_bypass_reason="peer_timeout_cooldown")
+            return False
+        t0, shard = time.monotonic(), os.path.basename(plan.path)
         req = {"op": "GET_RANGE", "path": plan.path, "file_key": plan.file_key}
         req.update({"chunk_index": ref.index, "rel_offset": rel, "length": ln})
         try:
-            s, rep, plen = self._rpc(ref.host, ref.port, req, True)
+            s, rep, plen = self._rpc(
+                ref.host, ref.port, req, keep=True, timeout_s=eff_to
+            )
             with s:
                 if _opt(rep, "status") != "OK":
+                    reason = str(
+                        _opt(rep, "reason", _opt(rep, "status", "bypass")) or "bypass"
+                    )
+                    self._set_tls(last_bypass_reason=reason)
+                    logging.warning(
+                        "ckpt_cache TCP GET_RANGE bypass peer=%s:%d shard=%s reason=%s elapsed=%.2fs",
+                        ref.host,
+                        ref.port,
+                        shard,
+                        reason,
+                        time.monotonic() - t0,
+                    )
                     return False
                 a0, blk = int(rep["aligned_start"]), int(rep["digest_block_bytes"])
                 digs, a1 = base64.b64decode(str(rep["block_digests"])), a0 + plen
@@ -1028,7 +1389,7 @@ class CkptCacheClient:
                     recv_into_exact(s, bmv)
                     return pos + rn, bmv, direct
 
-                return self._emit_verified_blocks(
+                ok = self._emit_verified_blocks(
                     rel,
                     ln,
                     a0,
@@ -1040,9 +1401,31 @@ class CkptCacheClient:
                     acquire_buf,
                     on_chunk,
                 )
+                if ok:
+                    self._peer_clear_cooldown(key)
+                return ok
+        except TimeoutError as exc:
+            cd, streak = self._peer_record_timeout(key)
+            logging.warning(
+                "ckpt_cache TCP GET_RANGE timeout peer=%s:%d shard=%s elapsed=%.2fs cooldown=%.0fs streak=%d: %s",
+                ref.host,
+                ref.port,
+                shard,
+                time.monotonic() - t0,
+                cd,
+                streak,
+                exc,
+            )
+            return False
         except (OSError, CkptCacheError, EOFError, KeyError, ValueError) as exc:
-            msg = "TCP GET_RANGE fail %s:%d %s: %s"
-            logging.warning(msg, ref.host, ref.port, ref.chunk_key, exc)
+            logging.warning(
+                "ckpt_cache TCP GET_RANGE fail peer=%s:%d shard=%s elapsed=%.2fs: %s",
+                ref.host,
+                ref.port,
+                shard,
+                time.monotonic() - t0,
+                exc,
+            )
             return False
 
     def close(self):
@@ -1441,7 +1824,9 @@ class CkptCacheDaemon:
             return
         res = self._resolve_file(str(req["path"]), str(_opt(req, "file_key", "")))
         if res is None:
-            store.send_message(conn, {"status": "BYPASS", "protocol": P})
+            store.send_message(
+                conn, {"status": "BYPASS", "protocol": P, "reason": "resolve_failed"}
+            )
             return
         real, mt, sz, fkey, ckey = res
         ring = self._active_ring(bool(self._auth_token))
@@ -1451,7 +1836,10 @@ class CkptCacheDaemon:
             if owner is None or owner["peer_id"] == self.peer_id:
                 got = self._get_or_fill_fd(ckey, real, mt, sz, fkey, False)
                 if got is None:
-                    store.send_message(conn, {"status": "BYPASS", "protocol": P})
+                    reason = self.pool.last_bypass_reason() or "memfd_unavailable"
+                    store.send_message(
+                        conn, {"status": "BYPASS", "protocol": P, "reason": reason}
+                    )
                     return
                 desc["fd_index"] = 0
                 fds.append(got[0])
@@ -1570,7 +1958,7 @@ class CkptCacheDaemon:
         p, fk = str(_opt(req, "path", "")), str(_opt(req, "file_key", ""))
         res = self._resolve_file(p, fk, True, req)
         if res is None:
-            self._reply_tcp(conn, "BYPASS")
+            self._reply_tcp(conn, "BYPASS", reason="resolve_failed")
             return
         real, mt, sz, fkey, ckey = res
         info = self.pool.acquire_rdma_lease(ckey, sess_ctxs)
@@ -1582,7 +1970,14 @@ class CkptCacheDaemon:
         if info is None or bi is None:
             if info is not None:
                 self.pool.release_rdma_lease(ckey, info[3])
-            self._reply_tcp(conn, "BYPASS" if bi is None else "FALLBACK_TCP")
+            if bi is None:
+                self._reply_tcp(
+                    conn,
+                    "BYPASS",
+                    reason=self.pool.last_bypass_reason() or "memfd_unavailable",
+                )
+            else:
+                self._reply_tcp(conn, "FALLBACK_TCP", reason="mr_reg_failed")
             return
         held.setdefault(ckey, []).append(info[3])
         b64 = base64.b64encode(bi[1]).decode("ascii")
@@ -1618,7 +2013,7 @@ class CkptCacheDaemon:
             return
         try:
             self._reply_tcp(conn, "OK", **srv_hs[0], rails=srv_hs)
-            conn.settimeout(max(300.0, DEFAULT_RPC_TIMEOUT_S * 20))
+            conn.settimeout(min(1800.0, max(300.0, DEFAULT_RPC_TIMEOUT_S * 10)))
             while not self._stop_ev.is_set():
                 try:
                     req, _ = read_tcp_header(conn)
@@ -1661,12 +2056,17 @@ class CkptCacheDaemon:
         p, fk = str(_opt(req, "path", "")), str(_opt(req, "file_key", ""))
         res = self._resolve_file(p, fk, True, req)
         if res is None:
-            self._reply_tcp(conn, "BYPASS", payload_len=0)
+            self._reply_tcp(conn, "BYPASS", payload_len=0, reason="resolve_failed")
             return
         real, mt, sz, fkey, ckey = res
         got = self._get_or_fill_fd(ckey, real, mt, sz, fkey, True)
         if got is None:
-            self._reply_tcp(conn, "BYPASS", payload_len=0)
+            self._reply_tcp(
+                conn,
+                "BYPASS",
+                payload_len=0,
+                reason=self.pool.last_bypass_reason() or "memfd_unavailable",
+            )
             return
         dup_fd, size_b = got
         bi = self.pool.get_block_digests(ckey)

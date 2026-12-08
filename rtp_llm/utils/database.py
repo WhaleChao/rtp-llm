@@ -502,11 +502,40 @@ class CkptDatabase(BaseDatabase):
         if self._shard_reader.is_cache_backed():
             from rtp_llm.resident_weights.ckpt_store import stat_file_identity
 
-            files = sorted(f.file_name for f in self.pretrain_file_list)
+            candidate_files = self.pretrain_file_list
+            if local_copyout_filter is not None and len(candidate_files) > 1:
+                stacked_keys = stacked_key_config or {}
+                filtered_files = [
+                    f
+                    for f in candidate_files
+                    if not f.get_tensor_names()
+                    or any(
+                        (t in stacked_keys) or local_copyout_filter(t)
+                        for t in f.get_tensor_names()
+                    )
+                ]
+                if filtered_files:
+                    candidate_files = filtered_files
+            files = sorted(f.file_name for f in candidate_files)
             if files and all(
                 f.endswith(".safetensors") and stat_file_identity(f) is not None
                 for f in files
             ):
+                rank, world_size = 0, 1
+                if torch.distributed.is_initialized():
+                    world_size = torch.distributed.get_world_size()
+                    if world_size > 1 and len(files) > 1:
+                        rank = torch.distributed.get_rank()
+                        start = (rank * len(files)) // world_size
+                        files = files[start:] + files[:start]
+                logging.info(
+                    "ckpt_cache fastsafetensors plan: files=%d/%d rank=%d/%d start_shard=%s",
+                    len(files),
+                    len(self.pretrain_file_list),
+                    rank,
+                    world_size,
+                    os.path.basename(files[0]),
+                )
                 dev = device
                 if device == "cuda":
                     dev = f"cuda:{torch.cuda.current_device() if torch.cuda.is_available() else 0}"

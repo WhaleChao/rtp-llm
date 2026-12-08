@@ -1,7 +1,7 @@
 """Pure-stdlib unit, multi-NIC RDMA ABI/MR, security & 4-node chaos tests."""
 
 import ctypes, fcntl, importlib, os, socket, sys, threading, time, types, unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from rtp_llm.resident_weights import ckpt_rdma, ckpt_store as cs, store
 from rtp_llm.resident_weights.test import _ckpt_test_util as tu
 
@@ -759,6 +759,293 @@ class DistributedClusterTest(tu.CkptTestBase):
         with self.assertLogs(level="WARNING") as mml:
             self.assertEqual((mm.lookup_shard(p), mm.lookup_shard(p)), (None, None))
         self.assertTrue(len(mml.output) == 1 and "protocol mismatch" in mml.output[0])
+
+    def test_parallel_memfd_fill_bypass_reason_and_rdma_idle_reconnect(self):
+        payload = bytes((i * 13 + 7) & 0xFF for i in range(256 << 10))
+        par_p = self.wb("parallel.safetensors", payload)
+        par_idn = cs.stat_file_identity(par_p)
+        with patch.object(cs, "_PARALLEL_FILL_THRESHOLD", 64 << 10), patch.object(
+            cs, "_PARALLEL_FILL_STRIPE", 48 << 10
+        ):
+            rfd = cs.create_sealed_memfd_from_file(
+                par_idn[0], par_idn[1], par_idn[2], 0, par_idn[2]
+            )
+        try:
+            self.assertGreaterEqual(rfd, 0)
+            self.assertEqual(fcntl.fcntl(rfd, 1034), cs._SEALS)
+            got = bytearray()
+            while len(got) < len(payload):
+                got.extend(os.pread(rfd, len(payload) - len(got), len(got)))
+            self.assertEqual(bytes(got), payload)
+        finally:
+            if rfd >= 0:
+                os.close(rfd)
+
+        small_p = self.wb("small.safetensors", b"a" * 1024)
+        big_p = self.wb("big.safetensors", b"b" * 8192)
+        d = tu.make_daemon(
+            tu.unique_socket("why"),
+            max_cache_bytes=4096,
+            allowed_roots=(self.tmpdir,),
+        )
+        d.start()
+        self.daemons.append(d)
+        cli = cs.CkptCacheClient(d._socket_name, 2.0)
+        with self.assertLogs(level="INFO") as fill_logs:
+            with cli.lookup_shard(small_p) as pl:
+                self.assertIsNotNone(pl)
+        self.assertTrue(any("ckpt_store cold_fill" in l for l in fill_logs.output))
+        with self.assertLogs(level="WARNING") as by_logs:
+            self.assertIsNone(cli.lookup_shard(big_p))
+        self.assertEqual(cli.last_lookup_status(), "bypass")
+        self.assertEqual(cli.last_bypass_reason(), "size_exceeds_max_cache")
+        self.assertTrue(any("size_exceeds_max_cache" in l for l in by_logs.output))
+
+        fk, ref, plan = tu.make_remote_plan(small_p, "127.0.0.1", 61234)
+        blk = 4096
+        dig = cs._hash_blocks(memoryview(b"\x00" * 1024), 1024, blk, fk)
+        rcli = cs.CkptCacheClient(tu.unique_socket("rc"), 2.0, True, auth_token="tok")
+        peers = [
+            [None, [(100, 1)], threading.Lock(), {}, 0],
+            [None, [(100, 2)], threading.Lock(), {}, 0],
+        ]
+        peer_calls = 0
+
+        def fake_peer(_h, _p):
+            nonlocal peer_calls
+            peer_calls += 1
+            return peers[0 if peer_calls == 1 else 1]
+
+        def fake_lease(peer, _key, _ref, _plan):
+            if peer[1][0][1] == 1:
+                raise EOFError("resident weight store connection closed")
+            return (4096, [9], 1024, blk, dig, 1)
+
+        buf = bytearray(1024)
+        mv = memoryview(buf)
+        try:
+            with patch.object(
+                rcli, "_get_rdma_peer", side_effect=fake_peer
+            ), patch.object(
+                rcli, "_get_rdma_lease", side_effect=fake_lease
+            ), patch.object(
+                cs.ckpt_rdma, "qp_read_multi", return_value=None
+            ), patch.object(
+                rcli, "_drop_rdma_peer", return_value=None
+            ):
+                ok = rcli.read_remote_range_rdma(
+                    ref,
+                    plan,
+                    0,
+                    1024,
+                    lambda: (8192, 7, mv),
+                    lambda _bo, _dst, _n: None,
+                )
+        finally:
+            mv.release()
+        self.assertTrue(ok)
+        self.assertEqual(peer_calls, 2)
+        self.assertEqual(rcli.last_rdma_status(), "ok")
+
+    def test_connection_error_reconnect_peer_cooldown_local_fast_timeout_and_parallel_reg(
+        self,
+    ):
+        small_p = self.wb("cd.safetensors", b"x" * 2048)
+        fk, ref, plan = tu.make_remote_plan(small_p, "127.0.0.1", 61234)
+        blk = 4096
+        dig = cs._hash_blocks(memoryview(b"\x00" * 2048), 2048, blk, fk)
+
+        # 1. ConnectionError triggers single reconnect on idle RDMA session.
+        ccli = cs.CkptCacheClient(tu.unique_socket("crec"), 2.0, True, auth_token="tok")
+        peers = [
+            [None, [(100, 1)], threading.Lock(), {}, 0],
+            [None, [(100, 2)], threading.Lock(), {}, 0],
+        ]
+        p_idx = [0]
+
+        def next_peer(_h, _p):
+            p = peers[min(p_idx[0], len(peers) - 1)]
+            p_idx[0] += 1
+            return p
+
+        def lease_conn_err(peer, _k, _r, _pl):
+            if peer[1][0][1] == 1:
+                raise ConnectionError("resident weight store connection closed")
+            return (4096, [9], 2048, blk, dig, 1)
+
+        buf = bytearray(2048)
+        mv = memoryview(buf)
+        try:
+            with patch.object(
+                ccli, "_get_rdma_peer", side_effect=next_peer
+            ), patch.object(
+                ccli, "_get_rdma_lease", side_effect=lease_conn_err
+            ), patch.object(
+                cs.ckpt_rdma, "qp_read_multi", return_value=None
+            ), patch.object(
+                ccli, "_drop_rdma_peer", return_value=None
+            ):
+                ok = ccli.read_remote_range_rdma(
+                    ref, plan, 0, 2048, lambda: (8192, 7, mv), lambda _a, _b, _c: None
+                )
+            self.assertTrue(ok)
+            self.assertEqual(p_idx[0], 2)
+            self.assertEqual(ccli.last_rdma_status(), "ok")
+
+            # 2. Peer timeout cooldown skips peer, probes after expiry, and clears on success.
+            cd_cli = cs.CkptCacheClient(
+                tu.unique_socket("cd"),
+                30.0,
+                True,
+                auth_token="tok",
+                peer_timeout_cooldown_s=0.15,
+            )
+            fake_sock = MagicMock()
+            peer_obj = [fake_sock, [(100, 1)], threading.Lock(), {}, 0]
+            mode = ["timeout"]
+
+            def lease_mode(_p, _k, _r, _pl):
+                if mode[0] == "timeout":
+                    raise TimeoutError("timed out")
+                return (4096, [9], 2048, blk, dig, 2)
+
+            with patch.object(
+                cd_cli, "_get_rdma_peer", return_value=peer_obj
+            ) as gp_m, patch.object(
+                cd_cli, "_get_rdma_lease", side_effect=lease_mode
+            ), patch.object(
+                cs.ckpt_rdma, "qp_read_multi", return_value=None
+            ), patch.object(
+                cd_cli, "_drop_rdma_peer", return_value=None
+            ):
+                self.assertFalse(
+                    cd_cli.read_remote_range_rdma(
+                        ref,
+                        plan,
+                        0,
+                        2048,
+                        lambda: (8192, 7, mv),
+                        lambda _a, _b, _c: None,
+                    )
+                )
+                self.assertEqual(cd_cli.last_rdma_status(), "timeout")
+                calls_after_tmo = gp_m.call_count
+                # Immediate second call skips connecting due to cooldown.
+                self.assertFalse(
+                    cd_cli.read_remote_range_rdma(
+                        ref,
+                        plan,
+                        0,
+                        2048,
+                        lambda: (8192, 7, mv),
+                        lambda _a, _b, _c: None,
+                    )
+                )
+                self.assertEqual(cd_cli.last_rdma_status(), "cooldown")
+                self.assertEqual(gp_m.call_count, calls_after_tmo)
+                # Wait past cooldown; probe runs with PEER_PROBE_TIMEOUT_S and clears cooldown.
+                time.sleep(0.20)
+                mode[0] = "ok"
+                self.assertTrue(
+                    cd_cli.read_remote_range_rdma(
+                        ref,
+                        plan,
+                        0,
+                        2048,
+                        lambda: (8192, 7, mv),
+                        lambda _a, _b, _c: None,
+                    )
+                )
+                self.assertEqual(cd_cli.last_rdma_status(), "ok")
+                self.assertGreaterEqual(gp_m.call_count, calls_after_tmo + 1)
+                self.assertEqual(
+                    fake_sock.settimeout.call_args_list[-1][0][0],
+                    cs.PEER_PROBE_TIMEOUT_S,
+                )
+                self.assertTrue(
+                    cd_cli.read_remote_range_rdma(
+                        ref,
+                        plan,
+                        0,
+                        2048,
+                        lambda: (8192, 7, mv),
+                        lambda _a, _b, _c: None,
+                    )
+                )
+                self.assertEqual(fake_sock.settimeout.call_args_list[-1][0][0], 30.0)
+        finally:
+            mv.release()
+
+        # 3. Local LOOKUP_SHARD timeout tightens to LOCAL_LOOKUP_FAST_TIMEOUT_S and resets on hit.
+        lcli = cs.CkptCacheClient(
+            tu.unique_socket("ltmo"), 60.0, False, peer_timeout_cooldown_s=30.0
+        )
+        seen_tos = []
+
+        def fake_uds(_req, timeout_s=None):
+            seen_tos.append(timeout_s)
+            if len(seen_tos) <= 3:
+                raise TimeoutError("timed out")
+            # Return a minimal local fd ChunkRef descriptor
+            rfd = os.open(small_p, os.O_RDONLY)
+            return (
+                {
+                    "status": "OK",
+                    "protocol": cs.PROTOCOL_VERSION,
+                    "chunks": [
+                        {
+                            "chunk_key": f"{fk}:0",
+                            "index": 0,
+                            "offset": 0,
+                            "length": 2048,
+                            "fd_index": 0,
+                        }
+                    ],
+                },
+                [rfd],
+            )
+
+        with patch.object(lcli, "_uds_call", side_effect=fake_uds):
+            self.assertIsNone(lcli.lookup_shard(small_p))
+            self.assertIsNone(lcli.lookup_shard(small_p))
+            self.assertIsNone(lcli.lookup_shard(small_p))
+            with lcli.lookup_shard(small_p) as hit_pl:
+                self.assertIsNotNone(hit_pl)
+            with lcli.lookup_shard(small_p) as hit_pl2:
+                self.assertIsNotNone(hit_pl2)
+        self.assertEqual(
+            seen_tos, [60.0, 60.0, cs.LOCAL_LOOKUP_FAST_TIMEOUT_S, cs.LOCAL_LOOKUP_FAST_TIMEOUT_S, 60.0]
+        )
+
+        # 4. MemfdPool._reg_ctx_list parallel registration & rollback.
+        reg_seen, dereg_seen = [], []
+
+        def mock_reg(cp, _addr, _len, lw=False, rr=True):
+            del lw, rr
+            reg_seen.append(cp)
+            if cp == 3:
+                return 0, 0, 0, 12
+            return cp * 10, cp, cp * 100, 0
+
+        def mock_dereg(mp):
+            dereg_seen.append(mp)
+
+        with patch.object(cs.ckpt_rdma, "reg_mr", side_effect=mock_reg), patch.object(
+            cs.ckpt_rdma, "dereg_mr", side_effect=mock_dereg
+        ):
+            ok_p, mrs_p, err_p = cs.MemfdPool._reg_ctx_list(
+                [1, 2, 4], 0x1000, cs._PARALLEL_FILL_THRESHOLD, False
+            )
+            self.assertTrue(ok_p)
+            self.assertEqual(err_p, 0)
+            self.assertEqual(sorted(mrs_p.keys()), [1, 2, 4])
+            ok_f, mrs_f, err_f = cs.MemfdPool._reg_ctx_list(
+                [1, 2, 3, 4], 0x1000, cs._PARALLEL_FILL_THRESHOLD, False
+            )
+            self.assertFalse(ok_f)
+            self.assertEqual(mrs_f, {})
+            self.assertEqual(err_f, 12)
+            self.assertEqual(sorted(dereg_seen), [10, 20, 40])
 
 
 if __name__ == "__main__":

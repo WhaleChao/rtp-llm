@@ -1,9 +1,9 @@
 """Reader tests: dtypes, slices, MoE, invalidation, fail-open & 4-node E2E."""
 
-import base64, json, os, socket, struct, threading, types, unittest
+import base64, errno, json, os, socket, struct, threading, types, unittest
 from unittest.mock import patch
 import safetensors.torch, torch
-from rtp_llm.resident_weights import ckpt_store as cs
+from rtp_llm.resident_weights import ckpt_reader as cr, ckpt_store as cs
 from rtp_llm.resident_weights.ckpt_reader import CachedShardSource, create_shard_reader
 from rtp_llm.resident_weights.test import _ckpt_test_util as tu
 from rtp_llm.utils import ckpt_file_info as cfi, database as db_mod
@@ -274,6 +274,259 @@ class CkptCacheReaderTest(tu.CkptTestBase):
         finally:
             ev.set()
             srv.close()
+
+    def test_order_skip_tcp_on_timeout_sorted_fallback_slice_and_summaries(self):
+        # Craft a valid safetensors shard whose JSON key order puts b_second
+        # ahead of a_first while data_offsets put a_first at byte offset 0.
+        a_t = torch.arange(8, dtype=torch.float32)
+        b_t = torch.arange(8, 16, dtype=torch.float32)
+        hdr_json = json.dumps(
+            {
+                "b_second": {"dtype": "F32", "shape": [8], "data_offsets": [32, 64]},
+                "a_first": {"dtype": "F32", "shape": [8], "data_offsets": [0, 32]},
+            }
+        ).encode("utf-8")
+        hdr_json += b" " * ((-len(hdr_json)) % 8)
+        p0 = self.wb(
+            "s0.safetensors",
+            struct.pack("<Q", len(hdr_json)) + hdr_json + a_t.numpy().tobytes() + b_t.numpy().tobytes(),
+        )
+        p1 = self.wb("s1.safetensors", b"")
+        mat = torch.arange(128, dtype=torch.float32).reshape(16, 8)
+        safetensors.torch.save_file({"mat": mat}, p1)
+
+        # 1. Verify caller order preservation + sorted fallback key order + iter summary.
+        dead = cs.CkptCacheClient(tu.unique_socket("miss"), 1.0, False)
+        rdr = CachedShardSource(dead)
+        seen_paths, fb_order = [], []
+        real_safe_open = safetensors.torch.safe_open
+
+        class _WrapSF:
+            def __init__(self, path, inner):
+                self._path, self._inner = path, inner
+
+            def __enter__(self):
+                seen_paths.append(self._path)
+                self._entered = self._inner.__enter__()
+                return self
+
+            def __exit__(self, *a):
+                return self._inner.__exit__(*a)
+
+            def keys(self):
+                return self._entered.keys()
+
+            def get_tensor(self, k):
+                if self._path == p0:
+                    fb_order.append(k)
+                return self._entered.get_tensor(k)
+
+            def get_slice(self, k):
+                return self._entered.get_slice(k)
+
+        with patch(
+            "rtp_llm.resident_weights.ckpt_reader.safe_open",
+            side_effect=lambda p, **kw: _WrapSF(p, real_safe_open(p, **kw)),
+        ), self.assertLogs(level="INFO") as it_logs:
+            out = dict(rdr.iter_safetensors([p1, p0], "cpu"))
+        self.assertEqual(seen_paths, [p1, p0])
+        self.assertEqual(fb_order, ["a_first", "b_second"])
+        self.assertTrue(torch.equal(out["a_first"], a_t))
+        self.assertTrue(torch.equal(out["b_second"], b_t))
+        self.assertTrue(any("ckpt_cache iter summary:" in l for l in it_logs.output))
+
+        # 2. Verify RDMA timeout skips TCP and does NOT double-retry via _read_tensor.
+        _fk, _ref, plan = tu.make_remote_plan(p1, "127.0.0.1", 61234)
+        rcli = cs.CkptCacheClient(tu.unique_socket("rtmo"), 1.0, True, auth_token="tok")
+        rcli._rdma_init = True
+        rcli._rdma_ctxs = [(1, None)]
+
+        def rdma_timeout(*_a, **_kw):
+            rcli._set_tls(last_rdma_status="timeout")
+            return False
+
+        rdr_tmo = CachedShardSource(rcli)
+        with patch.object(rcli, "lookup_shard", return_value=plan), patch.object(
+            rcli, "read_remote_range_rdma", side_effect=rdma_timeout
+        ), patch.object(
+            rcli, "stream_remote_range"
+        ) as tcp_mock, patch.object(
+            rdr_tmo, "_read_tensor"
+        ) as rt_mock, patch(
+            "rtp_llm.resident_weights.ckpt_reader._StreamPool"
+        ) as sp_cls, self.assertLogs(
+            level="INFO"
+        ) as tmo_logs:
+            sp_inst = sp_cls.return_value
+            sp_inst.bufs = [bytearray(4096)]
+            sp_inst.has_rdma = True
+            sp_inst._next.return_value = 0
+            sp_inst.slot_mr.return_value = (0, {}, memoryview(bytearray(4096)))
+            got_tmo = dict(rdr_tmo.iter_safetensors([p1], "cpu"))
+        tcp_mock.assert_not_called()
+        rt_mock.assert_not_called()
+        self.assertTrue(torch.equal(got_tmo["mat"], mat))
+        self.assertTrue(any("ckpt_cache iter summary:" in l for l in tmo_logs.output))
+
+        # 3. Verify byte-range slicing in load_tensor and direct summary on close_all().
+        d = tu.make_daemon(tu.unique_socket("slc"), max_cache_bytes=16 << 20)
+        d.start()
+        self.daemons.append(d)
+        rdr_d = CachedShardSource(cs.CkptCacheClient(d._socket_name, 2.0))
+        read_sizes = []
+        orig_rt = rdr_d._read_tensor
+
+        def rec_rt(o, off, nbytes, shape, dt, dev, sp=None, metrics=None):
+            read_sizes.append(nbytes)
+            return orig_rt(o, off, nbytes, shape, dt, dev, sp, metrics=metrics)
+
+        with patch.object(rdr_d, "_read_tensor", side_effect=rec_rt):
+            sliced = rdr_d.load_tensor(
+                p1, "mat", None, tensor_slice=(slice(4, 10), slice(None))
+            )
+        self.assertEqual(read_sizes, [6 * 8 * 4])
+        self.assertTrue(torch.equal(sliced, mat[4:10]))
+        with self.assertLogs(level="INFO") as dir_logs:
+            rdr_d.close_all()
+        self.assertTrue(any("ckpt_cache direct summary:" in l for l in dir_logs.output))
+
+        # 4. Verify CkptDatabase fastsafetensors_weights_iterator prunes and rotates by rank.
+        db = CkptDatabase(None, shard_reader=rdr_tmo)
+        db.pretrain_file_list = [
+            cfi.CkptFileInfo(file_name=p0, tensor_names=["a_first", "b_second"]),
+            cfi.CkptFileInfo(file_name=p1, tensor_names=["mat"]),
+        ]
+        captured = {}
+
+        def cap_iter(files, dev, filt, stacked):
+            captured["files"] = list(files)
+            return iter([])
+
+        with patch.object(rdr_tmo, "iter_safetensors", side_effect=cap_iter), patch.object(
+            torch.distributed, "is_initialized", return_value=True
+        ), patch.object(
+            torch.distributed, "get_world_size", return_value=2
+        ), patch.object(
+            torch.distributed, "get_rank", return_value=1
+        ):
+            db.fastsafetensors_weights_iterator(
+                "cpu", False, local_copyout_filter={"mat"}.__contains__
+            )
+        self.assertEqual(captured["files"], [p1])
+        with patch.object(rdr_tmo, "iter_safetensors", side_effect=cap_iter), patch.object(
+            torch.distributed, "is_initialized", return_value=True
+        ), patch.object(
+            torch.distributed, "get_world_size", return_value=2
+        ), patch.object(
+            torch.distributed, "get_rank", return_value=1
+        ):
+            db.fastsafetensors_weights_iterator("cpu", False, local_copyout_filter=None)
+        self.assertEqual(captured["files"], [p1, p0])
+
+    def test_parallel_pread_fallback_coalesce_oversized_einval_and_cooldown(self):
+        # 1. Build a shard with non-4K-aligned offsets, small+oversized+empty tensors, and stacked experts.
+        big_t = torch.arange(12000, dtype=torch.float32).reshape(3000, 4)  # 48000 B (> 16384 B span)
+        adj_a = torch.arange(64, dtype=torch.bfloat16).reshape(8, 8)
+        adj_b = torch.arange(64, 128, dtype=torch.bfloat16).reshape(8, 8)
+        exp_t = torch.arange(2 * 32, dtype=torch.float32).reshape(2, 32)
+        skip_t = torch.ones((4, 4), dtype=torch.float32)
+        empty_t = torch.empty((0, 4), dtype=torch.float32)
+        pf = self.wb("pread_fb.safetensors", b"")
+        safetensors.torch.save_file(
+            {
+                "adj_a": adj_a,
+                "adj_b": adj_b,
+                "empty_k": empty_t,
+                "experts.weight": exp_t,
+                "skip_me": skip_t,
+                "big_tensor": big_t,
+            },
+            pf,
+        )
+
+        dead = cs.CkptCacheClient(tu.unique_socket("pread"), 1.0, False)
+        rdr = CachedShardSource(dead)
+        keep = {"adj_a", "adj_b", "empty_k", "e.0.w", "big_tensor"}.__contains__
+        with patch.object(cr, "_FB_PREAD_THRESHOLD", 0), patch.object(
+            cr, "_FB_SPAN_BYTES", 16384
+        ), patch.object(cr, "_FB_GAP_BYTES", 64), patch(
+            "rtp_llm.resident_weights.ckpt_reader.safe_open",
+            side_effect=AssertionError("safe_open should not run when fallback_pread succeeds"),
+        ), self.assertLogs(level="INFO") as fb_logs:
+            out = dict(
+                rdr.iter_safetensors(
+                    [pf],
+                    "cpu",
+                    local_copyout_filter=keep,
+                    stacked_key_config={"experts.weight": "e.{expert_id}.w"},
+                )
+            )
+        self.assertEqual(
+            sorted(out.keys()), ["adj_a", "adj_b", "big_tensor", "e.0.w", "empty_k"]
+        )
+        self.assertTrue(torch.equal(out["adj_a"], adj_a))
+        self.assertTrue(torch.equal(out["adj_b"], adj_b))
+        self.assertTrue(torch.equal(out["e.0.w"], exp_t[0]))
+        self.assertTrue(torch.equal(out["empty_k"], empty_t))
+        self.assertTrue(torch.equal(out["big_tensor"], big_t))
+        self.assertTrue(any("fallback=1[cd=0]" in l for l in fb_logs.output))
+
+        # 2. Verify partial yielded skipping + O_DIRECT EINVAL transparent fallback to buffered pread.
+        real_pread_exact = cr._pread_exact
+        einval_raised = [0]
+
+        def einval_once_open(path):
+            return os.open(path, os.O_RDONLY), True
+
+        def mock_pread_exact(fd, ptr, length, offset):
+            if einval_raised[0] == 0:
+                einval_raised[0] += 1
+                raise OSError(errno.EINVAL, "simulated O_DIRECT EINVAL")
+            return real_pread_exact(fd, ptr, length, offset)
+
+        _, ref, plan = tu.make_remote_plan(pf, "127.0.0.1", 61234)
+        ccli = cs.CkptCacheClient(tu.unique_socket("cd_it"), 1.0, True, auth_token="tok")
+        ccli._rdma_init = True
+        ccli._rdma_ctxs = [(1, None)]
+
+        def rdma_cd(*_a, **_kw):
+            ccli._set_tls(last_rdma_status="cooldown")
+            return False
+
+        rdr_cd = CachedShardSource(ccli)
+        with patch.object(ccli, "lookup_shard", return_value=plan), patch.object(
+            ccli, "read_remote_range_rdma", side_effect=rdma_cd
+        ), patch.object(
+            ccli, "stream_remote_range"
+        ) as tcp_m, patch.object(
+            cr, "_FB_PREAD_THRESHOLD", 0
+        ), patch.object(
+            cr, "_FB_SPAN_BYTES", 16384
+        ), patch.object(
+            cr, "_open_direct_or_buffered", side_effect=einval_once_open
+        ), patch.object(
+            cr, "_pread_exact", side_effect=mock_pread_exact
+        ), patch(
+            "rtp_llm.resident_weights.ckpt_reader._StreamPool"
+        ) as sp_cls, patch(
+            "rtp_llm.resident_weights.ckpt_reader.safe_open",
+            side_effect=AssertionError("safe_open should not run after EINVAL buffered fallback"),
+        ), self.assertLogs(level="INFO") as cd_logs:
+            sp_inst = sp_cls.return_value
+            sp_inst.bufs = [bytearray(4096)]
+            sp_inst.has_rdma = True
+            got_cd = dict(
+                rdr_cd.iter_safetensors(
+                    [pf],
+                    "cpu",
+                    local_copyout_filter={"adj_a", "big_tensor"}.__contains__,
+                )
+            )
+        tcp_m.assert_not_called()
+        self.assertGreaterEqual(einval_raised[0], 1)
+        self.assertTrue(torch.equal(got_cd["adj_a"], adj_a))
+        self.assertTrue(torch.equal(got_cd["big_tensor"], big_t))
+        self.assertTrue(any("fallback=1[cd=1]" in l for l in cd_logs.output))
 
 
 if __name__ == "__main__":
