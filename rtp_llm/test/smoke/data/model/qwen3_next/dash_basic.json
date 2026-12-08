@@ -112,8 +112,7 @@
                                                 "type": "object",
                                                 "properties": {
                                                     "name": {
-                                                        "type": "string",
-                                                        "maxLength": 40
+                                                        "type": "string"
                                                     },
                                                     "age": {
                                                         "type": "integer"
