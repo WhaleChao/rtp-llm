@@ -46,9 +46,6 @@ public record QueueSnapshot(
             String requestId,
             long enqueueSeq,
             RouteProjection.AdmissionBlockSemantics semantics,
-            RoleType exhaustedRole) {
-public AdmissionBlock(String requestId, long enqueueSeq, RouteProjection.AdmissionBlockSemantics semantics) {
-            this(requestId, enqueueSeq, semantics, null);
-        }
-}
+            RoleType exhaustedRole,
+            boolean priorityOrdering) {}
 }

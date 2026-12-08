@@ -115,6 +115,7 @@ public final class WorkerBatcher {
 
     private final boolean singleDecision;
     private final boolean queueScheduling;
+    private final boolean priorityOrdering;
 
     private final DeliveryStrategy deliveryStrategy;
     private final PrefillActiveIndex activeIndex;
@@ -222,7 +223,7 @@ public final class WorkerBatcher {
                                         == DecisionPolicyConfig.Type.FIXED_WINDOW
                         ? resolvedDecision
                         : null;
-        boolean priorityOrdering = config.isPriorityOrdering();
+        this.priorityOrdering = config.isPriorityOrdering();
         this.endpointEvents = Objects.requireNonNull(endpointEvents, "endpointEvents");
         this.deliveryStrategy = Objects.requireNonNull(deliveryStrategy, "deliveryStrategy");
         Comparator<ScheduledRequest> queueOrder;
@@ -576,7 +577,9 @@ public final class WorkerBatcher {
         return new AdmissionBlock(
                 activeIndex.peek().requestId(),
                 activeIndex.peek().enqueueSeq(),
-                blocked.unavailable().projectionSemantics(), blocked.capacityWaitRole() );
+                blocked.unavailable().projectionSemantics(),
+                blocked.capacityWaitRole(),
+                priorityOrdering);
     }
 
     private static long now() {
@@ -753,7 +756,7 @@ public final class WorkerBatcher {
     }
 
     /** Caller holds {@link #queueLock}. */
-    
+
 
     /** Publish a real Prefill ownership or batch capacity change to local and global waiters. */
     private void signalCapacityAvailable() {
@@ -887,7 +890,7 @@ public final class WorkerBatcher {
         }
     }
 
-    
+
 
     private BatcherCycleResult commitPreparedSelection(
             DeliveryStrategy.Transaction transaction, String decisionReason) {
@@ -1030,7 +1033,7 @@ public final class WorkerBatcher {
         }
     }
 
-    
+
 
     private static BatcherCycleResult awaitCollectionWindow(
             ScheduledRequest head,
@@ -1592,7 +1595,7 @@ public final class WorkerBatcher {
         private boolean awaitingSchedulingChange() {
             return request != null && unavailable == null;
         }
-    
+
 private static BatcherCycleResult awaitingSchedulingChange(
                 ScheduledRequest head,
                 long queueVersion,

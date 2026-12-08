@@ -110,7 +110,8 @@ public final class RouteProjection {
             case TERMINAL_PRUNED -> candidate;
             case BEFORE_PROBE ->
                     semantics.afterProbe() == AfterProbeAdmission.INDEPENDENT
-                                    && canBypassPredecessors(queue, probePriority, planningAtMs)
+                                    && (!observation.priorityOrdering()
+                                            || canBypassPredecessors(queue, probePriority, planningAtMs))
                             ? candidate
                             : copyAdmissionResult(
                                     candidate,

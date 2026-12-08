@@ -75,6 +75,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -783,20 +784,19 @@ class TransientCapacityQueueContractTest {
 
     private static void awaitCondition(java.util.function.BooleanSupplier condition, long timeoutMs)
             throws InterruptedException {
+        awaitCondition(condition, timeoutMs, () -> "condition did not become true before the deadline");
+    }
+
+    private static void awaitCondition(java.util.function.BooleanSupplier condition, long timeoutMs,
+            java.util.function.Supplier<String> failureMessage) throws InterruptedException {
         long effectiveTimeoutMs = Math.max(timeoutMs, POSITIVE_AWAIT_FLOOR_MS);
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveTimeoutMs);
-        while (true) {
-            if (condition.getAsBoolean()) {
-                return;
-            }
+        while (!condition.getAsBoolean()) {
             if (System.nanoTime() >= deadline) {
-                break;
+                fail(failureMessage);
             }
             Thread.sleep(5L);
         }
-        assertTrue(
-                condition.getAsBoolean(),
-                "condition did not become true within " + effectiveTimeoutMs + " ms");
     }
 
     private static String decodeAddress(Response response) {
@@ -2018,39 +2018,41 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
         }
     }
 
-@ParameterizedTest
-    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    @ParameterizedTest
+    @CsvSource({
+        "false,false,40,80", "false,true,40,80", "true,false,40,80", "true,true,40,80",
+        "false,true,80,40", "false,true,50,50"
+    })
     @Timeout(30)
     void fifoRetainsMiddleRequestWhenOnlySuccessorFitsTheNewDecode(
-            boolean middleDecodeFull, boolean single) throws Exception {
+            boolean middleDecodeFull, boolean single, int middlePriority, int successorPriority) throws Exception {
         FlexlbConfig config = config();
         config.queueScheduler().setOrdering(QueueOrderingConfig.fifo());
         if (single) {
             config.queueScheduler().setDecision(org.flexlb.config.DecisionPolicyConfig.single());
         }
         try (Fixture fixture = new Fixture(RoleType.DECODE, config)) {
-            // Hold all three requests on Prefill KV capacity while they enqueue onto
-            // the Prefill worker so parallel global planners cannot lose a race to
-            // a Decode admission block and leave the middle request parked globally.
-            var noPrefillKv = statusResponse(RoleType.PREFILL, 2L, false);
-            noPrefillKv.setAvailableKvCacheTokens(0L);
-            fixture.runtime.applyStatus(fixture.prefillStatus, noPrefillKv);
             var a = fixture.runtime.scheduler().submit(fixture.context(999_001L, 50, 512L));
-            var b = fixture.runtime.scheduler().submit(fixture.context(999_002L, 40, 512L));
-            var c = fixture.runtime.scheduler().submit(fixture.context(999_003L, 80, 128L));
-            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 3, 2_000L);
-            fixture.runtime.applyStatus(fixture.prefillStatus, statusResponse(RoleType.PREFILL, 3L, false));
-            awaitCondition(() -> fixture.prefillEndpoint.captureRouteProjectionInputs().queue().admissionBlock() != null, 2_000L);
+            // B and C must encounter an already blocked head when planning their routes.
+            awaitDecodeBlockedQueue(fixture, "999001");
+            var b = fixture.runtime.scheduler().submit(fixture.context(999_002L, middlePriority, 512L));
+            awaitDecodeBlockedQueue(fixture, "999001", "999002");
+            var c = fixture.runtime.scheduler().submit(fixture.context(999_003L, successorPriority, 128L));
+            awaitDecodeBlockedQueue(fixture, "999001", "999002", "999003");
             var d2 = publishDecode(fixture, "127.0.0.2", 256L, middleDecodeFull);
             assertFalse(fixture.submission.awaitCommands(1, 100, TimeUnit.MILLISECONDS));
             fixture.runtime.scheduler().cancelRequest("999001", 0L, CancelReason.CLIENT_CANCELLED);
             assertFalse(a.get(10, TimeUnit.SECONDS).isSuccess());
-            assertFalse(fixture.submission.awaitCommands(1, 100, TimeUnit.MILLISECONDS));
+            awaitDecodeBlockedQueue(fixture, "999002", "999003");
+            assertTrue(fixture.submission.requestIds().isEmpty(), "C was dispatched before B was cancelled");
             fixture.runtime.scheduler().cancelRequest("999002", 0L, CancelReason.CLIENT_CANCELLED);
             assertFalse(b.get(10, TimeUnit.SECONDS).isSuccess());
             if (middleDecodeFull) {
+                awaitDecodeBlockedQueue(fixture, "999003");
                 assertFalse(c.isDone());
-                fixture.runtime.applyStatus(d2.getStatus(), statusResponse(RoleType.DECODE, 2L, false));
+                var recovered = statusResponse(RoleType.DECODE, 2L, false);
+                recovered.setAvailableKvCacheTokens(256L);
+                fixture.runtime.applyStatus(d2.getStatus(), recovered);
             }
             Response response = c.get(10, TimeUnit.SECONDS);
             assertTrue(response.isSuccess());
@@ -2058,6 +2060,22 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             assertEquals(List.of("999003"), fixture.submission.requestIds());
             assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
         }
+    }
+
+    private static void awaitDecodeBlockedQueue(Fixture fixture, String... requestIds) throws InterruptedException {
+        var expected = List.of(requestIds);
+        awaitCondition(() -> {
+            var queue = fixture.prefillEndpoint.captureRouteProjectionInputs().queue();
+            var head = queue.admissionBlock();
+            return head != null && head.requestId().equals(expected.getFirst())
+                    && head.semantics().blockerRole() == RoleType.DECODE
+                    && queue.activeItems().stream().map(item -> item.requestId()).toList().equals(expected);
+        }, 2_000L, () -> {
+            var queue = fixture.prefillEndpoint.captureRouteProjectionInputs().queue();
+            return "Expected Decode-blocked FIFO " + expected + ", observed "
+                    + queue.activeItems().stream().map(item -> item.requestId()).toList()
+                    + ", block=" + queue.admissionBlock() + ", submitted=" + fixture.submission.requestIds();
+        });
     }
 
 @ParameterizedTest
