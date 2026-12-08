@@ -113,58 +113,13 @@ def _is_resource_exhaustion(error: BaseException) -> bool:
     )
 
 
-# Keep this list synchronized with isExplicitGrammarParseError() in
-# rtp_llm/cpp/engine_base/grammar/XGrammarBackend.cc.
-_DETERMINISTIC_GRAMMAR_ERROR_MARKERS = (
-    "invalid json",
-    "json parse",
-    "json parsing error",
-    "failed to parse json",
-    "json syntax error",
-    "json lexer error",
-    "invalid regex",
-    "regex parse",
-    "regex parsing error",
-    "failed to parse regex",
-    "regex syntax error",
-    "regex lexer error",
-    "invalid ebnf",
-    "ebnf parse",
-    "ebnf parsing error",
-    "ebnf lexer error",
-    "failed to parse ebnf",
-    "ebnf syntax error",
-    "invalid grammar",
-    "grammar parse",
-    "grammar parsing error",
-    "grammar lexer error",
-    "grammar syntax error",
-    "invalid structural tag",
-    "structural tag parse",
-    "structural tag parsing error",
-    "structural tag syntax error",
-    "structural tag lexer error",
-)
-
-
-def _is_deterministic_grammar_error(error: BaseException) -> bool:
-    if isinstance(error, (json.JSONDecodeError, ValueError, TypeError)):
-        return True
-    error_name = type(error).__name__.lower()
-    message = str(error).lower()
-    if "invalid" in error_name and any(
-        subject in error_name for subject in ("json", "regex", "grammar", "structural")
-    ):
-        return True
-    return any(marker in message for marker in _DETERMINISTIC_GRAMMAR_ERROR_MARKERS)
-
-
 def _compile_exception_reply(error: Exception) -> tuple[_WorkerStatus, bool, str]:
     """Classify a caught worker compile failure without poisoning invalid caches."""
     message = (str(error) or type(error).__name__)[:_MAX_COMPILE_ERROR_MESSAGE_LENGTH]
     if _is_resource_exhaustion(error):
         return _WorkerStatus.OVERLOADED, True, message
-    if _is_deterministic_grammar_error(error):
+    # xgrammar also raises plain RuntimeError for unsupported grammar constructs.
+    if isinstance(error, (RuntimeError, ValueError, TypeError)):
         return _WorkerStatus.INVALID, False, message
     # Ordinary runtime/transport failures are not evidence that the grammar is bad.
     return _WorkerStatus.UNAVAILABLE, True, message
