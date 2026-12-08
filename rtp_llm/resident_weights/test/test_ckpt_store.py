@@ -1567,7 +1567,9 @@ class DistributedClusterTest(tu.CkptTestBase):
         fake_sock = type("S", (), {"close": lambda self: None})()
         with patch.object(
             ckpt_rdma, "qp_create", return_value=(1, {"dev": "d"})
-        ), patch.object(ckpt_rdma, "qp_destroy", return_value=None):
+        ), patch.object(ckpt_rdma, "qp_destroy", return_value=None), patch.object(
+            ckpt_rdma, "close_ctx", return_value=None
+        ):
             with patch.object(
                 cli,
                 "_rpc",
@@ -1591,7 +1593,7 @@ class DistributedClusterTest(tu.CkptTestBase):
             ):
                 self.assertIsNone(cli._get_rdma_peer("127.0.0.3", 61234))
             self.assertIn(("127.0.0.3", 61234), cli._rdma_disabled)
-        cli.close()
+            cli.close()
 
         # 4. Old peer heartbeat without 'inv' cap / 'known_epoch' receives no inv_keys bloat.
         d_hb = tu.make_daemon(
