@@ -741,12 +741,14 @@ void TransferWorkLoop::finish(Entry& entry) {
     // Context ready precedes callback return. Neither permits early reuse of
     // admission capacity or destruction of the callback's captured resources.
     entries_.erase(entry.position);
+    // Record finalize stage metrics before releasing entry_count_ so
+    // waitForIdle() and shutdown observers never race with timer finalization.
+    finalize_timer.finish(true);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         --entry_count_;
         cv_.notify_all();
     }
-    finalize_timer.finish(true);
 }
 
 void TransferWorkLoop::cancelStaging() {
