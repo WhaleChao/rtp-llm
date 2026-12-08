@@ -8,7 +8,7 @@ import logging
 import operator
 import os
 from threading import Lock
-from typing import Optional, Protocol
+from typing import Any, Callable, Dict, Mapping, Optional, Protocol
 from urllib.parse import urlsplit
 
 
@@ -25,48 +25,97 @@ _KNOWN_HOSTS = frozenset(
 )
 
 _logger = logging.getLogger(__name__)
-_lock = Lock()
-_metrics = None
+
+
+def _resolve_cluster_tag(default_tags: Mapping[str, str]) -> str:
+    from rtp_llm.aios.kmonitor.python_client.kmonitor.utils.hippo_helper import (
+        HippoHelper,
+    )
+
+    for key in ("cluster", "hippo_cluster"):
+        raw = default_tags.get(key)
+        value = raw.strip() if raw else ""
+        if value and value.lower() != "unknown":
+            return value
+    cluster = HippoHelper.get_cluster()
+    return cluster if cluster else "unknown"
+
+
+def _create_default_monitor() -> Any:
+    from rtp_llm.aios.kmonitor.python_client.kmonitor.kmonitor import KMonitor
+
+    return KMonitor()
+
+
+def _create_isolated_worker_monitor() -> Any:
+    from rtp_llm.aios.kmonitor.python_client.kmonitor.kmonitor import KMonitor
+    from rtp_llm.aios.kmonitor.python_client.kmonitor.report_worker import ReportWorker
+
+    # Spawned preprocessing workers import the service reporter but never enter
+    # its serving state. Inject a dedicated ReportWorker instead of mutating
+    # the process-global report_worker singleton.
+    worker = ReportWorker(lifecycle_name="python-kmonitor-media-worker")
+    return KMonitor(worker=worker)
+
+
+class MediaDownloadMetrics:
+    """Thread-safe media download metric recorder with injectable KMonitor."""
+
+    def __init__(self, monitor_factory: Optional[Callable[[], Any]] = None) -> None:
+        self._lock = Lock()
+        self._monitor_factory = monitor_factory or _create_default_monitor
+        self._metrics: Optional[Dict[str, Any]] = None
+        self._isolated_worker_enabled = False
+
+    def use_isolated_worker(self) -> None:
+        """Bind this recorder to an isolated ReportWorker (idempotent)."""
+        with self._lock:
+            if self._isolated_worker_enabled:
+                return
+            self._isolated_worker_enabled = True
+            self._monitor_factory = _create_isolated_worker_monitor
+            self._metrics = None
+
+    def _initialize_metrics(self) -> Dict[str, Any]:
+        monitor = self._monitor_factory()
+        cluster = _resolve_cluster_tag(monitor.default_tags)
+        base_tags = {"cluster": cluster}
+        return {
+            _HTTP_RESPONSES: monitor.register_acc_metric(
+                _HTTP_RESPONSES,
+                {**base_tags, "status": "unknown", "storage_domain": "unknown"},
+            ),
+            _PAYLOAD_BYTES: monitor.register_acc_metric(
+                _PAYLOAD_BYTES,
+                {**base_tags, "transport": "unknown", "storage_domain": "unknown"},
+            ),
+        }
+
+    def get_metrics(self) -> Dict[str, Any]:
+        if self._metrics is not None:
+            return self._metrics
+        with self._lock:
+            if self._metrics is None:
+                try:
+                    self._metrics = self._initialize_metrics()
+                except Exception:
+                    _logger.warning(
+                        "Could not initialize media download metrics", exc_info=True
+                    )
+                    self._metrics = {}
+            return self._metrics
+
+
+_default_metrics = MediaDownloadMetrics()
 
 
 def use_worker_media_metrics() -> None:
-    """Enable the existing reporter in a spawned preprocessing worker."""
-    from rtp_llm.aios.kmonitor.python_client.kmonitor.report_worker import report_worker
-
-    # This process imports the service reporter but never enters its serving state.
-    report_worker.before_report = None
+    """Enable an isolated reporter in a spawned preprocessing worker."""
+    _default_metrics.use_isolated_worker()
 
 
-def _initialize_metrics():
-    from rtp_llm.aios.kmonitor.python_client.kmonitor.kmonitor import KMonitor
-
-    monitor = KMonitor()
-    tags = {} if monitor.default_tags.get("cluster") else {"cluster": "unknown"}
-    return {
-        _HTTP_RESPONSES: monitor.register_acc_metric(
-            _HTTP_RESPONSES, {**tags, "status": "unknown", "storage_domain": "unknown"}
-        ),
-        _PAYLOAD_BYTES: monitor.register_acc_metric(
-            _PAYLOAD_BYTES,
-            {**tags, "transport": "unknown", "storage_domain": "unknown"},
-        ),
-    }
-
-
-def _get_metrics():
-    global _metrics
-    if _metrics is not None:
-        return _metrics
-    with _lock:
-        if _metrics is None:
-            try:
-                _metrics = _initialize_metrics()
-            except Exception:
-                _logger.warning(
-                    "Could not initialize media download metrics", exc_info=True
-                )
-                _metrics = {}
-        return _metrics
+def _get_metrics() -> Dict[str, Any]:
+    return _default_metrics.get_metrics()
 
 
 def _record(name, domain, label, value) -> None:
