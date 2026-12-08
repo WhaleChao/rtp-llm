@@ -1910,18 +1910,21 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             config.queueScheduler().setDecision(org.flexlb.config.DecisionPolicyConfig.single());
         }
         try (Fixture fixture = new Fixture(null, config)) {
-            fixture.submission.blockPreparation();
+            // Establish the worker backlog with a real Prefill KV wait, outside the request-slot lock.
+            var lowKv = statusResponse(RoleType.PREFILL, 2L, false);
+            lowKv.setAvailableKvCacheTokens(0L);
+            fixture.runtime.applyStatus(fixture.prefillStatus, lowKv);
             var a = fixture.runtime.scheduler().submit(fixture.context(993_101L, 50, 50L));
-            assertTrue(fixture.submission.awaitPreparation(2, TimeUnit.SECONDS));
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 1, 2_000L);
             fixture.runtime.applyStatus(fixture.decodeStatus, statusResponse(RoleType.DECODE, 2L, true));
             var d2 = (DecodeEndpoint) publishEndpoint(fixture.runtime.endpointRegistry(), RoleType.DECODE,
                     "127.0.0.2:18081", initializedStatus(RoleType.DECODE, "127.0.0.2", 18081));
             var b = fixture.runtime.scheduler().submit(fixture.context(993_102L, 50, 500L));
             awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 2, 2_000L);
-            var lowKv = statusResponse(RoleType.PREFILL, 2L, false);
-            lowKv.setAvailableKvCacheTokens(100L);
-            fixture.runtime.applyStatus(fixture.prefillStatus, lowKv);
-            fixture.submission.unblockPreparation();
+            var partialKv = statusResponse(RoleType.PREFILL, 3L, false);
+            partialKv.setAvailableKvCacheTokens(100L);
+            fixture.runtime.applyStatus(fixture.prefillStatus, partialKv);
+            Response first = a.get(2, TimeUnit.SECONDS);
             awaitCondition(() -> "Prefill KV capacity exhausted".equals(
                     fixture.prefillEndpoint.queueWaitDiagnostics().get("cause")), 2_000L);
             var before = fixture.prefillEndpoint.captureRouteProjectionInputs();
@@ -1933,7 +1936,6 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             org.junit.jupiter.api.Assertions.assertSame(before,
                     fixture.prefillEndpoint.captureRouteProjectionInputs(),
                     "unchanged Decode heartbeats must not invalidate Prefill work prediction");
-            Response first = a.get(2, TimeUnit.SECONDS);
             assertTrue(first.isSuccess());
             assertEquals("127.0.0.2:18081", decodeAddress(first));
             assertFalse(b.isDone());
@@ -1959,7 +1961,7 @@ private static DecodeEndpoint.EngineDispatchPermit takeDecodeSlot(
             if (recovery.equals("recover")) {
                 assertFalse(b.isDone());
                 fixture.runtime.applyStatus(fixture.prefillStatus,
-                        statusResponse(RoleType.PREFILL, 3L, false));
+                        statusResponse(RoleType.PREFILL, 4L, false));
                 assertTrue(b.get(2, TimeUnit.SECONDS).isSuccess());
                 assertEquals(List.of("993101", "993102"), fixture.submission.requestIds());
             }

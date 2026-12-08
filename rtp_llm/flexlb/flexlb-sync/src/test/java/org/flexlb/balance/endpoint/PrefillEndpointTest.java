@@ -32,6 +32,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -1776,10 +1777,17 @@ class PrefillEndpointTest {
         org.flexlb.balance.scheduler.SchedulingTestConfig.usePrefillCostOrder(config);
         config.getDispatcher().setMaxInflightPerPrefillWorker(2);
         var deliveries = new java.util.concurrent.LinkedBlockingQueue<DeliveryResult>();
+        // Start the next dispatch decision only after both contenders are in the queue.
+        var dispatchBacklog = new CompletableFuture<Void>();
         var runtime = new EndpointTestSupport.TestRequestRuntime() {
+            private int completedRoutes;
+
             @Override
             void onCompleted(DeliveryClaim claim, DeliveryResult result) {
                 deliveries.add(result);
+                if (++completedRoutes == 2) {
+                    dispatchBacklog.join();
+                }
             }
         };
         var worker = new PrefillEndpoint(EndpointTestSupport.workerStatus(RoleType.PREFILL, "127.0.0.4", 8080, 8090),
@@ -1800,6 +1808,7 @@ class PrefillEndpointTest {
             assertEquals(List.of(hot, queuedCold), worker.captureQueueSnapshot().items());
 
             assertTrue(worker.releaseCommittedItem(first));
+            dispatchBacklog.complete(null);
             assertEquals(DeliveryResult.delivered(), deliveries.poll(2, TimeUnit.SECONDS));
             assertEquals(List.of(queuedCold), worker.captureQueueSnapshot().items());
             assertTrue(worker.releaseCommittedItem(hot));
@@ -1807,6 +1816,7 @@ class PrefillEndpointTest {
             assertTrue(worker.releaseCommittedItem(queuedCold));
             assertTrue(worker.releaseCommittedItem(cold));
         } finally {
+            dispatchBacklog.complete(null);
             worker.close();
         }
     }
