@@ -112,10 +112,11 @@ def _v41_norm_quant_kernel(
         amax = tl.maximum(tl.max(tl.abs(grouped), 1), 2.0**-126)
         if legacy:
             raw = tl.maximum(amax / 448.0, 1.0e-10)
-            exponent = tl.ceil(tl.log2(raw)).to(tl.int32)
-            scale = tl.exp2(exponent.to(tl.float32))
+            scale = tl.exp2(tl.ceil(tl.log2(raw)))
             scaled = grouped / scale[:, None]
-            biased = exponent + 127
+            # Extract the IEEE-754 exponent directly: exact for finite power-of-2
+            # scales and well-defined 0xFF (255) for +inf without fptosi UB.
+            biased = (scale.to(tl.int32, bitcast=True) >> 23) & 0xFF
         else:
             # Match native v2 fast_log2_ceil/fast_pow2 with CUDA13 FTZ.
             # A subnormal raw scale becomes zero: byte=0, reciprocal=2**127.
