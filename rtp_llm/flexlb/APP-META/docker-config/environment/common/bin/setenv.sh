@@ -75,7 +75,7 @@ jvm_memory_mb() {
     fi
     number=$((10#${BASH_REMATCH[1]}))
     unit=${BASH_REMATCH[2]}
-    if (( number == 0 )) || [[ -z $unit && $pool != direct ]]; then
+    if ((number == 0)) || [[ -z $unit && $pool != direct ]]; then
         echo "ERROR: invalid JVM $pool size: $size (expected a positive size with a k/m/g unit for heap)" >&2
         return 1
     fi
@@ -95,27 +95,27 @@ configure_jvm_memory() {
     local profile_heap_mb heap_limit_mb direct_mb native_mb
     local heap_size initial_heap_mb max_heap_mb
 
-    if (( total_mb <= 2048 )); then
+    if ((total_mb <= 2048)); then
         metaspace_mb=$((total_mb / 8))
         code_cache_mb=$((total_mb / 16))
-    elif (( total_mb <= 16384 )); then
+    elif ((total_mb <= 16384)); then
         metaspace_mb=$((total_mb / 32))
         code_cache_mb=$((total_mb / 32))
     else
         # Below 16 GiB the old heap was at most 5/8. Above it, keep the
         # old fixed-size profile and its cap (including the old 2 GiB direct pool).
-        if (( total_mb <= 24576 )); then
+        if ((total_mb <= 24576)); then
             profile_heap_mb=$((12 * 1024))
-        elif (( total_mb <= 32768 )); then
+        elif ((total_mb <= 32768)); then
             profile_heap_mb=$((18 * 1024))
         else
             profile_heap_mb=$((32 * 1024))
         fi
         heap_limit_mb=$((total_mb - native_reserve_mb - metaspace_mb - code_cache_mb - 2048))
-        if (( profile_heap_mb > heap_limit_mb )); then
+        if ((profile_heap_mb > heap_limit_mb)); then
             profile_heap_mb=$heap_limit_mb
         fi
-        if (( profile_heap_mb > heap_mb )); then
+        if ((profile_heap_mb > heap_mb)); then
             heap_mb=$profile_heap_mb
         fi
     fi
@@ -124,11 +124,11 @@ configure_jvm_memory() {
     if [[ -n ${FLEXLB_JVM_MAX_DIRECT:-} ]]; then
         direct_mb=$(jvm_memory_mb "$FLEXLB_JVM_MAX_DIRECT" direct) || return 1
         heap_limit_mb=$((heap_limit_mb - direct_mb))
-        if (( heap_mb > heap_limit_mb )); then
+        if ((heap_mb > heap_limit_mb)); then
             heap_mb=$heap_limit_mb
         fi
     fi
-    if (( heap_mb <= 0 )); then
+    if ((heap_mb <= 0)); then
         echo "ERROR: no JVM heap fits in ${total_mb} MiB with the configured memory reserves" >&2
         return 1
     fi
@@ -139,7 +139,7 @@ configure_jvm_memory() {
     max_heap_mb=$heap_mb
     if [[ -n $SERVICE_JVM_XMX ]]; then
         max_heap_mb=$(jvm_memory_mb "$SERVICE_JVM_XMX" "maximum heap") || return 1
-        if (( max_heap_mb > heap_limit_mb )); then
+        if ((max_heap_mb > heap_limit_mb)); then
             echo "ERROR: heap $SERVICE_JVM_XMX exceeds the ${heap_limit_mb} MiB available after reserving direct and native memory" >&2
             return 1
         fi
@@ -148,29 +148,32 @@ configure_jvm_memory() {
     fi
     if [[ -n $SERVICE_JVM_XMS ]]; then
         initial_heap_mb=$(jvm_memory_mb "$SERVICE_JVM_XMS" "initial heap") || return 1
-        if (( initial_heap_mb > max_heap_mb )); then
+        if ((initial_heap_mb > max_heap_mb)); then
             echo "ERROR: JVM initial heap $SERVICE_JVM_XMS exceeds maximum heap $SERVICE_JVM_XMX" >&2
             return 1
         fi
-    elif (( heap_mb >= max_heap_mb )); then
+    elif ((heap_mb >= max_heap_mb)); then
         SERVICE_JVM_XMS=$SERVICE_JVM_XMX
     else
         SERVICE_JVM_XMS=${heap_mb}m
     fi
 
-    # Split the space outside the effective Xmx, including an explicit Xmx.
-    if [[ -z ${FLEXLB_JVM_MAX_DIRECT:-} ]]; then
-        direct_mb=$(((total_mb - max_heap_mb) / 2))
-    fi
-    native_mb=$((total_mb - max_heap_mb - direct_mb))
-    if (( total_mb <= 2048 && native_mb < metaspace_mb + code_cache_mb + native_reserve_mb )); then
+    local off_heap_mb=$((total_mb - max_heap_mb))
+    local direct_target_mb=${direct_mb:-$((off_heap_mb / 2))}
+    native_mb=$((off_heap_mb - direct_target_mb))
+    if ((total_mb <= 2048 && native_mb < metaspace_mb + code_cache_mb + native_reserve_mb)); then
         # The small-container profile splits native space 2:1:2 among
         # metaspace, code cache and other native allocations.
         metaspace_mb=$((native_mb * 2 / 5))
         code_cache_mb=$((native_mb / 5))
     fi
-    if (( direct_mb <= 0 || metaspace_mb <= 0 || code_cache_mb <= 0 ||
-          native_mb <= metaspace_mb + code_cache_mb )); then
+    local direct_limit_mb=$((off_heap_mb - metaspace_mb - code_cache_mb))
+    if [[ -z ${FLEXLB_JVM_MAX_DIRECT:-} ]]; then
+        direct_mb=$((direct_target_mb < direct_limit_mb ? direct_target_mb : direct_limit_mb))
+    fi
+    # Other native allocations, such as thread stacks, also need room to run.
+    if ((direct_mb <= 0 || metaspace_mb <= 0 || code_cache_mb <= 0 || \
+        direct_mb >= direct_limit_mb)); then
         echo "ERROR: insufficient memory for JVM native pools in ${total_mb} MiB" >&2
         return 1
     fi
