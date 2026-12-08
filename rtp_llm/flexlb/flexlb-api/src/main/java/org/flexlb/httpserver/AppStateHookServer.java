@@ -37,14 +37,23 @@ public class AppStateHookServer {
             GracefulLifecycleReporter lifecycleReporter) {
         this.applicationLifecycle = applicationLifecycle;
         this.lifecycleReporter = lifecycleReporter;
+        this.localAddress = resolveLocalAddress();
     }
 
     @EventListener(ApplicationReadyEvent.class)
     public void onApplicationReady() {
+        InetAddress resolved = resolveLocalAddress();
+        if (resolved != null) {
+            localAddress = resolved;
+        }
+    }
+
+    private static InetAddress resolveLocalAddress() {
         try {
-            localAddress = InetAddress.getLocalHost();
+            return InetAddress.getLocalHost();
         } catch (Exception e) {
             log.warn("Failed to get local host address", e);
+            return null;
         }
     }
 
@@ -137,7 +146,14 @@ public class AppStateHookServer {
         if (remoteAddress.isLoopbackAddress()) {
             return false;
         }
-        return !remoteAddress.equals(localAddress);
+        InetAddress allowed = localAddress;
+        if (allowed == null) {
+            allowed = resolveLocalAddress();
+            if (allowed != null) {
+                localAddress = allowed;
+            }
+        }
+        return !remoteAddress.equals(allowed);
     }
 
     private static Mono<ServerResponse> buildErrorResponse(String handler) {

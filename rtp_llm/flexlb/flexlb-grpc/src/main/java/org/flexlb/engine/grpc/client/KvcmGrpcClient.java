@@ -265,19 +265,21 @@ public class KvcmGrpcClient {
                 .addAllBlockCacheKeys(blockCacheKeys)
                 .addAllMedium(config.getMedium())
                 .setGlobalKvsHostCount(config.getTopKHostCount());
-        if (config.isEnableP2p()) {
-            builder.setEnableP2P(true);
-        } else if (config.getTopKHostCount() > 0) {
-            // New KVCM masters read packed StorageType values on tag 8. Legacy masters
-            // read a varint bool there and ignore the length-delimited representation.
-            var filters = org.flexlb.kvcm.grpc.BackendFilters.newBuilder();
-            for (var backend : config.getBackendTypes()) {
-                filters.addBackendTypes(StorageType.valueOf(backend.name()));
-            }
-            try {
-                builder.mergeFrom(filters.build().toByteString());
-            } catch (com.google.protobuf.InvalidProtocolBufferException error) {
-                throw new IllegalStateException("Invalid generated KVCM backend filter", error);
+        if (config.getTopKHostCount() > 0) {
+            if (config.isEnableP2p()) {
+                builder.setEnableP2P(true);
+            } else {
+                // New KVCM masters read packed StorageType values on tag 8. Legacy masters
+                // read a varint bool there and ignore the length-delimited representation.
+                var filters = org.flexlb.kvcm.grpc.BackendFilters.newBuilder();
+                for (var backend : config.getBackendTypes()) {
+                    filters.addBackendTypes(StorageType.valueOf(backend.name()));
+                }
+                try {
+                    builder.mergeFrom(filters.build().toByteString());
+                } catch (com.google.protobuf.InvalidProtocolBufferException error) {
+                    throw new IllegalStateException("Invalid generated KVCM backend filter", error);
+                }
             }
         }
         GetHostCacheStateRequest request = builder.build();

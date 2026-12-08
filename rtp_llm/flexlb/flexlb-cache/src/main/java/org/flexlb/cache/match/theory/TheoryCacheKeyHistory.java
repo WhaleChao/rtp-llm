@@ -35,7 +35,7 @@ public class TheoryCacheKeyHistory {
                         .getRecentKeyWindow();
         this.historyDurationMs = historyConfig.getDurationMs();
         this.configuredMaxKeyOccurrences =
-                Math.min(Integer.MAX_VALUE - 8L, historyConfig.getMaxKeyOccurrences());
+                Math.min(RecentCacheKeyWindow.MAX_CACHE_KEYS, historyConfig.getMaxKeyOccurrences());
     }
 
     /**
@@ -76,7 +76,10 @@ public class TheoryCacheKeyHistory {
     private OptionalLong estimateHistoryCapacity() {
         Collection<WorkerStatus> prefillWorkers =
                 workerStatusProvider.getWorkerStatuses(RoleType.PREFILL, null);
-        if (prefillWorkers.isEmpty()) {
+        if (prefillWorkers == null || prefillWorkers.isEmpty()) {
+            prefillWorkers = workerStatusProvider.getWorkerStatuses(RoleType.PDFUSION, null);
+        }
+        if (prefillWorkers == null || prefillWorkers.isEmpty()) {
             return OptionalLong.empty();
         }
         WorkerStatus representativePrefillWorker = prefillWorkers.iterator().next();

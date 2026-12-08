@@ -16,7 +16,10 @@ import java.util.function.LongSupplier;
 @Slf4j
 public class RecentCacheKeyWindow {
     private static final int MIN_HASH_TABLE_SIZE = 16;
+    private static final int MAX_HASH_TABLE_SIZE = 1 << 30;
     private static final double HASH_LOAD_FACTOR = 0.67D;
+    /** Maximum unique keys that stay within {@link #HASH_LOAD_FACTOR} on a single-array table. */
+    public static final int MAX_CACHE_KEYS = (int) Math.floor(MAX_HASH_TABLE_SIZE * HASH_LOAD_FACTOR);
     private static final byte EMPTY = 0;
     private static final byte USED = 1;
 
@@ -39,9 +42,9 @@ public class RecentCacheKeyWindow {
         if (timeWindowMs <= 0L) {
             throw new IllegalArgumentException("timeWindowMs must be positive");
         }
-        if (maxCacheKeys <= 0L || maxCacheKeys > Integer.MAX_VALUE) {
+        if (maxCacheKeys <= 0L || maxCacheKeys > MAX_CACHE_KEYS) {
             throw new IllegalArgumentException(
-                    "maxCacheKeys must be between 1 and " + Integer.MAX_VALUE);
+                    "maxCacheKeys must be between 1 and " + MAX_CACHE_KEYS);
         }
         this.timeWindowMs = timeWindowMs;
         this.maxCacheKeys = Math.toIntExact(maxCacheKeys);
@@ -110,8 +113,11 @@ public class RecentCacheKeyWindow {
     private void retainCacheKey(long cacheKey, long nowMs) {
         int existingSlot = findSlot(cacheKey);
         if (existingSlot >= 0) {
-            tableLastSeenTimestampMs[existingSlot] = nowMs;
-            siftExpirationHeapDown(tableHeapIndexes[existingSlot]);
+            long updatedTimestampMs = Math.max(tableLastSeenTimestampMs[existingSlot], nowMs);
+            if (updatedTimestampMs != tableLastSeenTimestampMs[existingSlot]) {
+                tableLastSeenTimestampMs[existingSlot] = updatedTimestampMs;
+                siftExpirationHeapDown(tableHeapIndexes[existingSlot]);
+            }
             return;
         }
         if (uniqueSize == maxCacheKeys) {

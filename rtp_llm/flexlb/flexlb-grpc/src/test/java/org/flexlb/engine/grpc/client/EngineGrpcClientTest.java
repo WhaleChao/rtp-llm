@@ -39,6 +39,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -402,6 +403,43 @@ class EngineGrpcClientTest {
         } finally {
             client.shutdown();
             server.shutdownNow().awaitTermination(2, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void kvcmDiscoveryRefreshRetainsOnDemandCacheStatusChannels() {
+        EngineAddressResolver addressResolver = mock(EngineAddressResolver.class);
+        GrpcChannelFactory channelFactory = mock(GrpcChannelFactory.class);
+        GrpcReporter grpcReporter = mock(GrpcReporter.class);
+        CacheMatchConfiguration cacheConfig = mock(CacheMatchConfiguration.class);
+        when(cacheConfig.isKvcmEnabled()).thenReturn(true);
+
+        ManagedChannel cacheChannel = mock(ManagedChannel.class);
+        ManagedChannel otherChannel = mock(ManagedChannel.class);
+        when(channelFactory.create(any())).thenReturn(otherChannel);
+        when(channelFactory.createKvCacheStatus(any())).thenReturn(cacheChannel);
+
+        EngineGrpcClient client =
+                new EngineGrpcClient(addressResolver, channelFactory, grpcReporter, cacheConfig);
+        try {
+            WorkerHost host = new WorkerHost("10.0.0.1", 8080, 8081, 8085, 18002, "", "", "");
+            client.onAddressUpdate(List.of(host));
+
+            // Create on-demand cache status channel under KVCM, then trigger periodic refresh.
+            client.getCacheStatusAsync(
+                    "10.0.0.1",
+                    18002,
+                    EngineRpcService.CacheVersionPB.newBuilder()
+                            .setLatestCacheVersion(-1L)
+                            .setNeedCacheKeys(false)
+                            .build(),
+                    1_000L);
+            client.onAddressUpdate(List.of(host));
+
+            verify(cacheChannel, never()).shutdown();
+            verify(cacheChannel, never()).shutdownNow();
+        } finally {
+            client.shutdown();
         }
     }
 }

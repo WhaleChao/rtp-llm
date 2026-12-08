@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.flexlb.service.config.merger.FlexlbConfigMerger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -889,5 +891,54 @@ class ConfigServiceTest {
             assertThrows(ConfigValidationException.class,
                     () -> ConfigTestFixtures.parse(patch), patch);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {800_000_000L, 1_100_000_000L})
+    void validatorRejectsMaxKeyOccurrencesExceedingSingleArrayLoadFactorCap(
+            long maxKeyOccurrences) {
+        FlexlbConfig config = new FlexlbConfig();
+        config.getObservability()
+                .getCacheHit()
+                .getRecentKeyWindow()
+                .setMaxKeyOccurrences(maxKeyOccurrences);
+
+        assertThrows(
+                ConfigValidationException.class,
+                () -> FlexlbConfigValidator.validate(config),
+                "maxKeyOccurrences above single-array 0.67 load-factor capacity (719_407_022) must fail fast at startup");
+    }
+
+    @Test
+    void validatorRejectsLocalGlobalCacheRemoteKvsWhenRecentKeyWindowWriteDisabled() {
+        FlexlbConfig config = new FlexlbConfig();
+        LocalGlobalCacheMatchingConfig localGlobal = new LocalGlobalCacheMatchingConfig();
+        localGlobal.setRemoteKvsEnabled(true);
+        config.setCacheMatching(localGlobal);
+        config.getObservability().getCacheHit().getRecentKeyWindow().setWriteEnabled(false);
+
+        assertThrows(
+                ConfigValidationException.class,
+                () -> FlexlbConfigValidator.validate(config),
+                "LOCAL_GLOBAL_CACHE with remoteKvsEnabled=true depends on recentKeyWindow.writeEnabled=true");
+    }
+
+    @Test
+    void strictConfigMergeRejectsConflictingTopKHostCountAndGlobalKvsHostCount() {
+        String conflictingJson =
+                """
+                {
+                  "cacheMatching": {
+                    "type": "KVCM",
+                    "topKHostCount": 3,
+                    "globalKvsHostCount": 5
+                  }
+                }
+                """;
+
+        assertThrows(
+                ConfigValidationException.class,
+                () -> FlexlbConfigMerger.merge(new FlexlbConfig(), conflictingJson, "test"),
+                "Providing both topKHostCount and legacy alias globalKvsHostCount must fail instead of silently depending on JSON key order");
     }
 }

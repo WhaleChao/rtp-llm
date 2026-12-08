@@ -35,9 +35,6 @@ public class EngineSyncRunner implements Runnable {
 
     private static final Logger logger = LoggerFactory.getLogger("syncLogger");
 
-    /** Decode engines only need cache metadata once per second. */
-    private static final long DECODE_CACHE_METADATA_INTERVAL_MS = 1_000L;
-
     private final String modelName;
 
     private final WorkerDirectory workerDirectory;
@@ -349,19 +346,8 @@ public class EngineSyncRunner implements Runnable {
     }
 
     private boolean shouldPollCache() {
-        if (roleType == RoleType.DECODE) {
-            long intervalCycles =
-                    Math.max(
-                            1L + (DECODE_CACHE_METADATA_INTERVAL_MS - 1L)
-                                    / syncEngineStatusInterval,
-                            1L);
-            return syncCycleId % intervalCycles == 0L;
-        }
-        if (kvcmEnabled) {
+        if (kvcmEnabled || !roleType.requiresCacheKeys()) {
             return false;
-        }
-        if (!roleType.requiresCacheKeys()) {
-            return true;
         }
         long roundInterval =
                 Math.max(
@@ -416,11 +402,8 @@ public class EngineSyncRunner implements Runnable {
                     "Skip status check for worker: {}, previous request in progress", workerIpPort);
         }
 
-        boolean cacheMetadataMissing =
-                roleType == RoleType.DECODE && workerStatus.getCacheStatus() == null;
-        boolean pollWorkerCache = pollCache || cacheMetadataMissing;
         WorkerStatus.PollLease cachePollLease =
-                pollWorkerCache ? workerStatus.tryBeginCachePoll() : null;
+                pollCache ? workerStatus.tryBeginCachePoll() : null;
         if (cachePollLease != null) {
             boolean handedOff = false;
             try {

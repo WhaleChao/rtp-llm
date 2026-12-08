@@ -1405,6 +1405,7 @@ public final class JavaMockEngineCluster {
                     .setRunningQueryLen((int) runningCount)
                     .setAvailableKvCache(availableKvTokens())
                     .setTotalKvCache(totalKvTokens)
+                    .setBlockSize(performance.blockSize())
                     .setStatusVersion(statusVersion.incrementAndGet())
                     .setLatestFinishedVersion(latestVersion)
                     .setDpSize(1)
@@ -2101,6 +2102,20 @@ public final class JavaMockEngineCluster {
                 throw new UnsupportedOperationException(
                         "priority Cancel is only implemented by the original Prefill");
             }
+            return cancelRequestState(requestId);
+        }
+
+        private CancelResult cancelGrpcRequest(long requestId) {
+            if (roleType == EngineRpcService.RoleTypePB.ROLE_TYPE_DECODE) {
+                FastRpcService upstream = upstreamPrefillOwners.get(requestId);
+                if (upstream != null) {
+                    return upstream.cancelRequest(requestId);
+                }
+            }
+            return cancelRequestState(requestId);
+        }
+
+        private CancelResult cancelRequestState(long requestId) {
             if (hasPriorityCancelledRequestId(requestId)) {
                 stats.cancelCensusAlreadyCancelled.increment();
                 return new CancelResult(true, null, true);
@@ -4037,6 +4052,7 @@ public final class JavaMockEngineCluster {
                     .setVersion(cacheVersion.get());
             if (request.getNeedCacheKeys()) {
                 for (Long key : cache.snapshotKeys()) {
+                    status.addCacheKeyList(key);
                     status.putCacheKeys(key, true);
                 }
             }
@@ -4405,7 +4421,7 @@ public final class JavaMockEngineCluster {
                     observer.onCompleted();
                     return;
                 }
-                CancelResult result = cancelRequest(request.getRequestId());
+                CancelResult result = cancelGrpcRequest(request.getRequestId());
                 EngineRpcService.CancelStatusPB status;
                 if (result.found()) {
                     status = EngineRpcService.CancelStatusPB.CANCEL_STATUS_ACCEPTED;

@@ -441,8 +441,11 @@ public class CostBasedPrefillStrategy {
                                 blockSize,
                                 roleType,
                                 group,
-                                masterElectService != null && masterElectService.isNeedConsistency() && masterElectService.isMaster()
-                                        ? masterElectService.getLeadershipEpoch() : null,
+                                masterElectService != null && masterElectService.isNeedConsistency()
+                                        ? (masterElectService.isMaster()
+                                                ? masterElectService.getLeadershipEpoch()
+                                                : -1L)
+                                        : null,
                                 balanceContext.getConfig().getCacheMatching() instanceof org.flexlb.config.LocalGlobalCacheMatchingConfig local
                                         ? local.isRemoteKvsEnabled() : null));
         CacheMatchResult observed =

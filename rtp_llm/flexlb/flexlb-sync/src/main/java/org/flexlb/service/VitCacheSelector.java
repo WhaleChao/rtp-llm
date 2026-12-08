@@ -21,6 +21,7 @@ import org.flexlb.telemetry.FlexlbTrace;
 import org.springframework.stereotype.Component;
 
 import javax.annotation.PostConstruct;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -87,12 +88,14 @@ public class VitCacheSelector {
     /** Revalidate the exact generation selected during the earlier ViT route. */
     public ServerStatus validate(BalanceContext ctx, String group) {
         try (var selected = routePinned(ctx, group, VitOperation.VALIDATE)) {
-            return selected == null ? errorStatus(StrategyErrorType.NO_VIT_WORKER) : selected.serverStatus();
+            return selected == null
+                    ? errorStatus(VitOperation.VALIDATE.failure)
+                    : selected.serverStatus();
         }
     }
 
     private enum VitOperation {
-        SELECT(StrategyErrorType.NO_VIT_WORKER), VALIDATE(StrategyErrorType.NO_VIT_WORKER),
+        SELECT(StrategyErrorType.NO_VIT_WORKER), VALIDATE(StrategyErrorType.VIT_ROUTE_STALE),
         INVALID_KEYS(StrategyErrorType.INVALID_REQUEST);
 
         private final StrategyErrorType failure;
@@ -174,9 +177,10 @@ public class VitCacheSelector {
             return selectByLoad(ctx, group, mediaCount, maxLoadAgeNanos, span);
         }
         var keys = List.copyOf(new LinkedHashSet<>(requestKeys));
-        var candidates = directory.candidates(group, keys);
-        // Rank and record cold-key placements together so concurrent requests share a placement.
+        // Capture candidates and record cold-key placements under the same lock so concurrent
+        // selections cannot overwrite newer placements with a stale pre-lock candidate snapshot.
         synchronized (pending) {
+            var candidates = directory.candidates(group, keys);
             return rankAndPin(ctx, group, keys, candidates, mediaCount, vit.getMaxExtraInflightInputs(), maxLoadAgeNanos, span);
         }
     }
@@ -281,7 +285,7 @@ public class VitCacheSelector {
             long maxLoadAgeNanos, Span span) {
         long now = System.currentTimeMillis();
         long nowNanos = System.nanoTime();
-        RankedCandidate bestCache = null;
+        List<RankedCandidate> rankedCandidates = new ArrayList<>(candidates.size());
         RankedCandidate lowestLoad = null;
         for (Candidate candidate : candidates.values()) {
             if (group != null && !Objects.equals(group, candidate.worker().getGroup())) {
@@ -304,19 +308,25 @@ public class VitCacheSelector {
             var ranked =
                     new RankedCandidate(
                             candidate, score, sample, load, ThreadLocalRandom.current().nextLong());
-            if (bestCache == null || RankedCandidate.CACHE_FIRST.compare(ranked, bestCache) < 0) {
-                bestCache = ranked;
-            }
+            rankedCandidates.add(ranked);
             if (lowestLoad == null || RankedCandidate.LOAD_FIRST.compare(ranked, lowestLoad) < 0) {
                 lowestLoad = ranked;
             }
         }
-        if (bestCache == null) {
+        if (lowestLoad == null) {
             return null;
         }
-        RankedCandidate choice =
-                bestCache.load() - lowestLoad.load() > maxExtraInflightInputs
-                        ? lowestLoad : bestCache;
+        long minLoad = lowestLoad.load();
+        RankedCandidate choice = lowestLoad;
+        for (RankedCandidate ranked : rankedCandidates) {
+            boolean withinBudget =
+                    minLoad == Long.MAX_VALUE
+                            || (ranked.load() != Long.MAX_VALUE
+                                    && ranked.load() - minLoad <= maxExtraInflightInputs);
+            if (withinBudget && RankedCandidate.CACHE_FIRST.compare(ranked, choice) < 0) {
+                choice = ranked;
+            }
+        }
         Candidate selected = choice.candidate();
         var worker = selected.worker();
         var result = pinRouteWorker(ctx, group, worker);
@@ -351,6 +361,9 @@ public class VitCacheSelector {
     }
 
     private boolean hasPendingPlacement(String key, Candidate candidate, long now) {
+        if (candidate == null || candidate.hasCachedImage(key)) {
+            return false;
+        }
         Placement placement = pending.getIfPresent(key);
         return placement != null && placement.matches(candidate, now);
     }

@@ -326,4 +326,57 @@ class MasterDiagnosticsServerTest {
         mergedClient.get().uri("/rtp_llm/debug/snapshot?include=scheduler").exchange()
                 .expectStatus().isOk();
     }
+
+    @Test
+    void reportsHealthyEvenWhenMonotonicPollTimestampIsNegative() {
+        EndpointRegistry registry = mock(EndpointRegistry.class);
+        WorkerStatus status =
+                WorkerStatus.createDiscovered(
+                        RoleType.PREFILL, "g1", "127.0.0.1", 8080, 9090, "site");
+        publishAliveStatus(status, RoleType.PREFILL);
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                status, "lastSuccessfulPollResponseUs", -123_456L);
+
+        PrefillEndpoint endpoint = mock(PrefillEndpoint.class);
+        when(endpoint.getStatus()).thenReturn(status);
+        Map<String, PrefillEndpoint> prefills = Map.of("127.0.0.1:8080", endpoint);
+        when(registry.snapshotPrefillEndpoints()).thenReturn(prefills, prefills);
+        when(registry.snapshotDecodeEndpoints()).thenReturn(Map.of(), Map.of());
+
+        MasterDiagnosticsServer server =
+                new MasterDiagnosticsServer(registry, mock(RequestScheduler.class));
+        WebTestClient client =
+                WebTestClient.bindToRouterFunction(server.diagnosticRoutes()).build();
+
+        client.get()
+                .uri("/rtp_llm/debug/snapshot")
+                .exchange()
+                .expectStatus()
+                .isOk()
+                .expectBody()
+                .jsonPath("$.components.workers.rows[0].healthy")
+                .isEqualTo(true);
+    }
+
+    private static void publishAliveStatus(WorkerStatus status, RoleType role) {
+        org.flexlb.dao.master.WorkerStatusResponse resp =
+                new org.flexlb.dao.master.WorkerStatusResponse();
+        resp.setRole(role);
+        resp.setAlive(true);
+        resp.setStatusVersion(1L);
+        resp.setLatestFinishedVersion(0L);
+        resp.setTotalKvCacheTokens(1024L);
+        resp.setAvailableKvCacheTokens(1024L);
+        resp.setRunningTaskInfo(Map.of());
+        resp.setFinishedTaskInfo(Map.of());
+        status.lock.lock();
+        try {
+            var obs = status.freezeStatusResponse(resp);
+            status.publishPreparedStatus(status.prepareNewStatus(obs));
+            status.recordSuccessfulPoll(true);
+            status.recordStatusApplied(System.nanoTime() / 1_000L);
+        } finally {
+            status.lock.unlock();
+        }
+    }
 }

@@ -34,7 +34,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -532,5 +534,102 @@ class GrpcWorkerStatusRunnerTest {
         WorkerDirectory directory = new WorkerDirectory(registry, Runnable::run);
         directory.currentOrDiscover(status.getRole(), status.routingAddress(), () -> status);
         return directory;
+    }
+
+    @Test
+    void vitWorkerStatusAliveFalseClearsStaleVitLoad() {
+        WorkerStatus status =
+                WorkerStatus.createDiscovered(RoleType.VIT, "g1", "10.0.0.1", 8080, 9090, "site");
+        status.recordVitLoad(OptionalLong.of(7L), 0L, System.nanoTime());
+
+        WorkerDirectory directory = mock(WorkerDirectory.class);
+        when(directory.isCurrentStatus(RoleType.VIT, status.routingAddress(), status))
+                .thenReturn(true);
+        WorkerEndpoint exactEndpoint = new WorkerEndpoint(status);
+        when(directory.exactEndpoint(RoleType.VIT, status.routingAddress(), status))
+                .thenReturn(exactEndpoint);
+
+        EngineGrpcService grpc = mock(EngineGrpcService.class);
+        EngineRpcService.WorkerStatusPB deadResponse =
+                EngineRpcService.WorkerStatusPB.newBuilder()
+                        .setRoleType(EngineRpcService.RoleTypePB.ROLE_TYPE_VIT)
+                        .setAlive(false)
+                        .setStatusVersion(1L)
+                        .setLatestFinishedVersion(0L)
+                        .build();
+        when(grpc.getWorkerStatusAsync(
+                        anyString(), anyInt(), anyLong(), anyLong(), eq(RoleType.VIT)))
+                .thenReturn(CompletableFuture.completedFuture(deadResponse));
+
+        WorkerStatus.PollLease lease = status.tryBeginStatusPoll();
+        GrpcWorkerStatusRunner runner =
+                new GrpcWorkerStatusRunner(
+                        "model",
+                        status.routingAddress(),
+                        9090,
+                        "site",
+                        RoleType.VIT,
+                        "g1",
+                        status,
+                        lease,
+                        directory,
+                        mock(EngineHealthReporter.class),
+                        grpc,
+                        1_000L,
+                        mock(CacheAwareService.class),
+                        Runnable::run);
+        runner.run();
+
+        assertNull(
+                status.vitLoad(),
+                "Reporting alive=false on a ViT worker must clear stale vitLoad");
+    }
+
+    @Test
+    void invalidWorkerRoleIsNotBlamedAsMasterStatusProcessingFailed() {
+        WorkerStatus status =
+                WorkerStatus.createDiscovered(
+                        RoleType.PREFILL, "g1", "10.0.0.1", 8080, 9090, "site");
+        WorkerDirectory directory = mock(WorkerDirectory.class);
+        when(directory.isCurrentStatus(RoleType.PREFILL, status.routingAddress(), status))
+                .thenReturn(true);
+
+        EngineGrpcService grpc = mock(EngineGrpcService.class);
+        EngineRpcService.WorkerStatusPB badRoleResponse =
+                EngineRpcService.WorkerStatusPB.newBuilder()
+                        .setRole("ROLE_TYPE_GARBAGE")
+                        .setAlive(true)
+                        .setStatusVersion(1L)
+                        .setLatestFinishedVersion(0L)
+                        .build();
+        when(grpc.getWorkerStatusAsync(
+                        anyString(), anyInt(), anyLong(), anyLong(), eq(RoleType.PREFILL)))
+                .thenReturn(CompletableFuture.completedFuture(badRoleResponse));
+
+        EngineHealthReporter reporter = mock(EngineHealthReporter.class);
+        WorkerStatus.PollLease lease = status.tryBeginStatusPoll();
+        GrpcWorkerStatusRunner runner =
+                new GrpcWorkerStatusRunner(
+                        "model",
+                        status.routingAddress(),
+                        9090,
+                        "site",
+                        RoleType.PREFILL,
+                        "g1",
+                        status,
+                        lease,
+                        directory,
+                        reporter,
+                        grpc,
+                        1_000L,
+                        mock(CacheAwareService.class),
+                        Runnable::run);
+        runner.run();
+
+        verify(reporter, never())
+                .reportStatusCheckerFail(
+                        eq(BalanceStatusEnum.MASTER_STATUS_PROCESSING_FAILED),
+                        anyString(),
+                        eq(RoleType.PREFILL));
     }
 }

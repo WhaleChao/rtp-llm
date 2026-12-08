@@ -503,4 +503,16 @@ class WorkerStatusTest {
             }
         }
     }
+
+    @Test
+    void estimateVitLoadDoesNotOverflowOnNegativeUnreportedDelta() {
+        long nowNanos = System.nanoTime();
+        WorkerStatus.VitLoad sample = new WorkerStatus.VitLoad(3L, 10L, nowNanos);
+
+        long load =
+                WorkerStatus.estimateVitLoad(
+                        sample, nowNanos + 1_000L, TimeUnit.SECONDS.toNanos(5), 8L);
+        assertNotEquals(Long.MAX_VALUE, load);
+        assertEquals(3L, load);
+    }
 }

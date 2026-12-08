@@ -15,6 +15,8 @@ import org.flexlb.util.PriorityNormalizer;
  */
 public final class FlexlbConfigValidator {
     private static final int MIN_STALE_TIMEOUT_TO_RPC_TIMEOUT_RATIO = 2;
+    /** Max entries fitting in a single 2^30-slot open-addressing hash table at 0.67 load factor. */
+    private static final long MAX_RECENT_KEY_WINDOW_OCCURRENCES = 719_407_022L;
 
     private FlexlbConfigValidator() {}
 
@@ -65,6 +67,15 @@ public final class FlexlbConfigValidator {
         if (prefill.isObject()) {
             validateEstimatorShape(prefill.path("executionTimeEstimator"));
         }
+
+        JsonNode cacheMatching = document.path("cacheMatching");
+        if (cacheMatching.isObject()) {
+            require(
+                    !cacheMatching.has("topKHostCount")
+                            || !cacheMatching.has("globalKvsHostCount"),
+                    "cacheMatching.topKHostCount",
+                    "cannot also specify legacy alias globalKvsHostCount");
+        }
     }
 
     public static void validate(FlexlbConfig config) {
@@ -113,7 +124,7 @@ public final class FlexlbConfigValidator {
         validateWorkerRegistry(config.getWorkerRegistry());
         validateObservability(config.getObservability());
         validateServiceDiscovery(config.getServiceDiscovery());
-        validateCacheMatching(config.getCacheMatching());
+        validateCacheMatching(config.getCacheMatching(), config.getObservability());
         validateOptimizer(config.getOptimizer());
         validateConsistency(config.getConsistency());
         FlexlbConfig.GrpcServerConfig grpc = config.getGrpcServer();
@@ -589,6 +600,11 @@ public final class FlexlbConfigValidator {
         positive(
                 cacheHit.getRecentKeyWindow().getMaxKeyOccurrences(),
                 "observability.cacheHit.recentKeyWindow.maxKeyOccurrences");
+        require(
+                cacheHit.getRecentKeyWindow().getMaxKeyOccurrences()
+                        <= MAX_RECENT_KEY_WINDOW_OCCURRENCES,
+                "observability.cacheHit.recentKeyWindow.maxKeyOccurrences",
+                "must not exceed " + MAX_RECENT_KEY_WINDOW_OCCURRENCES);
         if (cacheHit.getTheoryLog() != null) {
             require(
                     cacheHit.getTheoryLog().getPath() != null
@@ -606,7 +622,17 @@ public final class FlexlbConfigValidator {
         positive(serviceDiscovery.getKeepAliveDurationMs(), "serviceDiscovery.keepAliveDurationMs");
     }
 
-    private static void validateCacheMatching(CacheMatchingConfig cacheMatching) {
+    private static void validateCacheMatching(
+            CacheMatchingConfig cacheMatching, ObservabilityConfig observability) {
+        if (cacheMatching instanceof LocalGlobalCacheMatchingConfig localGlobal) {
+            if (localGlobal.isRemoteKvsEnabled()) {
+                require(
+                        observability.getCacheHit().getRecentKeyWindow().isWriteEnabled(),
+                        "cacheMatching.remoteKvsEnabled",
+                        "requires observability.cacheHit.recentKeyWindow.writeEnabled=true");
+            }
+            return;
+        }
         if (!(cacheMatching instanceof KvcmCacheMatchingConfig kvcm)) {
             return;
         }

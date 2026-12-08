@@ -284,9 +284,20 @@ public class GrpcWorkerStatusRunner implements Runnable {
                 reportStatusCheckFailure(BalanceStatusEnum.RESPONSE_NULL, startTime);
                 return PollOutcome.INVALID_RESPONSE;
             }
-            WorkerStatus.StatusObservation observation =
-                    EngineStatusConverter.convertToStatusObservation(
-                            workerStatus, received.response());
+            WorkerStatus.StatusObservation observation;
+            try {
+                observation =
+                        EngineStatusConverter.convertToStatusObservation(
+                                workerStatus, received.response());
+            } catch (IllegalArgumentException invalidPayload) {
+                logger.warn(
+                        "Invalid worker status payload for {} (expected role {}): {}",
+                        ipPort,
+                        roleType,
+                        invalidPayload.getMessage());
+                reportStatusCheckFailure(BalanceStatusEnum.WORKER_STATUS_SERVER_FAILED, startTime);
+                return PollOutcome.INVALID_RESPONSE;
+            }
             if (!workerDirectory.isCurrentStatus(roleType, ipPort, workerStatus)) {
                 logger.debug(
                         "Ignore stale worker status callback for {}, role: {}", ipPort, roleType);
@@ -408,9 +419,16 @@ public class GrpcWorkerStatusRunner implements Runnable {
                     // liveness facts without replaying versioned mutation.
                     activityProjection = ep.observeStatusHeartbeat(workerStatus, observation);
                 }
-                if (ep != null && roleType == RoleType.VIT) {
-                    workerStatus.recordVitLoad(
-                            received.vitLoad(), vitRoutedAtPollStart, received.receivedNanos());
+                if (roleType == RoleType.VIT) {
+                    if (ep != null) {
+                        workerStatus.recordVitLoad(
+                                received.vitLoad(), vitRoutedAtPollStart, received.receivedNanos());
+                    } else if (!observation.alive()) {
+                        workerStatus.recordVitLoad(
+                                OptionalLong.empty(),
+                                vitRoutedAtPollStart,
+                                received.receivedNanos());
+                    }
                 }
                 if (ep != null) {
                     long nowUs = System.nanoTime() / 1000;

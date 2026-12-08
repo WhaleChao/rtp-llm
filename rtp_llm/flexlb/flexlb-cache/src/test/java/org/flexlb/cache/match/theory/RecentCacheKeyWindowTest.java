@@ -125,4 +125,25 @@ class RecentCacheKeyWindowTest {
         assertEquals(2L, snapshot.getRequestOccurrences());
         assertEquals(0L, snapshot.getRequestHitOccurrences());
     }
+
+    @Test
+    void doesNotPrematurelyEvictRefreshedKeyOnClockBackwardStep() {
+        AtomicLong clock = new AtomicLong(1_000L);
+        RecentCacheKeyWindow window = new RecentCacheKeyWindow(1_000L, 4L, clock::get);
+
+        window.record(List.of(1L));
+        clock.set(1_100L);
+        window.record(List.of(2L));
+        clock.set(1_200L);
+        window.record(List.of(3L));
+
+        clock.set(800L);
+        window.record(List.of(3L));
+
+        clock.set(2_100L);
+        assertEquals(
+                1,
+                window.prefixMatchBlocks(List.of(3L)),
+                "Clock backward step must not regress a key's expiration timestamp or corrupt the min-heap");
+    }
 }

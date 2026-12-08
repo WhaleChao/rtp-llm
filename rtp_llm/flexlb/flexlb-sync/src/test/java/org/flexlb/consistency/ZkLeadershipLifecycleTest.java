@@ -170,4 +170,59 @@ class ZkLeadershipLifecycleTest {
         when(config.loadBalanceConfig()).thenReturn(new org.flexlb.config.FlexlbConfig());
         return config;
     }
+
+    @Test
+    void exitingOldLeadershipTermDoesNotClearNewerActiveLeadershipTerm() throws Exception {
+        ZookeeperMasterElectService election =
+                new ZookeeperMasterElectService(
+                        mock(GeneralHttpNettyService.class),
+                        mock(EngineHealthReporter.class),
+                        new org.springframework.mock.env.MockEnvironment(),
+                        testConfig(),
+                        mock(org.flexlb.config.DeploymentIdentity.class));
+        election.setLocalIp("127.0.0.1");
+        election.setPort(7001);
+        election.setRoleId("master-role");
+
+        CountDownLatch term1Exited = new CountDownLatch(1);
+        @SuppressWarnings("unchecked")
+        java.util.concurrent.atomic.AtomicReference<CountDownLatch> latchRef =
+                (java.util.concurrent.atomic.AtomicReference<CountDownLatch>)
+                        org.springframework.test.util.ReflectionTestUtils.getField(
+                                election, "leaderCloseLatchRef");
+
+        Thread term1 =
+                new Thread(
+                        () -> {
+                            election.takeLeadership(
+                                    mock(org.apache.curator.framework.CuratorFramework.class));
+                            term1Exited.countDown();
+                        },
+                        "term-1");
+        term1.setDaemon(true);
+        term1.start();
+
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (election.getLeadershipEpoch() != 1L && System.nanoTime() < deadline) {
+            Thread.sleep(5);
+        }
+        assertEquals(1L, election.getLeadershipEpoch());
+        CountDownLatch term1Latch = latchRef.get();
+
+        // Simulate term 2 taking over leaderCloseLatchRef before term 1 runs its finally block.
+        latchRef.set(new CountDownLatch(1));
+        org.springframework.test.util.ReflectionTestUtils.setField(election, "leadershipEpoch", 2L);
+        org.springframework.test.util.ReflectionTestUtils.setField(election, "isMaster", true);
+
+        term1Latch.countDown();
+        assertTrue(term1Exited.await(5, TimeUnit.SECONDS));
+
+        assertTrue(
+                election.isMaster(),
+                "Exiting term 1 must not set isMaster=false when term 2 already owns leaderCloseLatchRef");
+        assertEquals(
+                2L,
+                election.getLeadershipEpoch(),
+                "Active term 2 leadershipEpoch must remain visible after old term 1 exits");
+    }
 }

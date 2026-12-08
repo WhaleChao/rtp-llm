@@ -935,4 +935,44 @@ class DefaultRouterTest {
         verify(ticket, times(accepted ? 1 : 0)).commit();
         verify(ticket).close();
     }
+
+    @Test
+    void routeVitMustNotIncrementTotalAffinityImagesWhenVitRoleNotConfigured() {
+        org.flexlb.metric.FlexMonitor monitor = mock(org.flexlb.metric.FlexMonitor.class);
+        VitCacheSelector vitSelector =
+                new VitCacheSelector(
+                        mock(org.flexlb.service.VitCacheDirectory.class),
+                        mock(org.flexlb.sync.status.WorkerDirectory.class),
+                        monitor);
+        ConfigService configService = mock(ConfigService.class);
+        when(configService.loadBalanceConfig()).thenReturn(new FlexlbConfig());
+        ModelMetaConfig model = mock(ModelMetaConfig.class);
+        when(model.requiredRoles()).thenReturn(List.of(RoleType.PREFILL, RoleType.DECODE));
+
+        DefaultRouter router =
+                new DefaultRouter(
+                        mock(CostBasedPrefillStrategy.class),
+                        mock(DecodeSelector.class),
+                        mock(RandomStrategy.class),
+                        mock(EncoderStrategy.class),
+                        configService,
+                        model);
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                router, "vitCacheSelector", vitSelector);
+
+        BalanceContext ctx = new BalanceContext(new FlexlbConfig());
+        Request req = new Request();
+        req.setRequestId("vit-no-role");
+        req.setVitRouteOnly(true);
+        req.setCacheAffinityKeys(List.of("k1", "k2"));
+        ctx.setRequest(req);
+
+        Response resp = router.routeVit(ctx);
+        assertFalse(resp.isSuccess());
+        verify(monitor, never())
+                .report(
+                        eq(org.flexlb.constant.MetricConstant.VIT_CACHE_AFFINITY_IMAGES),
+                        any(org.flexlb.metric.FlexMetricTags.class),
+                        org.mockito.ArgumentMatchers.anyDouble());
+    }
 }

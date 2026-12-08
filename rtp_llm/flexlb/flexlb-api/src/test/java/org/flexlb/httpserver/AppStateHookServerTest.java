@@ -165,4 +165,24 @@ class AppStateHookServerTest {
 
         verify(applicationLifecycle).offline();
     }
+
+    @Test
+    @DisplayName("Should allow local host IP before ApplicationReadyEvent runs on hook server")
+    void allowsLocalHostIpBeforeApplicationReadyEventRunsOnHookServer() throws Exception {
+        when(applicationLifecycle.isProcessReady()).thenReturn(true);
+        AppStateHookServer hookServer =
+                new AppStateHookServer(applicationLifecycle, lifecycleReporter);
+
+        InetAddress localHost = InetAddress.getLocalHost();
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                localHost.isLoopbackAddress(),
+                "Host resolves to loopback; non-loopback local IP required to trigger the race");
+
+        when(serverRequest.remoteAddress())
+                .thenReturn(Optional.of(new InetSocketAddress(localHost, 23456)));
+
+        StepVerifier.create(hookServer.handleProcessOk(serverRequest))
+                .expectNextMatches((ServerResponse r) -> r.statusCode().value() == 200)
+                .verifyComplete();
+    }
 }

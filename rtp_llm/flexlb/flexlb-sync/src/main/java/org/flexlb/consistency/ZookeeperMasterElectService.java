@@ -232,8 +232,9 @@ public class ZookeeperMasterElectService implements LeaderSelectorListener {
         } finally {
             // Release leadership
             synchronized (leadershipGate) {
-                leaderCloseLatchRef.compareAndSet(countDownLatch, null);
-                isMaster = false;
+                if (leaderCloseLatchRef.compareAndSet(countDownLatch, null)) {
+                    isMaster = false;
+                }
             }
             if (!autoRejoin) {
                 closeLeaderSelector();

@@ -773,4 +773,276 @@ class VitCacheDirectoryTest {
                         .addAllCpuEmbeddingKeys(cpu)
                         .build());
     }
+
+    @Test
+    void vitCacheSelectorDoesNotDoubleCountConfirmedImageAsPendingHit() {
+        Map<String, WorkerStatus> live = new HashMap<>();
+        WorkerStatus a = vitWorkerWithLoad("10.0.0.1", "g1", 0L);
+        live.put(a.routingAddress(), a);
+        WorkerDirectory mockWorkers = mockVitDirectoryForSelector(live);
+        VitCacheDirectory dir =
+                new VitCacheDirectory(
+                        mockWorkers,
+                        mock(EngineGrpcClient.class),
+                        mock(LBStatusConsistencyService.class));
+        VitCacheSelector localSelector =
+                new VitCacheSelector(dir, mockWorkers, new org.flexlb.metric.NoOpFlexMonitor());
+        try {
+            dir.replace(a, MultimodalCacheStatusPB.newBuilder().setWorkerInstance("inst-1").build());
+
+            FlexlbConfig config = new FlexlbConfig();
+            config.getRouter().getRoles().getVit().setCacheAffinityEnabled(true);
+            BalanceContext ctx = vitOnlyContext(config, "req-1", List.of("img1"));
+            assertTrue(localSelector.select(ctx, "g1").isSuccess());
+
+            // Synchronizer confirms img1 in hashKeys on same inst-1.
+            dir.replace(
+                    a,
+                    MultimodalCacheStatusPB.newBuilder()
+                            .setWorkerInstance("inst-1")
+                            .addKeys("img1")
+                            .build());
+            VitCacheDirectory.Candidate confirmed =
+                    dir.candidates("g1", List.of("img1")).get(a.routingAddress());
+            Boolean pendingHit =
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                            localSelector,
+                            "hasPendingPlacement",
+                            "img1",
+                            confirmed,
+                            System.currentTimeMillis());
+            assertFalse(
+                    Boolean.TRUE.equals(pendingHit),
+                    "Confirmed hash key img1 must not also count as a pending placement");
+        } finally {
+            dir.stop();
+        }
+    }
+
+    @Test
+    void vitCacheSelectorRefreshesSnapshotInsideLockAndDoesNotOverwriteNewerPlacement()
+            throws Exception {
+        Map<String, WorkerStatus> live = new HashMap<>();
+        WorkerStatus a = vitWorkerWithLoad("10.0.0.1", "g1", 1L);
+        live.put(a.routingAddress(), a);
+        WorkerDirectory mockWorkers = mockVitDirectoryForSelector(live);
+        VitCacheDirectory dir =
+                new VitCacheDirectory(
+                        mockWorkers,
+                        mock(EngineGrpcClient.class),
+                        mock(LBStatusConsistencyService.class));
+        VitCacheSelector localSelector =
+                new VitCacheSelector(dir, mockWorkers, new org.flexlb.metric.NoOpFlexMonitor());
+        try {
+            dir.replace(a, MultimodalCacheStatusPB.newBuilder().setWorkerInstance("inst-1").build());
+
+            FlexlbConfig config = new FlexlbConfig();
+            config.getRouter().getRoles().getVit().setCacheAffinityEnabled(true);
+            Object pendingMonitor =
+                    org.springframework.test.util.ReflectionTestUtils.getField(
+                            localSelector, "pending");
+            java.util.concurrent.CountDownLatch t1Started =
+                    new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicReference<org.flexlb.dao.loadbalance.ServerStatus>
+                    t1Result = new java.util.concurrent.atomic.AtomicReference<>();
+
+            synchronized (pendingMonitor) {
+                Thread t1 =
+                        new Thread(
+                                () -> {
+                                    BalanceContext ctx =
+                                            vitOnlyContext(config, "vit-stale-t1", List.of("img-a"));
+                                    t1Started.countDown();
+                                    t1Result.set(localSelector.select(ctx, "g1"));
+                                });
+                t1.start();
+                assertTrue(t1Started.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                long deadline =
+                        System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+                while (t1.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    Thread.sleep(5);
+                }
+                assertEquals(Thread.State.BLOCKED, t1.getState());
+
+                // Refresh snapshot to inst-2 and record a newer placement under inst-2 before t1
+                // enters synchronized(pending).
+                dir.replace(
+                        a,
+                        MultimodalCacheStatusPB.newBuilder().setWorkerInstance("inst-2").build());
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                        localSelector,
+                        "rememberPlacement",
+                        a,
+                        "inst-2",
+                        Set.of(),
+                        List.of("img-a"),
+                        120_000L);
+            }
+            // Wait for t1 to finish outside the monitor.
+            long waitDeadline =
+                    System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+            while (t1Result.get() == null && System.nanoTime() < waitDeadline) {
+                Thread.sleep(5);
+            }
+            org.junit.jupiter.api.Assertions.assertNotNull(t1Result.get());
+            assertTrue(t1Result.get().isSuccess());
+
+            VitCacheDirectory.Candidate liveInst2 =
+                    dir.candidates("g1", List.of("img-a")).get(a.routingAddress());
+            Boolean matchesLive =
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                            localSelector,
+                            "hasPendingPlacement",
+                            "img-a",
+                            liveInst2,
+                            System.currentTimeMillis());
+            assertTrue(
+                    Boolean.TRUE.equals(matchesLive),
+                    "Stale pre-lock candidates snapshot must not overwrite newer inst-2 placement with inst-1");
+        } finally {
+            dir.stop();
+        }
+    }
+
+    @Test
+    void vitBoundedAffinityPrefersWarmWithinBudgetWorkerOverColdWorker() {
+        Map<String, WorkerStatus> live = new HashMap<>();
+        WorkerStatus overloadedLeader = vitWorkerWithLoad("10.0.0.1", "g1", 100L);
+        WorkerStatus warmWithinBudget = vitWorkerWithLoad("10.0.0.2", "g1", 12L);
+        WorkerStatus coldMinLoad = vitWorkerWithLoad("10.0.0.3", "g1", 10L);
+        live.put(overloadedLeader.routingAddress(), overloadedLeader);
+        live.put(warmWithinBudget.routingAddress(), warmWithinBudget);
+        live.put(coldMinLoad.routingAddress(), coldMinLoad);
+
+        WorkerDirectory mockWorkers = mockVitDirectoryForSelector(live);
+        VitCacheDirectory dir =
+                new VitCacheDirectory(
+                        mockWorkers,
+                        mock(EngineGrpcClient.class),
+                        mock(LBStatusConsistencyService.class));
+        VitCacheSelector localSelector =
+                new VitCacheSelector(dir, mockWorkers, new org.flexlb.metric.NoOpFlexMonitor());
+        try {
+            dir.replace(
+                    overloadedLeader,
+                    MultimodalCacheStatusPB.newBuilder()
+                            .setWorkerInstance("a")
+                            .addKeys("k1")
+                            .addKeys("k2")
+                            .build());
+            dir.replace(
+                    warmWithinBudget,
+                    MultimodalCacheStatusPB.newBuilder()
+                            .setWorkerInstance("b")
+                            .addKeys("k1")
+                            .build());
+            dir.replace(
+                    coldMinLoad,
+                    MultimodalCacheStatusPB.newBuilder().setWorkerInstance("c").build());
+
+            FlexlbConfig config = new FlexlbConfig();
+            config.getRouter().getRoles().getVit().setCacheAffinityEnabled(true);
+            config.getRouter().getRoles().getVit().setMaxExtraInflightInputs(32L);
+            BalanceContext ctx = vitOnlyContext(config, "vit-bounded", List.of("k1", "k2"));
+
+            org.flexlb.dao.loadbalance.ServerStatus selected = localSelector.select(ctx, "g1");
+            assertTrue(selected.isSuccess());
+            assertEquals(
+                    "10.0.0.2",
+                    selected.getServerIp(),
+                    "Bounded affinity must prefer warm within-budget worker (hits=1, load=12) over cold worker (hits=0, load=10)");
+        } finally {
+            dir.stop();
+        }
+    }
+
+    @Test
+    void vitValidateStaleSelectionReturnsVitRouteStaleCode8408() {
+        WorkerStatus worker = vitWorkerWithLoad("10.0.0.1", "g1", 0L);
+        WorkerDirectory mockWorkers =
+                mockVitDirectoryForSelector(Map.of(worker.routingAddress(), worker));
+        VitCacheDirectory dir =
+                new VitCacheDirectory(
+                        mockWorkers,
+                        mock(EngineGrpcClient.class),
+                        mock(LBStatusConsistencyService.class));
+        VitCacheSelector localSelector =
+                new VitCacheSelector(
+                        dir, mockWorkers, org.flexlb.metric.NoOpFlexMonitor.getInstance());
+        try {
+            org.flexlb.dao.loadbalance.ServerStatus stale =
+                    new org.flexlb.dao.loadbalance.ServerStatus();
+            stale.setRole(RoleType.VIT);
+            stale.setServerIp("10.0.0.1");
+            stale.setHttpPort(8000);
+            stale.setGrpcPort(9000);
+            stale.setGroup("g1");
+            stale.setWorkerGeneration(worker.getGenerationId() + 999L);
+
+            BalanceContext ctx = new BalanceContext(new FlexlbConfig());
+            Request req = new Request();
+            req.setRequestId("vit-stale-validate");
+            req.setSelectedVit(stale);
+            ctx.setRequest(req);
+
+            org.flexlb.dao.loadbalance.ServerStatus result = localSelector.validate(ctx, "g1");
+            assertEquals(
+                    org.flexlb.dao.loadbalance.StrategyErrorType.VIT_ROUTE_STALE.getErrorCode(),
+                    result.getCode(),
+                    "Stale ViT validate failure must return VIT_ROUTE_STALE (8408) instead of NO_VIT_WORKER (8405)");
+        } finally {
+            dir.stop();
+        }
+    }
+
+    private static WorkerStatus vitWorkerWithLoad(String ip, String group, long inflight) {
+        WorkerStatus worker =
+                WorkerStatus.createDiscovered(RoleType.VIT, group, ip, 8000, 9000, "s");
+        org.flexlb.dao.master.WorkerStatusResponse resp =
+                new org.flexlb.dao.master.WorkerStatusResponse();
+        resp.setRole(RoleType.VIT);
+        resp.setAlive(true);
+        resp.setStatusVersion(1L);
+        resp.setLatestFinishedVersion(0L);
+        resp.setRunningTaskInfo(Map.of());
+        resp.setFinishedTaskInfo(Map.of());
+        worker.lock.lock();
+        try {
+            var obs = worker.freezeStatusResponse(resp);
+            worker.publishPreparedStatus(worker.prepareNewStatus(obs));
+            worker.recordSuccessfulPoll(true);
+            worker.recordStatusApplied(System.nanoTime() / 1_000L);
+        } finally {
+            worker.lock.unlock();
+        }
+        worker.recordVitLoad(OptionalLong.of(inflight), 0L, System.nanoTime());
+        return worker;
+    }
+
+    private static WorkerDirectory mockVitDirectoryForSelector(Map<String, WorkerStatus> live) {
+        WorkerDirectory mockWorkers = mock(WorkerDirectory.class);
+        when(mockWorkers.vitRoutingSnapshot()).thenAnswer(call -> Map.copyOf(live));
+        when(mockWorkers.captureEndpoint(eq(RoleType.VIT), any()))
+                .thenAnswer(
+                        call -> {
+                            String addr = call.getArgument(1);
+                            WorkerStatus status = live.get(addr);
+                            if (status == null) {
+                                return null;
+                            }
+                            return new WorkerEndpoint(status).tryPinGeneration();
+                        });
+        return mockWorkers;
+    }
+
+    private static BalanceContext vitOnlyContext(
+            FlexlbConfig config, String requestId, List<String> keys) {
+        BalanceContext ctx = new BalanceContext(config);
+        Request req = new Request();
+        req.setRequestId(requestId);
+        req.setVitRouteOnly(true);
+        req.setCacheAffinityKeys(keys);
+        ctx.setRequest(req);
+        return ctx;
+    }
 }

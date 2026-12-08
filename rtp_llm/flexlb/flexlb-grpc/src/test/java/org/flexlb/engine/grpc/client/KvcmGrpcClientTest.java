@@ -815,4 +815,48 @@ class KvcmGrpcClientTest {
                 org.flexlb.kvcm.grpc.BackendFilters.parseFrom(sentRequest.getValue().toByteArray()).getBackendTypesList());
         assertTrue(sentRequest.getValue().getMediumList().isEmpty());
     }
+
+    @Test
+    void topKHostCountZeroMustNotSendEnableP2pOnWire() {
+        GetHostCacheStateRequest captured = sendWithEnableP2pAndTopK(true, 0);
+
+        assertFalse(
+                captured.getEnableP2P(),
+                "topKHostCount=0 means local matches only and must not send enable_p2p=true");
+    }
+
+    private GetHostCacheStateRequest sendWithEnableP2pAndTopK(
+            boolean enableP2p, int topKHostCount) {
+        CacheMatchConfiguration configuration = mock(CacheMatchConfiguration.class);
+        KvcmCacheMatchingConfig runtimeConfig = new KvcmCacheMatchingConfig();
+        runtimeConfig.setLeaderRefreshIntervalMs(60_000L);
+        runtimeConfig.setEnableP2p(enableP2p);
+        runtimeConfig.setTopKHostCount(topKHostCount);
+        when(configuration.isKvcmEnabled()).thenReturn(true);
+        when(configuration.getKvcmConfig()).thenReturn(new KvcmConfig());
+        when(configuration.getKvcmRuntimeConfig()).thenReturn(runtimeConfig);
+
+        KvcmMetaServiceClient metaClient = mock(KvcmMetaServiceClient.class);
+        when(metaClient.getHostCacheState(any(), any(), any(Deadline.class)))
+                .thenReturn(GetHostCacheStateResponse.newBuilder().setHeader(okHeader()).build());
+
+        KvcmLeaderResolver leaderResolver = mock(KvcmLeaderResolver.class);
+        when(leaderResolver.resolve()).thenReturn(new GrpcTarget("127.0.0.1", 10000));
+        KvcmWorkerMetadataResolver metadataResolver = mock(KvcmWorkerMetadataResolver.class);
+        when(metadataResolver.resolveNamespace(any(), any(), anyLong())).thenReturn("ns");
+        when(metadataResolver.resolveQueryType(any(), any())).thenReturn(QueryType.QT_PREFIX_MATCH);
+
+        client =
+                createClient(
+                        configuration,
+                        metaClient,
+                        leaderResolver,
+                        metadataResolver,
+                        mock(GrpcReporter.class));
+        client.findMatchingEngines("req-tag8", List.of(1L, 2L), 16L, RoleType.PREFILL, "g1");
+        ArgumentCaptor<GetHostCacheStateRequest> requestCaptor =
+                ArgumentCaptor.forClass(GetHostCacheStateRequest.class);
+        verify(metaClient).getHostCacheState(any(), requestCaptor.capture(), any(Deadline.class));
+        return requestCaptor.getValue();
+    }
 }

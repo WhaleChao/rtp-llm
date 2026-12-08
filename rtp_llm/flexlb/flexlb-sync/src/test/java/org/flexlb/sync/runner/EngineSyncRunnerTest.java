@@ -21,6 +21,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
@@ -46,6 +47,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.anyInt;
 import static org.mockito.Mockito.anyLong;
 import static org.mockito.Mockito.never;
@@ -167,7 +169,7 @@ class EngineSyncRunnerTest {
         runner.run();
 
         ArgumentCaptor<Runnable> submitted = ArgumentCaptor.forClass(Runnable.class);
-        verify(statusCheckExecutor, times(2)).submit(submitted.capture());
+        verify(statusCheckExecutor, times(1)).submit(submitted.capture());
         submitted.getAllValues().getFirst().run();
         verify(engineGrpcService)
                 .getWorkerStatusAsync("127.0.0.1", 8081, -1L, syncRequestTimeoutMs, RoleType.VIT);
@@ -872,7 +874,7 @@ private void runDecodeCycle(
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void decodeCacheMetadataInitializesBeforeFirstSuccessfulPoll(boolean kvcmEnabled) {
+    void decodeNeverPollsCacheStatusEvenBeforeFirstSuccessfulPoll(boolean kvcmEnabled) {
         ExecutorService statusExecutor = Mockito.mock(ExecutorService.class);
         ExecutorService cacheExecutor = Mockito.mock(ExecutorService.class);
         when(workerAddressService.getEngineWorkerList(modelName, RoleType.DECODE))
@@ -882,23 +884,17 @@ private void runDecodeCycle(
             submitted.add(invocation.getArgument(0));
             return CompletableFuture.completedFuture(null);
         });
-        when(cacheExecutor.submit(any(Runnable.class))).thenAnswer(invocation -> {
-            submitted.add(invocation.getArgument(0));
-            return CompletableFuture.completedFuture(null);
-        });
 
-        // A fresh decode worker has no cache metadata; a non-due cycle must
-        // still fetch it immediately instead of waiting for the next tick.
         runDecodeCycle(statusExecutor, cacheExecutor, 4L, kvcmEnabled);
 
-        assertEquals(2, submitted.size());
+        assertEquals(1, submitted.size());
         assertTrue(submitted.getFirst() instanceof GrpcWorkerStatusRunner);
-        assertTrue(submitted.get(1) instanceof GrpcCacheStatusCheckRunner);
+        Mockito.verifyNoInteractions(cacheExecutor);
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void decodeCacheMetadataFollowsOneSecondCadence(boolean kvcmEnabled) {
+    void decodeNeverPollsCacheStatusOnAnyCycle(boolean kvcmEnabled) {
         ExecutorService statusExecutor = Mockito.mock(ExecutorService.class);
         ExecutorService cacheExecutor = Mockito.mock(ExecutorService.class);
         WorkerHost host = WorkerHost.of("127.0.0.1", 8080);
@@ -909,10 +905,6 @@ private void runDecodeCycle(
             submitted.add(invocation.getArgument(0));
             return CompletableFuture.completedFuture(null);
         });
-        when(cacheExecutor.submit(any(Runnable.class))).thenAnswer(invocation -> {
-            submitted.add(invocation.getArgument(0));
-            return CompletableFuture.completedFuture(null);
-        });
         WorkerStatus status = RunnerTestSupport.discovered(
                 RoleType.DECODE, host.getGroup(), "127.0.0.1",
                 8080, host.getGrpcPort(), host.getSite());
@@ -920,15 +912,87 @@ private void runDecodeCycle(
         publishCacheMetadata(status, CacheStatus.builder()
                 .version(1L).blockSize(128L).build());
 
-        // 200ms status ticks give a 5-cycle one-second decode cadence.
         runDecodeCycle(statusExecutor, cacheExecutor, 4L, kvcmEnabled);
         assertEquals(1, submitted.size());
         assertTrue(submitted.getFirst() instanceof GrpcWorkerStatusRunner,
                 "status polls keep the status cadence");
 
         runDecodeCycle(statusExecutor, cacheExecutor, 5L, kvcmEnabled);
-        assertEquals(2, submitted.size());
-        assertTrue(submitted.get(1) instanceof GrpcCacheStatusCheckRunner,
-                "decode cache metadata is polled on the one-second tick");
+        assertEquals(1, submitted.size(),
+                "decode workers must not poll GetCacheStatus regardless of KVCM mode");
+        Mockito.verifyNoInteractions(cacheExecutor);
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = RoleType.class,
+            names = {"VIT", "ENCODER"})
+    void localSyncDoesNotFloodVitOrEncoderWithCacheStatusPollsEveryCycle(RoleType role) {
+        WorkerDirectory directory = new WorkerDirectory(mock(EndpointRegistry.class));
+        WorkerAddressService addressService = mock(WorkerAddressService.class);
+        WorkerHost host = new WorkerHost("127.0.0.1", 8080, 8081, 8080, 8081, "s", "g", "");
+        when(addressService.getEngineWorkerList("model", role)).thenReturn(List.of(host));
+
+        ExecutorService statusExec = mock(ExecutorService.class);
+        ExecutorService cacheExec = mock(ExecutorService.class);
+        DynamicCacheIntervalService intervalService = mock(DynamicCacheIntervalService.class);
+
+        EngineSyncRunner runner =
+                new EngineSyncRunner(
+                        "model",
+                        directory,
+                        addressService,
+                        statusExec,
+                        cacheExec,
+                        statusExec,
+                        mock(EngineHealthReporter.class),
+                        mock(EngineGrpcService.class),
+                        role,
+                        mock(CacheAwareService.class),
+                        intervalService,
+                        5_000L,
+                        1L,
+                        20L,
+                        false,
+                        false,
+                        10_000_000L);
+        runner.run();
+
+        Mockito.verifyNoInteractions(cacheExec);
+    }
+
+    @Test
+    void kvcmModeDoesNotPollDecodeGetCacheStatus() {
+        WorkerDirectory directory = new WorkerDirectory(mock(EndpointRegistry.class));
+        WorkerAddressService addressService = mock(WorkerAddressService.class);
+        WorkerHost host = new WorkerHost("127.0.0.1", 8080, 8081, 8080, 8081, "s", "g", "");
+        when(addressService.getEngineWorkerList("model", RoleType.DECODE))
+                .thenReturn(List.of(host));
+
+        ExecutorService statusExec = mock(ExecutorService.class);
+        ExecutorService cacheExec = mock(ExecutorService.class);
+
+        EngineSyncRunner runner =
+                new EngineSyncRunner(
+                        "model",
+                        directory,
+                        addressService,
+                        statusExec,
+                        cacheExec,
+                        statusExec,
+                        mock(EngineHealthReporter.class),
+                        mock(EngineGrpcService.class),
+                        RoleType.DECODE,
+                        mock(CacheAwareService.class),
+                        mock(DynamicCacheIntervalService.class),
+                        5_000L,
+                        5L,
+                        200L,
+                        true,
+                        false,
+                        10_000_000L);
+        runner.run();
+
+        Mockito.verifyNoInteractions(cacheExec);
     }
 }

@@ -31,7 +31,7 @@ public class CacheMatchConfiguration {
     @Autowired
     public CacheMatchConfiguration(ModelMetaConfig modelMetaConfig, ConfigService configService) {
         this(modelMetaConfig, configService.loadBalanceConfig());
-        if (kvcmEnabled) {
+        if (kvcmEnabled || configuredMode == CacheMatchMode.LOCAL_GLOBAL_CACHE) {
             configService.addUpdateListener(this::applyRuntimeConfigUpdate);
         }
     }
@@ -62,6 +62,19 @@ public class CacheMatchConfiguration {
      * the freshly deserialized instance safely visible to routing threads.
      */
     private void applyRuntimeConfigUpdate(FlexlbConfig config) {
+        if (configuredMode == CacheMatchMode.LOCAL_GLOBAL_CACHE) {
+            if (!(config.getCacheMatching() instanceof LocalGlobalCacheMatchingConfig local)) {
+                log.warn(
+                        "Ignored runtime cacheMatching.type change; activating another cache match "
+                                + "mode requires a restart");
+                return;
+            }
+            remoteKvsEnabled = local.isRemoteKvsEnabled();
+            log.info(
+                    "Applied LOCAL_GLOBAL_CACHE configuration update: remoteKvsEnabled={}",
+                    remoteKvsEnabled);
+            return;
+        }
         if (!config.isKvcmCacheMatching()) {
             log.warn(
                     "Ignored runtime cacheMatching.type change; activating another cache match "
@@ -135,5 +148,5 @@ public class CacheMatchConfiguration {
         }
     }
 
-private final boolean remoteKvsEnabled;
+    private volatile boolean remoteKvsEnabled;
 }

@@ -151,4 +151,133 @@ class JavaMockEngineClusterTest {
         return last;
     }
 
+    @Test
+    void decodeMockEngineAcceptsCancelRpcInsteadOfReturningUnimplemented() throws Exception {
+        MockPerformanceModel model = loadSimpleClusterModel();
+        try (MockEngineTestCluster cluster = MockEngineTestCluster.create(model, 0, 1, 1)) {
+            JavaMockEngineCluster.FastRpcService decode = cluster.decode(0);
+            java.util.concurrent.atomic.AtomicReference<EngineRpcService.CancelResponsePB>
+                    response = new java.util.concurrent.atomic.AtomicReference<>();
+            java.util.concurrent.atomic.AtomicReference<Throwable> error =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+
+            decode.cancel(
+                    EngineRpcService.CancelRequestPB.newBuilder().setRequestId(42L).build(),
+                    new io.grpc.stub.StreamObserver<EngineRpcService.CancelResponsePB>() {
+                        @Override
+                        public void onNext(EngineRpcService.CancelResponsePB value) {
+                            response.set(value);
+                        }
+
+                        @Override
+                        public void onError(Throwable t) {
+                            error.set(t);
+                        }
+
+                        @Override
+                        public void onCompleted() {}
+                    });
+
+            if (error.get() instanceof io.grpc.StatusRuntimeException statusErr) {
+                org.junit.jupiter.api.Assertions.assertNotEquals(
+                        io.grpc.Status.Code.UNIMPLEMENTED,
+                        statusErr.getStatus().getCode(),
+                        "Decode mock engine must accept Cancel RPC per model_rpc_service.proto instead of returning UNIMPLEMENTED");
+            }
+            org.junit.jupiter.api.Assertions.assertNull(
+                    error.get(), "Decode Cancel RPC should return a CancelResponsePB");
+        }
+    }
+
+    @Test
+    void mockEnginePublishesBlockSizeInWorkerStatusAndPackedCacheKeyList() throws Exception {
+        MockPerformanceModel model = loadSimpleClusterModel();
+        try (MockEngineTestCluster cluster = MockEngineTestCluster.create(model, 0, 1, 1)) {
+            JavaMockEngineCluster.FastRpcService prefill = cluster.prefill(0);
+
+            java.util.concurrent.atomic.AtomicReference<EngineRpcService.WorkerStatusPB>
+                    workerStatus = new java.util.concurrent.atomic.AtomicReference<>();
+            prefill.getWorkerStatus(
+                    EngineRpcService.StatusVersionPB.newBuilder()
+                            .setLatestFinishedVersion(-1L)
+                            .build(),
+                    new io.grpc.stub.StreamObserver<EngineRpcService.WorkerStatusPB>() {
+                        @Override
+                        public void onNext(EngineRpcService.WorkerStatusPB value) {
+                            workerStatus.set(value);
+                        }
+
+                        @Override
+                        public void onError(Throwable t) {
+                            throw new AssertionError(t);
+                        }
+
+                        @Override
+                        public void onCompleted() {}
+                    });
+            assertTrue(
+                    workerStatus.get().getBlockSize() > 0L,
+                    "Mock engine WorkerStatusPB must populate block_size");
+
+            java.lang.reflect.Field cacheField =
+                    JavaMockEngineCluster.FastRpcService.class.getDeclaredField("cache");
+            cacheField.setAccessible(true);
+            MockLruBlockCache cache = (MockLruBlockCache) cacheField.get(prefill);
+            MockLruBlockCache.BlockLease lease = cache.acquire(2, List.of(1001L, 1002L));
+            cache.admit(lease, List.of(1001L, 1002L));
+            cache.release(lease);
+
+            java.util.concurrent.atomic.AtomicReference<EngineRpcService.CacheStatusPB> cacheStatus =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            prefill.getCacheStatus(
+                    EngineRpcService.CacheVersionPB.newBuilder()
+                            .setLatestCacheVersion(-1L)
+                            .setNeedCacheKeys(true)
+                            .build(),
+                    new io.grpc.stub.StreamObserver<EngineRpcService.CacheStatusPB>() {
+                        @Override
+                        public void onNext(EngineRpcService.CacheStatusPB value) {
+                            cacheStatus.set(value);
+                        }
+
+                        @Override
+                        public void onError(Throwable t) {
+                            throw new AssertionError(t);
+                        }
+
+                        @Override
+                        public void onCompleted() {}
+                    });
+            assertTrue(
+                    cacheStatus.get().getCacheKeyListCount() > 0,
+                    "Mock engine CacheStatusPB must emit packed cache_key_list instead of only legacy cache_keys map");
+        }
+    }
+
+    private MockPerformanceModel loadSimpleClusterModel() throws Exception {
+        Path performance = tempDir.resolve("performance-" + System.nanoTime() + ".json");
+        Path master = tempDir.resolve("master-" + System.nanoTime() + ".json");
+        MAPPER.writeValue(
+                performance.toFile(),
+                Map.of(
+                        "block_size",
+                        1024,
+                        "sleep_scale",
+                        0.1,
+                        "jitter_pct",
+                        0.0,
+                        "prefill",
+                        Map.of("scale", 1.0),
+                        "decode",
+                        Map.of(
+                                "scale",
+                                1.0,
+                                "tokens_per_step",
+                                1.0,
+                                "step_ms_by_batch",
+                                List.of(List.of(1, 1.0)))));
+        MockMasterConfig.writeWithPrefillExpression(master, "10 + computeTokens * 0.01");
+        return MockPerformanceModel.load(performance.toString(), master.toString());
+    }
+
 }
