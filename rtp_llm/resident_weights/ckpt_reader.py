@@ -15,7 +15,7 @@ from safetensors import safe_open
 
 _BOUNCE_COUNT = 4
 _WIN_BYTES = 32 << 20
-_MAX_WIN_CACHE = 8
+_MAX_WIN_CACHE = 64
 _PAIR = (
     "F64:float64 F32:float32 F16:float16 BF16:bfloat16 I64:int64 I32:int32"
     " I16:int16 I8:int8 U64:uint64 U32:uint32 U16:uint16 U8:uint8 BOOL:bool"
