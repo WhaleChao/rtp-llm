@@ -99,11 +99,13 @@ class VitCacheSelectorTraceTest {
     void selectionAndStaleValidationAreChildrenOfScheduleWithoutMedia() {
         var result = selector.select(ctx, null);
         assertTrue(result.isSuccess());
+        assertEquals(200, result.getCode());
         SpanData selection = spans.getFirst();
         assertEquals("rtp_llm.flexlb.vit.select", selection.getName());
         assertEquals(SpanKind.INTERNAL, selection.getKind());
         assertEquals(parent.getSpanContext().getSpanId(), selection.getParentSpanId());
         assertEquals(StatusCode.OK, selection.getStatus().getStatusCode());
+        assertEquals(200L, selection.getAttributes().get(FlexlbTrace.SCHEDULE_CODE));
         assertEquals("42", selection.getAttributes().get(FlexlbTrace.REQUEST_ID));
         assertEquals(2L, selection.getAttributes().get(FlexlbTrace.VIT_KEY_COUNT));
         assertEquals("10.0.0.1:8001", selection.getAttributes().get(FlexlbTrace.VIT_ADDRESS));

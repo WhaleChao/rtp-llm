@@ -12,6 +12,7 @@ import org.flexlb.dao.loadbalance.StrategyErrorType;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RoleType;
 import org.flexlb.enums.FlexMetricType;
+import org.flexlb.enums.StatusEnum;
 import org.flexlb.metric.FlexMetricTags;
 import org.flexlb.metric.FlexMonitor;
 import org.flexlb.service.VitCacheDirectory.Candidate;
@@ -266,6 +267,7 @@ public class VitCacheSelector {
         status.setGroup(worker.getGroup());
         status.setRequestId(requestId);
         status.setSuccess(true);
+        status.setCode(StatusEnum.SUCCESS.getCode());
         return status;
     }
 
