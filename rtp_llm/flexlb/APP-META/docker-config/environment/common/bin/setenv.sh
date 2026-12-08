@@ -161,19 +161,22 @@ configure_jvm_memory() {
     local off_heap_mb=$((total_mb - max_heap_mb))
     local direct_target_mb=${direct_mb:-$((off_heap_mb / 2))}
     native_mb=$((off_heap_mb - direct_target_mb))
+    local direct_limit_mb
     if ((total_mb <= 2048 && native_mb < metaspace_mb + code_cache_mb + native_reserve_mb)); then
         # The small-container profile splits native space 2:1:2 among
         # metaspace, code cache and other native allocations.
         metaspace_mb=$((native_mb * 2 / 5))
         code_cache_mb=$((native_mb / 5))
+        direct_limit_mb=$((off_heap_mb - metaspace_mb - code_cache_mb - 1))
+    else
+        direct_limit_mb=$((off_heap_mb - metaspace_mb - code_cache_mb - native_reserve_mb))
     fi
-    local direct_limit_mb=$((off_heap_mb - metaspace_mb - code_cache_mb))
     if [[ -z ${FLEXLB_JVM_MAX_DIRECT:-} ]]; then
         direct_mb=$((direct_target_mb < direct_limit_mb ? direct_target_mb : direct_limit_mb))
     fi
     # Other native allocations, such as thread stacks, also need room to run.
     if ((direct_mb <= 0 || metaspace_mb <= 0 || code_cache_mb <= 0 || \
-        direct_mb >= direct_limit_mb)); then
+        direct_mb > direct_limit_mb)); then
         echo "ERROR: insufficient memory for JVM native pools in ${total_mb} MiB" >&2
         return 1
     fi

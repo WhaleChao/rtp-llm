@@ -32,6 +32,8 @@ class JvmMemoryTest(unittest.TestCase):
     def test_default_heap_across_container_profiles(self):
         for container, heap in [
             (2048, 1310),
+            (2049, 1311),
+            (4096, 2621),
             (16383, 10485),
             (16384, 10485),
             (16385, 11265),
@@ -46,9 +48,21 @@ class JvmMemoryTest(unittest.TestCase):
                 xms, xmx, direct, metaspace, code_cache = jvm_sizes(container)
                 self.assertEqual((xms, xmx), (f"{heap}m", f"{heap}m"))
                 off_heap = container - heap
-                available = off_heap - int(metaspace[:-1]) - int(code_cache[:-1])
-                self.assertEqual(direct, f"{min(off_heap // 2, available)}m")
-                self.assertGreater(available - int(direct[:-1]), 0)
+                direct_mb = int(direct[:-1])
+                metaspace_mb = int(metaspace[:-1])
+                code_cache_mb = int(code_cache[:-1])
+                native_headroom = off_heap - direct_mb - metaspace_mb - code_cache_mb
+                if container > 2048:
+                    native_reserve = container // 8
+                    direct_limit = off_heap - metaspace_mb - code_cache_mb - native_reserve
+                    self.assertEqual(direct, f"{min(off_heap // 2, direct_limit)}m")
+                    self.assertGreaterEqual(native_headroom, native_reserve)
+                else:
+                    self.assertEqual(direct, f"{off_heap // 2}m")
+                    self.assertGreater(native_headroom, 0)
+
+        self.assertEqual(jvm_sizes(40960), ["32768m", "32768m", "2048m", "512m", "512m"])
+        self.assertEqual(jvm_sizes(32769), ["25601m", "25601m", "2048m", "512m", "512m"])
 
     def test_explicit_direct_memory_limits_default_heap(self):
         self.assertEqual(
@@ -63,17 +77,25 @@ class JvmMemoryTest(unittest.TestCase):
         )
 
     def test_direct_memory_follows_explicit_max_heap(self):
-        for container, xmx, direct in [
-            (16384, "13312m", "1536m"),
-            (40960, "34g", "3072m"),
+        for container, xmx, direct, metaspace, code_cache in [
+            (4096, "3g", "256m", "128m", "128m"),
+            (16384, "12g", "1024m", "512m", "512m"),
+            (40960, "33g", "1024m", "512m", "512m"),
+            (40960, "4g", "18432m", "512m", "512m"),
         ]:
             with self.subTest(container_mb=container, xmx=xmx):
                 sizes = jvm_sizes(container, FLEXLB_JVM_XMX=xmx)
-                self.assertEqual(sizes[1:], [xmx, direct, "512m", "512m"])
-        self.assertEqual(
-            jvm_sizes(40960, FLEXLB_JVM_XMX="4g"),
-            ["4g", "4g", "18432m", "512m", "512m"],
-        )
+                self.assertEqual(sizes[1:], [xmx, direct, metaspace, code_cache])
+
+    def test_explicit_max_heap_leaving_no_direct_budget_is_rejected(self):
+        for container, xmx in [
+            (4096, "3328m"),
+            (16384, "13312m"),
+            (40960, "34g"),
+        ]:
+            with self.subTest(container_mb=container, xmx=xmx):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    jvm_sizes(container, FLEXLB_JVM_XMX=xmx)
 
     def test_direct_memory_uses_final_small_container_pools(self):
         self.assertEqual(
@@ -84,9 +106,14 @@ class JvmMemoryTest(unittest.TestCase):
     def test_explicit_initial_heap_does_not_change_direct_memory(self):
         self.assertEqual(
             jvm_sizes(40960, FLEXLB_JVM_XMS="4g"),
-            ["4g", "32768m", "4096m", "512m", "512m"],
+            ["4g", "32768m", "2048m", "512m", "512m"],
         )
 
     def test_oversized_overrides_are_rejected(self):
-        with self.assertRaises(subprocess.CalledProcessError):
-            jvm_sizes(40960, FLEXLB_JVM_XMX="32g", FLEXLB_JVM_MAX_DIRECT="8g")
+        for container, overrides in [
+            (40960, {"FLEXLB_JVM_XMX": "32g", "FLEXLB_JVM_MAX_DIRECT": "8g"}),
+            (40960, {"FLEXLB_JVM_XMX": "33g", "FLEXLB_JVM_MAX_DIRECT": "2g"}),
+        ]:
+            with self.subTest(container_mb=container, overrides=overrides):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    jvm_sizes(container, **overrides)
