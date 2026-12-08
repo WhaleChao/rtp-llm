@@ -1665,6 +1665,25 @@ class ServerArgsSetTest(TestCase):
         with self.assertRaises(argparse.ArgumentTypeError):
             str2_cp_all_gather_impl("fuse")
 
+    def test_grammar_sandbox_pool_default_and_overrides(self):
+        from rtp_llm.config.py_config_modules import GrammarAdmissionConfig
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        self.assertEqual(GrammarAdmissionConfig().sandbox_pool_size, 1)
+        override = {"GRAMMAR_ADMISSION_SANDBOX_POOL_SIZE": "0"}
+        for env, cli, expected in (
+            ({}, [], 1),
+            (override, [], 0),
+            (override, ["--grammar_admission_sandbox_pool_size", "3"], 3),
+        ):
+            with (
+                self.subTest(env=env, cli=cli),
+                patch.dict(os.environ, env, clear=True),
+            ):
+                self.assertEqual(
+                    setup_args(cli).grammar_admission_config.sandbox_pool_size, expected
+                )
+
     def test_grammar_sandbox_memory_default_and_overrides(self):
         from rtp_llm.config.py_config_modules import GrammarAdmissionConfig
         from rtp_llm.server.server_args.server_args import setup_args
