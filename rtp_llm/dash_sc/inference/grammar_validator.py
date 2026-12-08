@@ -16,6 +16,7 @@ pool failures are raised and never cached.
 
 from __future__ import annotations
 
+import errno
 import faulthandler
 import functools
 import json
@@ -47,6 +48,7 @@ logger = logging.getLogger(__name__)
 _MAX_COMPILE_ERROR_MESSAGE_LENGTH = 4096
 _MAX_WORKER_FAULT_TRACE_BYTES = 16 * 1024
 _MAX_AUTO_SANDBOX_POOL_SIZE = 8
+_SANDBOX_COMPILE_THREADS = 8
 _CRASH_CIRCUIT_MAX_ENTRIES = 256
 _CRASH_CIRCUIT_TTL_S = 10.0
 _REPLACEMENT_BACKOFF_INITIAL_S = 0.1
@@ -116,7 +118,12 @@ def _is_resource_exhaustion(error: BaseException) -> bool:
 def _compile_exception_reply(error: Exception) -> tuple[_WorkerStatus, bool, str]:
     """Classify a caught worker compile failure without poisoning invalid caches."""
     message = (str(error) or type(error).__name__)[:_MAX_COMPILE_ERROR_MESSAGE_LENGTH]
-    if _is_resource_exhaustion(error):
+    # tvm-ffi may expose pthread_create's EAGAIN as a plain RuntimeError.
+    if (
+        isinstance(error, BlockingIOError)
+        or (isinstance(error, RuntimeError) and message == os.strerror(errno.EAGAIN))
+        or _is_resource_exhaustion(error)
+    ):
         return _WorkerStatus.OVERLOADED, True, message
     # xgrammar also raises plain RuntimeError for unsupported grammar constructs.
     if isinstance(error, (RuntimeError, ValueError, TypeError)):
@@ -270,9 +277,11 @@ class GrammarValidator:
             self._pool_target = configured_pool_size
         else:
             cores = len(os.sched_getaffinity(0))
+            # Preserve the engine's CPU reservation and account for the sandbox's own fanout.
+            threads_per_slot = max(_SANDBOX_COMPILE_THREADS, grammar_config.num_workers)
             self._pool_target = max(
                 1,
-                min(_MAX_AUTO_SANDBOX_POOL_SIZE, cores // (2 * self._compile_threads)),
+                min(_MAX_AUTO_SANDBOX_POOL_SIZE, cores // (2 * threads_per_slot)),
             )
 
         # Persistent pool of N spawned workers, each compiling one spec at a time, so
@@ -304,9 +313,18 @@ class GrammarValidator:
         self._idle = queue.Queue()
         self._ensure_pool()  # warm N workers in the background; never blocks init
 
-        worker_limit_mb = max(0, self._worker_memory_limit_bytes // 1024 // 1024)
-        msg = f"GrammarValidator mode=sandbox compile_backend=on queue_timeout_s={self._queue_timeout_s:g} compile_timeout_s={self._compile_timeout_s:g} compiler_threads={self._compile_threads} compiler_cache_bytes={self._cache_limit_bytes} result_cache_max_entries={self._result_cache_max_entries} pool={self._pool_target} worker_memory_limit_mb={worker_limit_mb}"
-        logger.debug(msg)
+        logger.debug(
+            "GrammarValidator mode=sandbox compile_backend=on queue_timeout_s=%g "
+            "compile_timeout_s=%g worker_compile_threads=%d worker_compiler_cache_budget_bytes=%d "
+            "result_cache_max_entries=%d pool=%d worker_address_space_headroom_mb=%d",
+            self._queue_timeout_s,
+            self._compile_timeout_s,
+            _SANDBOX_COMPILE_THREADS,
+            self._cache_limit_bytes,
+            self._result_cache_max_entries,
+            self._pool_target,
+            self._worker_memory_limit_bytes // (1024 * 1024),
+        )
 
     # -- public entry points (shape checks first, then maybe compile) ------- #
 
@@ -553,9 +571,7 @@ class GrammarValidator:
         self._disable_any_whitespace = bool(
             grammar_config.constrained_json_disable_any_whitespace
         )
-        self._compile_threads = max(1, int(grammar_config.num_workers))
-        config_cache_bytes = int(admission_config.compiler_cache_bytes)
-        self._cache_limit_bytes = config_cache_bytes if config_cache_bytes > 0 else -1
+        self._cache_limit_bytes = max(0, int(admission_config.compiler_cache_bytes))
         self._tokenizer_info_json = str(tokenizer_info_json)
         # Fail service startup if the configured xgrammar/tokenizer pair is unusable.
         # Spawned workers independently build the same backend before announcing ready.
@@ -610,14 +626,8 @@ class GrammarValidator:
             )
             return xgr.GrammarCompiler(
                 tokenizer_info,
-                # xgrammar 0.2.8's multi-thread GrammarCompiler was observed
-                # hanging in sandbox compile workers on loaded CI hosts, so
-                # the sandbox compiles serially; the engine's own compiler
-                # fan-out is unchanged. A serial 248k-vocab structural tag
-                # compile costs a few CPU-seconds, well inside the 30s
-                # admission deadline.
-                max_threads=1,
-                cache_enabled=True,
+                max_threads=_SANDBOX_COMPILE_THREADS,
+                cache_enabled=self._cache_limit_bytes > 0,
                 cache_limit_bytes=self._cache_limit_bytes,
             )
         except Exception as e:

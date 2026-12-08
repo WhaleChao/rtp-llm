@@ -13,6 +13,7 @@ import unittest
 from collections import OrderedDict
 from unittest.mock import MagicMock, patch
 
+from rtp_llm.config.py_config_modules import GrammarAdmissionConfig
 from rtp_llm.dash_sc.inference import grammar_validator as grammar_validator_module
 from rtp_llm.dash_sc.inference.core_dump_control import (
     _XGRAMMAR_SANDBOX_CORE_DUMP_ENV,
@@ -32,6 +33,7 @@ from rtp_llm.dash_sc.inference.grammar_validator import (
     _is_resource_exhaustion,
     _WorkerStatus,
 )
+from rtp_llm.ops import GrammarConfig
 
 
 def _crash_with_faulthandler(fault_trace_fd) -> None:
@@ -208,6 +210,78 @@ class CompileExceptionReplyTest(unittest.TestCase):
         validator._worker_loop(conn)
         validator._compile.assert_called_once()
         self.assertEqual(conn.sent[1], (_WorkerStatus.VALID, False, ""))
+
+    def test_native_compiler_caches_a_valid_grammar_when_enabled(self) -> None:
+        import xgrammar
+
+        tokenizer = xgrammar.TokenizerInfo(
+            [chr(i) for i in range(32, 127)] + ["<eos>"], stop_token_ids=[95]
+        )
+        for budget in (0, 1 << 30):
+            with self.subTest(budget=budget):
+                validator = GrammarValidator.__new__(GrammarValidator)
+                validator._initialize_compiler(
+                    tokenizer.serialize_json(),
+                    GrammarConfig(),
+                    GrammarAdmissionConfig(compiler_cache_bytes=budget),
+                )
+                validator._compile("regex", "[a-z]+")
+                size = validator._backend.get_cache_size_bytes()
+                self.assertEqual(size > 0, budget > 0)
+                validator._compile("regex", "[a-z]+")
+                self.assertEqual(validator._backend.get_cache_size_bytes(), size)
+
+    def test_sandbox_compiler_budget(self) -> None:
+        validator = GrammarValidator.__new__(GrammarValidator)
+        admission = GrammarAdmissionConfig()
+        self.assertEqual(admission.sandbox_process_memory_limit_mb, 10240)
+        xgr = MagicMock()
+        with patch.object(GrammarValidator, "_xgrammar", return_value=xgr):
+            for configured, effective in (
+                (admission.compiler_cache_bytes, 1 << 30),
+                (2 << 30, 2 << 30),
+                (0, 0),
+                (-1, 0),
+            ):
+                with self.subTest(configured=configured):
+                    admission.compiler_cache_bytes = configured
+                    validator._initialize_compiler("{}", GrammarConfig(), admission)
+                    xgr.GrammarCompiler.assert_called_with(
+                        xgr.TokenizerInfo.deserialize_json.return_value,
+                        max_threads=8,
+                        cache_enabled=effective > 0,
+                        cache_limit_bytes=effective,
+                    )
+
+    def test_auto_pool_accounts_for_sandbox_and_engine_threads(self) -> None:
+        config = GrammarConfig()
+        with patch.object(GrammarValidator, "_build_backend"), patch.object(
+            GrammarValidator, "_ensure_pool"
+        ), patch.object(os, "sched_getaffinity", return_value=set(range(64))):
+            for engine_threads, pool_size, expected in (
+                (1, 0, 4),
+                (32, 0, 1),
+                (32, 3, 3),
+            ):
+                with self.subTest(engine_threads=engine_threads, pool_size=pool_size):
+                    config.num_workers = engine_threads
+                    admission = GrammarAdmissionConfig(sandbox_pool_size=pool_size)
+                    validator = GrammarValidator("{}", config, admission)
+                    self.addCleanup(validator.close)
+                    self.assertEqual(validator._pool_target, expected)
+
+    def test_thread_creation_resource_error_is_overloaded_and_retires_worker(
+        self,
+    ) -> None:
+        for error in (
+            BlockingIOError("Resource temporarily unavailable"),
+            RuntimeError("Resource temporarily unavailable"),
+        ):
+            with self.subTest(error=error):
+                self.assertEqual(
+                    _compile_exception_reply(error),
+                    (_WorkerStatus.OVERLOADED, True, str(error)),
+                )
 
     def test_exit_code_format_includes_signal_name(self) -> None:
         self.assertEqual(

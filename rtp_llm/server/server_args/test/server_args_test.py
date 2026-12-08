@@ -1669,11 +1669,13 @@ class ServerArgsSetTest(TestCase):
         from rtp_llm.config.py_config_modules import GrammarAdmissionConfig
         from rtp_llm.server.server_args.server_args import setup_args
 
-        self.assertEqual(GrammarAdmissionConfig().sandbox_process_memory_limit_mb, 8192)
+        self.assertEqual(
+            GrammarAdmissionConfig().sandbox_process_memory_limit_mb, 10240
+        )
         flag = "--grammar_admission_sandbox_process_memory_limit_mb"
         override = {"GRAMMAR_ADMISSION_SANDBOX_PROCESS_MEMORY_LIMIT_MB": "4096"}
         for env, cli, expected in (
-            ({}, [], 8192),
+            ({}, [], 10240),
             (override, [], 4096),
             (override, [flag, "16384"], 16384),
             ({}, [flag, "0"], 0),
@@ -1681,6 +1683,7 @@ class ServerArgsSetTest(TestCase):
             with self.subTest(env=env, cli=cli), patch.dict(os.environ, env, clear=True):
                 admission = setup_args(cli).grammar_admission_config
                 self.assertEqual(admission.sandbox_process_memory_limit_mb, expected)
+                self.assertEqual(admission.compiler_cache_bytes, 1 << 30)
 
     def test_env_vars_set_to_py_env_configs(self):
         """Test that environment variables are correctly set to py_env_configs."""

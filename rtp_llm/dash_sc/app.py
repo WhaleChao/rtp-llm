@@ -726,8 +726,7 @@ class DashScApp:
                 # is gone).  Other task types leave the validator off and the engine
                 # keeps its old mid-stream rejection behaviour.
                 grammar_config = self.py_env_configs.grammar_config
-                # Engine setup normally resolves this first, but the sandbox consumes
-                # the same fanout and must not depend on that side effect.
+                # Automatic sandbox sizing also accounts for the engine compiler threads.
                 derive_grammar_compile_threads(
                     grammar_config, self.py_env_configs.parallelism_config
                 )
