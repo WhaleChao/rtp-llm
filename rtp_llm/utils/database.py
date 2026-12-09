@@ -60,6 +60,17 @@ class BaseDatabase:
     def get_max_file_size(self) -> int:
         raise NotImplementedError
 
+    def get_tensor_shape(self, name: str) -> torch.Size:
+        raise NotImplementedError
+
+    def load_tensor_slice(
+        self,
+        name: str,
+        tensor_slice: Tuple[Union[int, slice], ...],
+        data_type: torch.dtype,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
     @property
     def is_safetensor(self) -> bool:
         return False
@@ -308,6 +319,22 @@ class CkptDatabase(BaseDatabase):
             if Path(info.file_name).resolve() == path.resolve():
                 return True
         return False
+
+    def add_pretrain_file(self, ckpt_file: CkptFileInfo) -> None:
+        """Register an extra pretrain safetensors shard across single- and multi-rank indexes."""
+        if self._contains(Path(ckpt_file.file_name)):
+            return
+        self.pretrain_file_list.append(ckpt_file)
+        if self._all_pretrain_file_list is not None:
+            self._all_pretrain_file_list.append(ckpt_file)
+        max_layer = -1
+        for tname in ckpt_file.get_tensor_names():
+            self._tensor_index[tname] = ckpt_file
+            match = _LAYER_RE.search(tname)
+            if match:
+                max_layer = max(max_layer, int(match.group(1)))
+        if max_layer >= 0:
+            self._file_max_layer[ckpt_file.file_name] = max_layer
 
     def get_pretrain_tensor_names(self) -> List[str]:
         tensor_names = []
@@ -649,9 +676,7 @@ class CkptDatabase(BaseDatabase):
                 pg,
                 hf_weights_files,
                 device=device,
-                tensor_filter=self._fastsafetensors_read_filter(
-                    local_copyout_filter, stacked_key_config, pg
-                ),
+                tensor_filter=tensor_filter,
                 local_copyout_filter=local_copyout_filter,
                 stacked_moe_tensors=stacked_key_config,
             )

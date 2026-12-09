@@ -4,8 +4,10 @@ import unittest
 from rtp_llm.config.model_config import (
     ModelConfig,
     apply_layer_num_override,
+    apply_quant_scope_to_pricing,
     build_model_config,
 )
+from rtp_llm.config.quant_config import ModelOptFp4Config
 from rtp_llm.config.py_config_modules import ModelArgs
 from rtp_llm.ops import (
     HiddenStateCaptureDtype,
@@ -197,6 +199,37 @@ class ModelConfigOverrideTest(unittest.TestCase):
             profiling_debug_logging_config=debug_cfg,
         )
         self.assertEqual(draft_cfg.num_layers, 1)
+
+    def test_apply_quant_scope_to_pricing_respects_mixed_attention(self) -> None:
+        q_mixed = ModelOptFp4Config.from_config(
+            {
+                "bits": 4,
+                "method": ModelOptFp4Config.get_method(),
+                "group_size": 16,
+                "is_quanted": True,
+                "mixed_attention": True,
+                "hybrid_attn_quant_method": None,
+            }
+        )
+        mc_mixed = ModelConfig()
+        apply_quant_scope_to_pricing(mc_mixed, q_mixed)
+        self.assertEqual(mc_mixed.dense_weight_dtype, "bf16")
+
+        q_hybrid = ModelOptFp4Config.from_config(
+            {
+                "bits": 4,
+                "method": ModelOptFp4Config.get_method(),
+                "group_size": 16,
+                "is_quanted": True,
+                "mixed_attention": True,
+                "hybrid_attn_quant_method": "FP8_PER_BLOCK",
+            }
+        )
+        mc_hybrid = ModelConfig()
+        apply_quant_scope_to_pricing(mc_hybrid, q_hybrid)
+        self.assertEqual(mc_hybrid.dense_weight_dtype, "fp8")
+        self.assertEqual(mc_hybrid.expert_weight_dtype, "fp4")
+
 
 if __name__ == "__main__":
     unittest.main()

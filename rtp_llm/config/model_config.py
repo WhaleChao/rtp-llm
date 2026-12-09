@@ -5,6 +5,7 @@ import os
 from typing import Any, Dict, Optional
 
 import torch
+
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.config.quant_config import (
     CompressedW4A8Int4PerChannelQuantConfig,
@@ -55,18 +56,30 @@ def apply_quant_scope_to_pricing(model_config: "ModelConfig", quant_config) -> N
         # linears) while the dense slice ships BF16.
         model_config.dense_weight_dtype = "bf16"
     elif isinstance(quant_config, ModelOptFp4Config):
+        is_hybrid_fp8 = quant_config.hybrid_attn_quant_method == "FP8_PER_BLOCK"
         if not quant_config.is_quanted():
             # Online NVFP4 (--quantization MODELOPT_FP4 on a BF16 MoE
             # checkpoint): experts are quantized to FP4 in flight (resident
-            # ~0.53 B/param) while the dense slice stays BF16.
+            # ~0.53 B/param) while dense weights stay BF16 unless paired with
+            # FP8_PER_BLOCK hybrid attention/dense quantization.
+            model_config.dense_weight_dtype = "fp8" if is_hybrid_fp8 else "bf16"
+            if not (model_config.expert_weight_dtype or "").strip():
+                model_config.expert_weight_dtype = "fp4"
+        elif (
+            quant_config.mixed_attention
+            and quant_config.hybrid_attn_quant_method is None
+        ):
+            # Mixed-attention NVFP4 checkpoints without hybrid block-FP8 attn:
+            # full-attention layers and ignore-list modules stay BF16.
             model_config.dense_weight_dtype = "bf16"
+        elif is_hybrid_fp8:
+            model_config.dense_weight_dtype = "fp8"
             if not (model_config.expert_weight_dtype or "").strip():
                 model_config.expert_weight_dtype = "fp4"
         elif quant_config.mixed_attention:
-            # Mixed-attention NVFP4 checkpoints: full-attention layers and
-            # the ignore-list modules are BF16; only linear/SWA layers and
-            # the routed experts carry FP4.
             model_config.dense_weight_dtype = "bf16"
+    elif quant_config is not None:
+        quant_config.apply_pricing_scope(model_config)
 
 
 def kv_cache_dtype_to_torch_dtype(
@@ -972,7 +985,9 @@ class ModelConfig(CppModelConfig):
         # Load quant_config. An explicit online W8A8 request is intentionally
         # handled before the legacy checkpoint-first path: it may reuse a W8A8
         # checkpoint, but it must never silently turn into another scheme.
-        quant_config = QuantizationConfig.load_from_ckpt(self.ckpt_path)
+        quant_config = self.quant_config or QuantizationConfig.load_from_ckpt(
+            self.ckpt_path
+        )
         if explicit_online_w8a8:
             if quant_config is None:
                 # Qwen3.5 and Qwen3.6 share RTP-LLM's qwen35_moe model

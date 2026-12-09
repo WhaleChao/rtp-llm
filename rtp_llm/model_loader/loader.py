@@ -10,7 +10,7 @@ import safetensors
 import torch
 import torch.nn.functional as F
 from rtp_llm.config.model_config import ModelConfig
-from rtp_llm.config.quant_config import Fp8PerChannelCompressedQuantConfig
+from rtp_llm.config.quant_config import QuantizationConfig
 from rtp_llm.lora.lora_weights import LoRAWeights
 from rtp_llm.model_loader.ffn_weight import iter_stacked_moe_weights
 from rtp_llm.model_loader.load_config import LoadConfig, LoadMethod
@@ -32,6 +32,12 @@ from rtp_llm.utils.model_weight import W, WeightStyle, identity
 from rtp_llm.utils.module_util import has_module
 from rtp_llm.utils.time_util import timer_wrapper
 from rtp_llm.utils.util import check_with_info
+
+
+_INLINE_FP8_EMPTY_CACHE_INTERVAL = 16
+_INLINE_FP8_GC_INTERVAL = 32
+_INLINE_FP8_TENSOR_CHECK_INTERVAL = 512
+_INLINE_FP8_MIN_FREE_BYTES = 48 * 1024**3
 
 
 class ModelLoader:
@@ -513,36 +519,42 @@ class ModelLoader:
             add_weight(weight, None)
         return stacked_key_config
 
+    def _quant_config_or_none(self) -> Optional[QuantizationConfig]:
+        if self._weights_info is None:
+            return None
+        return self._weights_info._quant_config
+
     def _is_online_ptpc(self) -> bool:
-        quant_config = getattr(self._weights_info, "_quant_config", None)
+        quant_config = self._quant_config_or_none()
         return (
             quant_config is not None
-            and isinstance(quant_config, Fp8PerChannelCompressedQuantConfig)
+            and quant_config.is_per_channel_fp8_compressed()
+            and not quant_config.is_quanted()
+        )
+
+    def _is_online_per_block_fp8(self) -> bool:
+        quant_config = self._quant_config_or_none()
+        return (
+            quant_config is not None
+            and quant_config.is_per_block_fp8()
             and not quant_config.is_quanted()
         )
 
     def _is_online_quant_without_inline(self) -> bool:
-        """Check if online quantization is active but NOT the inline PTPC path."""
+        """Check if online quantization is active but NOT an inline FP8 path."""
         quant_algo = self._weights_info.model_config.quant_algo
-        quant_config = getattr(self._weights_info, "_quant_config", None)
+        quant_config = self._quant_config_or_none()
         return (
             quant_algo is not None
             and quant_algo.getWeightBits() == 8
             and quant_config is not None
             and not quant_config.is_quanted()
             and not self._is_online_ptpc()
+            and not self._is_online_per_block_fp8()
         )
 
     def _should_inline_fp8_quantize(self, weight_info) -> bool:
-        from rtp_llm.model_loader.ffn_weight import MoeAtomicWeight
-        from rtp_llm.model_loader.per_channel_fp8_quant_weight import (
-            LoadQuantPerChannelFp8Weight,
-        )
-
-        weight = weight_info.weight
-        if not isinstance(weight, LoadQuantPerChannelFp8Weight):
-            return False
-        return isinstance(weight.kernel, MoeAtomicWeight) and weight.scale is not None
+        return weight_info.weight.supports_inline_fp8_moe()
 
     def _load_from_fastsafetensor(self, device: str):
         logging.info(f"load weight by device: {device}")
@@ -558,6 +570,23 @@ class ModelLoader:
             )
 
         tensor_to_weight_map, weight_info_list = self._generate_weight_info()
+        is_ptpc = self._is_online_ptpc()
+        is_per_block = self._is_online_per_block_fp8()
+        inline_fp8 = is_ptpc or is_per_block
+        if is_ptpc:
+            from rtp_llm.model_loader.per_channel_fp8_quant_weight import (
+                per_channel_cast_to_fp8_expert,
+            )
+        if is_per_block:
+            from rtp_llm.model_loader.per_block_fp8_quant_weight import (
+                per_block_cast_to_fp8_expert,
+            )
+        if inline_fp8:
+            logging.info(
+                "online FP8 detected: enabling inline per-expert quantization "
+                "during fastsafetensors loading to reduce peak GPU memory"
+            )
+
         all_tensors = self._load_config.database.fastsafetensors_weights_iterator(
             device,
             True,
@@ -565,12 +594,20 @@ class ModelLoader:
             local_copyout_filter=tensor_to_weight_map.__contains__,
         )
 
-        inline_fp8 = self._is_online_ptpc()
         load_start = time.monotonic()
         completed_load_units = set()
+        inline_fp8_units: set[int] = set()
         iterator_tensor_count = 0
         collector_delivery_count = 0
         materialized_count = 0
+        inline_fp8_materialized = 0
+        inline_fp8_quantized_tensors = 0
+
+        def low_gpu_memory() -> bool:
+            return (
+                torch.cuda.is_available()
+                and torch.cuda.mem_get_info()[0] < _INLINE_FP8_MIN_FREE_BYTES
+            )
 
         def materialize(weight_info, tensor_source):
             tensors = weight_info.weight.load(
@@ -594,28 +631,76 @@ class ModelLoader:
                 if load_unit_id in completed_load_units:
                     continue
                 collector_delivery_count += 1
+                quant_pair = None
                 if (
                     inline_fp8
                     and self._should_inline_fp8_quantize(weight_info)
                     and loaded_tensor.dtype != torch.float8_e4m3fn
                     and loaded_tensor.dim() == 2
                 ):
-                    from rtp_llm.model_loader.per_channel_fp8_quant_weight import (
-                        per_channel_cast_to_fp8_expert,
-                    )
-
-                    fp8_tensor, scale = per_channel_cast_to_fp8_expert(loaded_tensor)
+                    w_mod = weight_info.weight
+                    # Rows that must be group-aligned for each stacked MoE layout.
+                    n = loaded_tensor.shape[0]
+                    aligned_rows = {
+                        "stack_moe_w1": n,
+                        "transpose_stack_moe_w1": n // 2,
+                        "stack_": 0,
+                    }
+                    fun_name = w_mod.kernel._process_fun_name
+                    if is_ptpc and w_mod.inline_fp8_mode == "per_channel":
+                        quant_pair = per_channel_cast_to_fp8_expert(loaded_tensor)
+                    elif (
+                        is_per_block
+                        and w_mod.inline_fp8_mode == "per_block"
+                        and fun_name in aligned_rows
+                        and aligned_rows[fun_name] % w_mod.group_size == 0
+                    ):
+                        quant_pair = per_block_cast_to_fp8_expert(
+                            loaded_tensor, group_size=w_mod.group_size
+                        )
+                if quant_pair is not None:
+                    fp8_tensor, scale = quant_pair
                     complete = weight_info.collector.store_fp8_quantized(
                         key, fp8_tensor, scale
                     )
-                    del fp8_tensor, scale
+                    inline_fp8_units.add(load_unit_id)
+                    del fp8_tensor, scale, quant_pair
+                    inline_fp8_quantized_tensors += 1
+                    if (
+                        inline_fp8_quantized_tensors % _INLINE_FP8_TENSOR_CHECK_INTERVAL
+                        == 0
+                        and low_gpu_memory()
+                    ):
+                        torch.cuda.empty_cache()
                 else:
                     complete = weight_info.collector.store_tensor(key, loaded_tensor)
                 if complete:
+                    is_inline_fp8_unit = load_unit_id in inline_fp8_units
+                    inline_fp8_units.discard(load_unit_id)
                     materialize(weight_info, weight_info.collector)
                     completed_load_units.add(load_unit_id)
                     materialized_count += 1
                     weight_info.collector.clear()
+                    if inline_fp8:
+                        if is_inline_fp8_unit:
+                            inline_fp8_materialized += 1
+                        if (
+                            materialized_count % _INLINE_FP8_EMPTY_CACHE_INTERVAL == 0
+                            and low_gpu_memory()
+                        ):
+                            torch.cuda.empty_cache()
+                        if (
+                            materialized_count % _INLINE_FP8_GC_INTERVAL == 0
+                            and low_gpu_memory()
+                        ):
+                            gc.collect()
+
+        if inline_fp8 and (
+            inline_fp8_materialized > 0 or inline_fp8_quantized_tensors > 0
+        ):
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            gc.collect()
 
         fallback_count = 0
         for weight_info in weight_info_list:
