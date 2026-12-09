@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "absl/status/statusor.h"
@@ -163,6 +164,19 @@ public:
                         tensors.push_back(*tensor);
                     }
                 }
+            }
+        }
+        std::unordered_set<const DeviceBlockPool*> seen_offload_pools;
+        for (const auto& pool : coordinator_manager_->groupBlockPools()) {
+            if (!pool || !pool->isOffload() || !seen_offload_pools.insert(pool.get()).second) {
+                continue;
+            }
+            // Export the pool's contiguous HBM backing buffer rather than
+            // strided per-layer/per-plane offload views; pinned host planes
+            // are CPU memory and must not be registered with GPU sCR.
+            const auto& gpu_buffer = pool->backingBuffer();
+            if (gpu_buffer.defined() && gpu_buffer.is_cuda() && gpu_buffer.numel() > 0) {
+                tensors.push_back(gpu_buffer);
             }
         }
         return tensors;

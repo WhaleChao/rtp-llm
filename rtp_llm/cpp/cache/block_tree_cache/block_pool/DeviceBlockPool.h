@@ -131,6 +131,9 @@ public:
     void* getBaseAddress() const {
         return cache_base_ptr_;
     }
+    const torch::Tensor& backingBuffer() const {
+        return cache_aligned_buffer_;
+    }
     bool usesDedicatedDeviceAllocation() const {
         return uses_dedicated_device_allocation_;
     }

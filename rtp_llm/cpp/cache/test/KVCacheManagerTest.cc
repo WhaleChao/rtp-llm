@@ -4126,7 +4126,7 @@ TEST_F(KVCacheManagerTest, WarmupOffloadPublishesRealStorageWithDeploymentSelect
     const auto config                          = CacheConfigCreator::createWarmupConfig(model, {}, options, 3);
     auto       manager                         = std::make_shared<KVCacheManager>(config, true);
     ASSERT_TRUE(manager->init());
-    const auto layout = manager->getMainModelGroupedCacheLayerLayout();
+    const auto layout = manager->getGroupedCacheLayerLayout(0);
     for (int layer = 0; layer < 2; ++layer) {
         const auto storage = layout.at("default", layer).offload;
         ASSERT_NE(storage, nullptr);
@@ -4167,31 +4167,110 @@ TEST_F(KVCacheManagerTest, OffloadMtpBudgetsDraftAndProjectsItsStorageToLocalLay
     speculative.type              = SP_TYPE_EAGLE;
     speculative.gen_num_per_cycle = 3;
     auto config = CacheConfigCreator::createConfig(model, {}, options, speculative, &draft, true, true);
-    ASSERT_EQ(config.mtp_sub_configs.size(), 1u);
-    EXPECT_EQ(config.offload_runtime_counts.at("default"), 2u);
-    EXPECT_EQ(config.blockSizeBytesForGroup("default"), 576u);
+    ASSERT_EQ(config.moduleCount(), 2u);
+    EXPECT_EQ(config.offload_runtime_counts.at("default"), 1u);
+    EXPECT_EQ(config.offload_runtime_counts.at("mtp.1.default"), 1u);
+    EXPECT_EQ(config.blockSizeBytesForGroup("default"), 384u);
+    EXPECT_EQ(config.blockSizeBytesForGroup("mtp.1.default"), 192u);
+    // Independent draft pool adds one extra 8-byte generation entry per block (6 blocks * 8 = 48 bytes).
     constexpr size_t kAlignPad = 3u * (kOffloadRdmaAlignmentBytes - 64u);
-    EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(config, options, 6415 + kAlignPad, 8), 5u);
-    EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(config, options, 6416 + kAlignPad, 8), 6u);
-    // Single-rank configureOffloadCapacity already propagates tiered_cache_configs and block_num to MTP sub-configs.
-    EXPECT_EQ(config.mtp_sub_configs.front()->tiered_cache_configs.at("default").total_blocks, 6u);
-    EXPECT_EQ(config.mtp_sub_configs.front()->group("default").block_num, 6u);
+    EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(config, options, 6463 + kAlignPad, 8), 5u);
+    EXPECT_EQ(CacheConfigCreator::configureOffloadCapacity(config, options, 6464 + kAlignPad, 8), 6u);
+    EXPECT_EQ(config.tiered_cache_configs.at("default").total_blocks, 6u);
+    EXPECT_EQ(config.tiered_cache_configs.at("mtp.1.default").total_blocks, 6u);
     const auto blocks = CacheConfigCreator::synchronizeOffloadConfig(config, {});
     config.finalizeBlockNums(blocks, {});
-    EXPECT_EQ(config.mtp_sub_configs.front()->tiered_cache_configs.at("default").total_blocks, blocks);
+    EXPECT_EQ(config.tiered_cache_configs.at("mtp.1.default").total_blocks, blocks);
+    EXPECT_EQ(config.group("mtp.1.default").block_num, blocks);
     KVCacheManager manager(config);
     ASSERT_TRUE(manager.init());
-    const auto all            = manager.allLayerCacheBase();
-    const auto local          = manager.getMTPModuleGroupedCacheLayerLayout(0);
-    const auto global_storage = all.group("default").at(2).offload;
-    const auto local_storage  = local.group("default").at(0).offload;
+    const auto all            = manager.coordinator_manager_->allLayerCacheBase();
+    const auto local          = manager.getGroupedCacheLayerLayout(1);
+    const auto global_storage = all.at("mtp.1.default").at(0).offload;
+    const auto local_storage  = local.group("mtp.1.default").at(0).offload;
     ASSERT_TRUE(global_storage);
     ASSERT_TRUE(local_storage);
     EXPECT_EQ(local_storage->resident_planes[0].data_ptr(), global_storage->resident_planes[0].data_ptr());
     EXPECT_EQ(local_storage->generations.data_ptr(), global_storage->generations.data_ptr());
+
+    // sCR must receive contiguous CUDA backing buffers for both target and draft offload pools.
+    const auto scr_tensors = manager.gpuCacheTensors();
+    ASSERT_EQ(scr_tensors.size(), 2u);
+    std::set<const void*> scr_ptrs;
+    for (const auto& tensor : scr_tensors) {
+        ASSERT_TRUE(tensor.defined());
+        EXPECT_TRUE(tensor.is_cuda());
+        EXPECT_TRUE(tensor.is_contiguous());
+        EXPECT_GT(tensor.numel(), 0);
+        EXPECT_GT(tensor.nbytes(), 0u);
+        scr_ptrs.insert(tensor.data_ptr());
+    }
+    const auto& pools = manager.coordinator_manager_->groupBlockPools();
+    ASSERT_EQ(pools.size(), 2u);
+    EXPECT_EQ(scr_ptrs.count(pools[0]->getBaseAddress()), 1u);
+    EXPECT_EQ(scr_ptrs.count(pools[1]->getBaseAddress()), 1u);
+    EXPECT_EQ(scr_ptrs.count(local_storage->host_planes[0].data_ptr()), 0u);
 }
 
-TEST_F(KVCacheManagerTest, OffloadPropagatesToMtpSubConfigsWithIsolationAndNullSafety) {
+TEST_F(KVCacheManagerTest, OffloadMultiPlaneScrExportsContiguousHbmBackingAlongsideNonOffloadPools) {
+    KVCacheSpecDesc csa_desc;
+    csa_desc.tag               = "csa_kv";
+    csa_desc.cache_type        = KVCacheSpecType::OpaqueKV;
+    csa_desc.entry_elems       = 584;
+    csa_desc.entry_dtype       = TYPE_UINT8;
+    csa_desc.entry_count_mode  = OpaqueBlockEntryCountMode::KERNEL_BLOCK_COMPRESSED;
+    csa_desc.compression_ratio = 1;
+
+    KVCacheSpecDesc idx_desc;
+    idx_desc.tag               = "indexer_kv";
+    idx_desc.cache_type        = KVCacheSpecType::OpaqueKV;
+    idx_desc.entry_elems       = 132;
+    idx_desc.entry_dtype       = TYPE_UINT8;
+    idx_desc.entry_count_mode  = OpaqueBlockEntryCountMode::KERNEL_BLOCK_COMPRESSED;
+    idx_desc.compression_ratio = 1;
+
+    SpecBuildContext ctx;
+    ctx.seq_size_per_block      = 64;
+    ctx.kernel_tokens_per_block = 64;
+    CacheConfig config;
+    config.layer_num          = 2;
+    config.seq_size_per_block = 64;
+    config.fromGroupedSpecs({SpecBuilder::build(csa_desc, ctx), SpecBuilder::build(idx_desc, ctx)},
+                            {{0, 1}, {0, 1}},
+                            {CacheGroupType::FULL, CacheGroupType::FULL},
+                            {"csa_kv", "indexer_kv"});
+    config.finalizeBlockNums(4, {});
+    config.tiered_cache_configs.emplace("csa_kv", TieredCacheConfig{4, 2, 16, 0});
+
+    KVCacheManager manager(config);
+    ASSERT_TRUE(manager.init());
+
+    const auto  csa_row    = config.requestRow("csa_kv");
+    const auto& csa_pool   = manager.coordinator_manager_->groupBlockPools().at(csa_row);
+    const auto& csa_layers = csa_pool->allLayerOffloadStorage();
+    ASSERT_EQ(csa_layers.size(), 2u);
+    // Multi-plane resident_planes views are strided (non-contiguous); sCR requires contiguous CUDA tensors.
+    EXPECT_FALSE(csa_layers[0]->resident_planes[0].is_contiguous());
+
+    const auto scr_tensors = manager.gpuCacheTensors();
+    // 2 layers of non-offload indexer_kv + 1 contiguous HBM backing buffer for csa_kv offload pool.
+    ASSERT_EQ(scr_tensors.size(), 3u);
+    bool found_csa_backing = false;
+    for (const auto& tensor : scr_tensors) {
+        ASSERT_TRUE(tensor.defined());
+        EXPECT_TRUE(tensor.is_cuda());
+        EXPECT_TRUE(tensor.is_contiguous());
+        EXPECT_GT(tensor.numel(), 0);
+        EXPECT_GT(tensor.nbytes(), 0u);
+        if (tensor.data_ptr() == csa_pool->getBaseAddress()) {
+            found_csa_backing = true;
+            EXPECT_EQ(tensor.nbytes(), csa_pool->backingBuffer().nbytes());
+        }
+    }
+    EXPECT_TRUE(found_csa_backing);
+}
+
+TEST_F(KVCacheManagerTest, OffloadConfiguresIndependentDraftModuleGroupsWithIsolation) {
     const auto      default_spec = makeResolvedMlaSpec(TYPE_BF16, 16, 8, 4, "default");
     const auto      extra_spec   = makeResolvedMlaSpec(TYPE_BF16, 16, 8, 4, "target_only");
     CacheGroupPolicy main_default_policy;
@@ -4210,22 +4289,16 @@ TEST_F(KVCacheManagerTest, OffloadPropagatesToMtpSubConfigsWithIsolationAndNullS
                             {"default", "target_only"},
                             {main_default_policy, main_extra_policy});
 
-    // Draft sub-config owns only "default" with smaller max_selected_rows (8 vs main 32)
-    // and leaves "target_only" disabled with no draft layers.
-    auto sub       = std::make_shared<CacheConfig>();
-    sub->layer_num = 1;
-    sub->use_mla   = true;
-    CacheGroupPolicy sub_default_policy = main_default_policy;
-    sub_default_policy.offload.max_selected_rows = 8;
-    CacheGroupPolicy sub_extra_policy = main_extra_policy;
-    sub_extra_policy.offload.enabled = false;
-    sub->fromGroupedSpecs({default_spec, extra_spec},
-                          {{0}, {}},
-                          {CacheGroupType::FULL, CacheGroupType::FULL},
-                          {"default", "target_only"},
-                          {sub_default_policy, sub_extra_policy});
-    config.mtp_sub_configs.push_back(nullptr);
-    config.mtp_sub_configs.push_back(sub);
+    // Draft module owns only "mtp.1.default" with smaller max_selected_rows (8 vs main 32)
+    // and leaves "mtp.1.target_only" disabled.
+    CacheGroupPolicy draft_default_policy = main_default_policy;
+    draft_default_policy.offload.max_selected_rows = 8;
+    CacheGroupPolicy draft_extra_policy = main_extra_policy;
+    draft_extra_policy.offload.enabled = false;
+    config.addDraftTopology(
+        {GroupBase{"default", default_spec->clone(), draft_default_policy},
+         GroupBase{"target_only", extra_spec->clone(), draft_extra_policy}},
+        {LayerBase{0, {"default"}}});
 
     KVCacheConfig options;
     options.enable_sparse_kv_offload           = true;
@@ -4235,21 +4308,20 @@ TEST_F(KVCacheManagerTest, OffloadPropagatesToMtpSubConfigsWithIsolationAndNullS
     const auto local_blocks =
         CacheConfigCreator::configureOffloadCapacity(config, options, size_t{16} << 20, 4);
     EXPECT_GT(local_blocks, 2u);
-    ASSERT_EQ(sub->tiered_cache_configs.size(), 1u);
-    EXPECT_EQ(sub->tiered_cache_configs.count("target_only"), 0u);
-    const auto& sub_default = sub->tiered_cache_configs.at("default");
-    EXPECT_EQ(sub_default.total_blocks, local_blocks);
-    EXPECT_EQ(sub_default.hbm_blocks, config.tiered_cache_configs.at("default").hbm_blocks);
-    EXPECT_GE(sub_default.hbm_blocks, 2u);
-    EXPECT_GT(sub_default.total_blocks, sub_default.hbm_blocks);
-    EXPECT_EQ(sub_default.max_selected_rows, 8u);
-    EXPECT_EQ(sub->group("default").block_num, local_blocks);
+    ASSERT_EQ(config.tiered_cache_configs.size(), 3u);
+    EXPECT_EQ(config.tiered_cache_configs.count("mtp.1.target_only"), 0u);
+    const auto& draft_default = config.tiered_cache_configs.at("mtp.1.default");
+    EXPECT_EQ(draft_default.total_blocks, local_blocks);
+    EXPECT_EQ(draft_default.hbm_blocks, config.tiered_cache_configs.at("default").hbm_blocks);
+    EXPECT_GE(draft_default.hbm_blocks, 2u);
+    EXPECT_GT(draft_default.total_blocks, draft_default.hbm_blocks);
+    EXPECT_EQ(draft_default.max_selected_rows, 8u);
 
     const auto synced = CacheConfigCreator::synchronizeOffloadConfig(config, {});
     EXPECT_EQ(synced, local_blocks);
-    ASSERT_EQ(sub->tiered_cache_configs.size(), 1u);
-    EXPECT_EQ(sub->tiered_cache_configs.at("default").max_selected_rows, 8u);
-    EXPECT_EQ(sub->group("default").block_num, synced);
+    config.finalizeBlockNums(synced, {});
+    EXPECT_EQ(config.tiered_cache_configs.at("mtp.1.default").max_selected_rows, 8u);
+    EXPECT_EQ(config.group("mtp.1.default").block_num, synced);
 }
 
 TEST_F(KVCacheManagerTest, OffloadImportHoldsHostBlockUntilReleaseAndInvalidatesOnReallocation) {
@@ -4260,7 +4332,7 @@ TEST_F(KVCacheManagerTest, OffloadImportHoldsHostBlockUntilReleaseAndInvalidates
     ASSERT_TRUE(manager.init());
     auto resource = std::make_shared<BatchKVCacheResource>();
     resource->resetBatchSize(1);
-    resource->initGroups(config.topologyPtr());
+    resource->initGroups(config);
     auto       tokens = makeDSV4CompleteTokenIds(16, 16, 8);
     MallocInfo info{resource, tokens};
     info.reuse_cache         = false;
@@ -4651,7 +4723,7 @@ TEST_F(KVCacheManagerTest, OffloadHbmShareDenominatorProtectsHbmForShortRequests
     auto make_res = [&]() {
         auto res = std::make_shared<BatchKVCacheResource>();
         res->resetBatchSize(1);
-        res->initGroups(config.topologyPtr());
+        res->initGroups(config);
         return res;
     };
 
