@@ -1,6 +1,8 @@
 """Run fixed-row GLM5 routing in one host call on supported Triton CUDA builds."""
 
+import hashlib
 import logging
+import os
 from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
@@ -12,6 +14,7 @@ from rtp_llm.models_py.kernels.cuda.mtp_frontend import no_module_hooks
 from rtp_llm.models_py.modules.factory.linear.fixed_m_pad_triton import _pad_rows_kernel
 from rtp_llm.models_py.modules.factory.linear.impl.cuda.f16_linear import CudaF16Linear
 from rtp_llm.models_py.triton_kernels.moe.router_single_group import _route
+from rtp_llm.utils.torch_extension_lock import locked_build_directory
 
 try:
     from triton import knobs
@@ -34,15 +37,42 @@ _executors = OrderedDict()
 @lru_cache(maxsize=1)
 def native():
     try:
-        from torch.utils.cpp_extension import load
+        from torch.utils.cpp_extension import _get_build_directory, load
 
-        return load(
-            name="rtp_glm5_router",
-            sources=[str(Path(__file__).with_suffix(".cc"))],
-            extra_cflags=["-O3", "-g0"],
-            extra_ldflags=["-ldl"],
-            with_cuda=False,
-        )
+        source_path = Path(__file__).with_suffix(".cc")
+        source_bytes = source_path.read_bytes()
+        extra_cflags = ["-O3", "-g0"]
+        extra_ldflags = ["-ldl"]
+        identity = hashlib.sha256(
+            repr(
+                (
+                    source_bytes,
+                    extra_cflags,
+                    extra_ldflags,
+                    torch.__version__,
+                    torch.version.git_version or "",
+                    os.environ.get("CXX", ""),
+                )
+            ).encode()
+        ).hexdigest()[:16]
+        name = f"rtp_glm5_router_{identity}"
+        with locked_build_directory(
+            _get_build_directory(name, verbose=False)
+        ) as build_directory:
+            staged_source = build_directory / source_path.name
+            if (
+                not staged_source.is_file()
+                or staged_source.read_bytes() != source_bytes
+            ):
+                staged_source.write_bytes(source_bytes)
+            return load(
+                name=name,
+                sources=[str(staged_source)],
+                extra_cflags=extra_cflags,
+                extra_ldflags=extra_ldflags,
+                build_directory=str(build_directory),
+                with_cuda=False,
+            )
     except (ImportError, OSError, RuntimeError):
         logging.exception("Native GLM5 router unavailable")
         return None

@@ -1,5 +1,3 @@
-import os
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -7,17 +5,6 @@ import torch
 
 from rtp_llm.models_py.kernels.cuda.qsa import cub_topk as cub
 from rtp_llm.models_py.kernels.cuda.qsa.qsa_topk_triton import try_select_qsa_tokens
-
-
-def setUpModule():
-    if "TEST_TMPDIR" in os.environ:
-        # A killed load_inline compiler can leave its FileBaton behind. Each
-        # Bazel test process owns a build directory shared by all its cases.
-        build = tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"])
-        unittest.addModuleCleanup(build.cleanup)
-        env = patch.dict(os.environ, TORCH_EXTENSIONS_DIR=build.name)
-        env.start()
-        unittest.addModuleCleanup(env.stop)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")

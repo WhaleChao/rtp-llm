@@ -175,5 +175,23 @@ class BackendPythonpathPrefixTest(unittest.TestCase):
         self.assertEqual(cache_env.backend_pythonpath_prefix({}), [])
 
 
+class SafeLocalPathAutoRemoteTest(unittest.TestCase):
+    def test_auto_remote_jit_dir_resolves_against_hippo_app_workdir(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workdir = Path(temporary).resolve() / "worker"
+            remote_cache = workdir / "main" / "jit_cache"
+            ut_cache = workdir / "main" / "ut_jit_cache"
+            remote_cache.mkdir(parents=True)
+            ut_cache.mkdir(parents=True)
+            with mock.patch.dict(
+                os.environ,
+                {"REMOTE_JIT_DIR": "auto", "HIPPO_APP_WORKDIR": str(workdir)},
+                clear=False,
+            ):
+                self.assertIsNone(cache_env.safe_local_path(remote_cache))
+                self.assertIsNone(cache_env.safe_local_path(remote_cache / "v2"))
+                self.assertEqual(cache_env.safe_local_path(ut_cache), ut_cache)
+
+
 if __name__ == "__main__":
     unittest.main()

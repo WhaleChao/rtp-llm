@@ -1880,6 +1880,67 @@ class TestFailureShutdownPaths(unittest.TestCase):
             "graceful path should not flip failure_detected",
         )
 
+    def test_reap_window_returns_immediately_when_children_already_exited(self):
+        cleanup = Mock()
+        self.manager = ProcessManager(
+            shutdown_timeout=2,
+            monitor_interval=0.01,
+            pre_exit_cleanup=cleanup,
+        )
+        self.manager.POST_KILL_REAP_WINDOW = 5.0
+        rank = _FakeProc("rank-0", dies_on_terminate=True)
+        self.manager.add_process(rank, shutdown_group="default")
+        self.manager.shutdown_requested = True
+
+        t0 = time.time()
+        with (
+            patch("os.kill", side_effect=AssertionError("must not SIGKILL dead proc")),
+            _watchdog(2, "reap window slept full 5s despite all children dead"),
+        ):
+            self.manager.monitor_and_release_processes()
+        elapsed = time.time() - t0
+
+        self.assertLess(elapsed, 1.0)
+        self.assertFalse(self.manager.failure_detected)
+        cleanup.assert_not_called()
+
+    def test_deferred_sigterm_dead_rank_runs_cleanup_without_reap_sleep(self):
+        cleanup = Mock()
+        with patch.dict(
+            os.environ,
+            {
+                DEFER_FIRST_SIGTERM_ENV: DEFER_FIRST_SIGTERM_VALUE,
+                DEFER_FIRST_SIGTERM_SECONDS_ENV: "30",
+            },
+        ):
+            self.manager = ProcessManager(
+                shutdown_timeout=30,
+                monitor_interval=0.01,
+                allow_defer_first_sigterm=True,
+                pre_exit_cleanup=cleanup,
+            )
+        self.manager.POST_KILL_REAP_WINDOW = 5.0
+        rank = _FakeProc("rank-0", dies_on_terminate=True)
+        self.manager.add_process(rank, shutdown_group="default")
+
+        self.manager._signal_handler(signal.SIGTERM, None)
+        self.assertTrue(self.manager.is_deferred_sigterm_pending())
+        rank._alive = False
+
+        t0 = time.time()
+        with (
+            patch("os._exit", side_effect=SystemExit(1)),
+            patch("os.kill", side_effect=AssertionError("must not SIGKILL dead rank")),
+            _watchdog(2, "deferred SIGTERM dead-rank path slept 5s before cleanup"),
+            self.assertRaises(SystemExit),
+        ):
+            self.manager.monitor_and_release_processes()
+        elapsed = time.time() - t0
+
+        self.assertLess(elapsed, 1.0)
+        self.assertTrue(self.manager.failure_detected)
+        cleanup.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

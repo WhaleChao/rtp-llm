@@ -1,12 +1,15 @@
 """Exact MTP embedding, position mask and paired RMSNorm fusion."""
 
+import hashlib
 import logging
+import os
 from functools import lru_cache
 from pathlib import Path
 
 import torch
 from torch.nn.modules import module as torch_module
 
+from rtp_llm.utils.torch_extension_lock import locked_build_directory
 
 
 def no_module_hooks(module):
@@ -23,18 +26,61 @@ def no_module_hooks(module):
     )
 
 
+def _extension_identity(source_bytes, extra_cflags, extra_cuda_cflags):
+    arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST", "")
+    if not arch_list and torch.cuda.is_available():
+        archs = tuple(
+            sorted(
+                {
+                    torch.cuda.get_device_capability(i)
+                    for i in range(torch.cuda.device_count())
+                }
+            )
+        )
+    else:
+        archs = ()
+    payload = (
+        source_bytes,
+        extra_cflags,
+        extra_cuda_cflags,
+        torch.__version__,
+        torch.version.git_version or "",
+        torch.version.cuda or "",
+        arch_list,
+        archs,
+        os.environ.get("CXX", ""),
+    )
+    return hashlib.sha256(repr(payload).encode()).hexdigest()[:16]
+
+
 @lru_cache(maxsize=1)
 def native():
     try:
-        from torch.utils.cpp_extension import load
+        from torch.utils.cpp_extension import _get_build_directory, load
 
-        return load(
-            name="rtp_mtp_frontend",
-            sources=[str(Path(__file__).with_suffix(".cu"))],
-            extra_cflags=["-O3"],
-            extra_cuda_cflags=["-O3"],
-            verbose=False,
-        )
+        source_path = Path(__file__).with_suffix(".cu")
+        source_bytes = source_path.read_bytes()
+        extra_cflags = ["-O3"]
+        extra_cuda_cflags = ["-O3"]
+        identity = _extension_identity(source_bytes, extra_cflags, extra_cuda_cflags)
+        name = f"rtp_mtp_frontend_{identity}"
+        with locked_build_directory(
+            _get_build_directory(name, verbose=False)
+        ) as build_directory:
+            staged_source = build_directory / source_path.name
+            if (
+                not staged_source.is_file()
+                or staged_source.read_bytes() != source_bytes
+            ):
+                staged_source.write_bytes(source_bytes)
+            return load(
+                name=name,
+                sources=[str(staged_source)],
+                extra_cflags=extra_cflags,
+                extra_cuda_cflags=extra_cuda_cflags,
+                build_directory=str(build_directory),
+                verbose=False,
+            )
     except Exception:
         logging.exception("MTP frontend fusion unavailable; using existing path")
         return None

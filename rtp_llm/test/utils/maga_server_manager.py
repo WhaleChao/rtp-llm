@@ -1,4 +1,5 @@
 import collections
+import contextlib
 import json
 import logging
 import os
@@ -26,6 +27,18 @@ PTUNING_PATH = "PTUNING_PATH"
 LOG_PATH = "LOG_PATH"
 
 long_live_port_locks = []
+_CHILDREN_STOP_TIMEOUT_S = 15
+
+
+def _is_backend_manager_process(proc) -> bool:
+    try:
+        cmdline = proc.cmdline()
+        if type(cmdline) is list and cmdline and cmdline[0] == "rtp_llm_backend_server":
+            return True
+        name = proc.name()
+        return type(name) is str and name.startswith("rtp_llm_backend")
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return False
 
 
 class MagaServerManager(object):
@@ -363,10 +376,15 @@ class MagaServerManager(object):
                     parent.children(recursive=True)
                 )  # 获取所有子进程（递归）
                 for child in children:
-                    child.terminate()  # 先尝试优雅终止
-                _, alive = psutil.wait_procs(children, timeout=5)
+                    with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                        if _is_backend_manager_process(child):
+                            child.send_signal(signal_mod.SIGINT)
+                        else:
+                            child.terminate()  # 先尝试优雅终止
+                _, alive = psutil.wait_procs(children, timeout=_CHILDREN_STOP_TIMEOUT_S)
                 for child in alive:
-                    child.kill()  # 强制终止未退出的进程
+                    with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                        child.kill()  # 强制终止未退出的进程
                 parent.terminate()
                 # 添加超时机制，避免永久阻塞
                 try:

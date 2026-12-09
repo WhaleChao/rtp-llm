@@ -695,6 +695,16 @@ class ProcessManager:
                 signum=signal.SIGINT,
             )
 
+    def _wait_post_kill_reap_window(self) -> None:
+        if not self._is_any_process_alive():
+            return
+        deadline = time.time() + self.POST_KILL_REAP_WINDOW
+        while self._is_any_process_alive():
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+
     def _force_kill_processes(self):
         """SIGKILL all surviving children (outer loop's last-resort cleanup)."""
         logging.warning("Force-killing surviving children")
@@ -800,8 +810,9 @@ class ProcessManager:
                     self.failure_detected = True
                     logging.error("Backend row failed and was not restarted")
                     self._terminate_processes(drain_timeout=0, staged=False)
-                    time.sleep(self.POST_KILL_REAP_WINDOW)
-                    self._force_kill_processes()
+                    self._wait_post_kill_reap_window()
+                    if self._is_any_process_alive():
+                        self._force_kill_processes()
                     break
                 if self._prefill_watchdog is not None:
                     self._poll_prefill_watchdog()
@@ -828,8 +839,9 @@ class ProcessManager:
                 logging.error("Some processes died unexpectedly, terminating all...")
                 self._terminate_processes(drain_timeout=0, staged=False)
 
-            time.sleep(self.POST_KILL_REAP_WINDOW)
-            self._force_kill_processes()
+            self._wait_post_kill_reap_window()
+            if self._is_any_process_alive():
+                self._force_kill_processes()
             break
 
     def _poll_backend_row(self) -> str:

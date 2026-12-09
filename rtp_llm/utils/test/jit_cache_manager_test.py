@@ -811,7 +811,10 @@ class ScopeTest(JitCacheTestBase):
         missing = mock.Mock(side_effect=jit.importlib.metadata.PackageNotFoundError)
         with _fake_probes(pkg=missing):
             triton_only = jit.resolve_scope(self.root)
-        self.assertEqual([x.name for x in triton_only.components], ["triton"])
+        self.assertEqual(
+            [x.name for x in triton_only.components],
+            ["pytorch_kernel_cache", "triton"],
+        )
 
     def test_flashinfer_scope_tracks_bundled_header_location(self):
         def resolve_at(origin):
@@ -992,12 +995,21 @@ class ScopeTest(JitCacheTestBase):
         self.assertNotEqual(recaptured.scope_id, original.scope_id)
 
     def test_wrapper_runtime_handoff_uses_real_cache_configuration(self):
+        wrapper_envs = (
+            "FLASHINFER_WORKSPACE_BASE",
+            "DG_JIT_CACHE_DIR",
+            "TRTLLM_DG_CACHE_DIR",
+            "TVM_FFI_CACHE_DIR",
+            "CUTE_DSL_CACHE_DIR",
+            "TORCH_EXTENSIONS_DIR",
+            "TRITON_CACHE_DIR",
+        )
+        rocm_managed = {"TRITON_CACHE_DIR", "TORCH_EXTENSIONS_DIR"}
         for scenario in ("automatic", "explicit", "disabled", "rocm"):
             with self.subTest(scenario=scenario), mock.patch.dict(os.environ):
                 for name in (
-                    "FLASHINFER_WORKSPACE_BASE",
-                    "DG_JIT_CACHE_DIR",
-                    "TRITON_CACHE_DIR",
+                    *wrapper_envs,
+                    "HIPPO_APP_WORKDIR",
                     cache_env._AUTOMATIC_CACHE_ENVS,
                 ):
                     os.environ.pop(name, None)
@@ -1011,14 +1023,7 @@ class ScopeTest(JitCacheTestBase):
                     cache_env.Path, "home", return_value=self.root / "home"
                 ):
                     wrapper_cache.setup_jit_cache(packages=[])
-                    before = {
-                        name: os.environ[name]
-                        for name in (
-                            "FLASHINFER_WORKSPACE_BASE",
-                            "DG_JIT_CACHE_DIR",
-                            "TRITON_CACHE_DIR",
-                        )
-                    }
+                    before = {name: os.environ[name] for name in wrapper_envs}
                     if scenario == "disabled":
                         jit.start_from_config(
                             types.SimpleNamespace(manage_jit_cache=False)
@@ -1038,7 +1043,7 @@ class ScopeTest(JitCacheTestBase):
                     if name == "TRITON_CACHE_DIR" and scenario == "explicit":
                         self.assertNotIn(name, components)
                         self.assertEqual(os.environ[name], explicit)
-                    elif scenario == "rocm" and name != "TRITON_CACHE_DIR":
+                    elif scenario == "rocm" and name not in rocm_managed:
                         self.assertNotIn(name, components)
                         self.assertEqual(os.environ[name], before[name])
                     else:
@@ -1051,7 +1056,8 @@ class ScopeTest(JitCacheTestBase):
                 expected = (
                     {
                         name: before[name]
-                        for name in ("FLASHINFER_WORKSPACE_BASE", "DG_JIT_CACHE_DIR")
+                        for name in wrapper_envs
+                        if name not in rocm_managed
                     }
                     if scenario == "rocm"
                     else {}
@@ -1189,6 +1195,19 @@ class ScopeTest(JitCacheTestBase):
         self.assertFalse(triton.should_sync("../escape.cubin"))
         self.assertFalse(triton.should_sync("tmp/partial.cubin"))
         self.assertFalse(triton.should_sync("hash/readme.txt"))
+        torch_ext = next(x for x in jit.COMPONENTS if x.name == "torch_extensions")
+        self.assertTrue(
+            torch_ext.should_sync("qwen4_qsa_topk_abc/rtp_flock_v1/current", "closed", 12)
+        )
+        self.assertFalse(
+            torch_ext.should_sync("qwen4_qsa_topk_abc/rtp_flock_v1/current", "closed", 0)
+        )
+        pkc = next(x for x in jit.COMPONENTS if x.name == "pytorch_kernel_cache")
+        self.assertTrue(pkc.should_sync("kernel_abc", "moved", 64))
+        self.assertFalse(pkc.should_sync("kernel_abc", "closed", 64))
+        self.assertFalse(pkc.should_sync("kernel_abc.tmp", "moved", 64))
+        self.assertFalse(pkc.should_sync("kernel_abc.lock", "moved", 64))
+        self.assertTrue(pkc.should_sync("kernel_abc", None, 64))
 
     def test_probe_failure_fails_open_and_is_not_cached(self):
         outputs = [
@@ -1355,6 +1374,55 @@ class ManagerTest(JitCacheTestBase):
         ):
             producer.publish_pending_snapshot()
         self.assertTrue(producer._dirty.is_set())
+
+    def test_stop_still_publishes_after_deferred_pack_race(self):
+        scope = self.make_scope()
+        producer = self.make_manager(scope)
+        self.publish_remote(producer, "triton/base.cubin", b"base")
+        self.assertTrue(producer.bootstrap(timeout_s=30))
+        self.write_artifact(scope, "triton/hash/kernel.cubin", b"new")
+        producer._dirty.set()
+        with mock.patch.object(
+            producer.store, "publish_snapshot", side_effect=store.SnapshotRaced("race")
+        ):
+            producer.publish_pending_snapshot()
+        self.assertTrue(producer._dirty.is_set())
+        self.assertEqual(len(snapshots(producer.store)), 1)
+        producer.stop()
+        self.assertEqual(len(snapshots(producer.store)), 2)
+        peek = self.root / "peek"
+        peek.mkdir()
+        store.extract_zstd_tar(snapshots(producer.store)[-1], peek)
+        self.assertEqual(
+            contents(peek),
+            {"triton/base.cubin": b"base", "triton/hash/kernel.cubin": b"new"},
+        )
+
+    def test_stop_retries_snapshot_race_during_shutdown_flush(self):
+        scope = self.make_scope()
+        producer = self.make_manager(scope)
+        self.assertTrue(producer.bootstrap(timeout_s=30))
+        self.write_artifact(scope, "triton/hash/kernel.cubin", b"final")
+        real_publish = producer.store.publish_snapshot
+        attempts = []
+
+        def raced_once_then_ok(files, rescan=None):
+            attempts.append(sorted(files))
+            if len(attempts) == 1:
+                raise store.SnapshotRaced("file set changed while packing")
+            return real_publish(files, rescan)
+
+        with mock.patch.object(
+            producer.store, "publish_snapshot", side_effect=raced_once_then_ok
+        ):
+            producer.stop()
+
+        self.assertGreaterEqual(len(attempts), 2)
+        self.assertEqual(len(snapshots(producer.store)), 1)
+        peek = self.root / "peek_retry"
+        peek.mkdir()
+        store.extract_zstd_tar(snapshots(producer.store)[-1], peek)
+        self.assertEqual(contents(peek), {"triton/hash/kernel.cubin": b"final"})
 
     def test_scan_failure_rearms_dirty_and_frees_publish_lock(self):
         scope = self.make_scope()

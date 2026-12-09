@@ -17,7 +17,7 @@ from hashlib import sha256
 from pathlib import Path
 from stat import S_ISREG
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, sleep
 
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
@@ -124,7 +124,8 @@ COMPONENTS = (
     Component("tilelang", "TILELANG_CACHE_DIR", (rule(CLOSED, ".so", ".pkl", ".cu", ".json", ".cubin", ".py"),), ("torch", "@tilelang"), CUDA),
     # rtp_kernel is the only producer here whose outputs are not self-keyed (TIPC content-hashes its subdir).
     Component("rtp_kernel_glm5", "RTP_KERNEL_GLM5_JIT_CACHE_DIR", (rule(MOVED, ".cubin"),), ("accelerator", "@rtp_kernel"), CUDA),
-    Component("torch_extensions", "TORCH_EXTENSIONS_DIR", (rule(CLOSED, *NINJA, ".cpp", ".cu"),), ("torch", "@rtp_kernel")),
+    Component("torch_extensions", "TORCH_EXTENSIONS_DIR", (rule(CLOSED, *NINJA, ".cpp", ".cu", "current"),), ("torch", "@rtp_kernel")),
+    Component("pytorch_kernel_cache", "PYTORCH_KERNEL_CACHE_PATH", (rule(frozenset(), ".tmp", ".lock"), rule(MOVED, "")), ("torch",)),
     Component("aiter", "AITER_JIT_DIR", (rule(CLOSED, *NINJA, ".cu", ".cpp", ".hip", ".h"),), ("torch", "@aiter"), ROCM),
     Component("flydsl", "FLYDSL_RUNTIME_CACHE_DIR", (rule(MOVED, ".pkl"),), ("accelerator", "@flydsl"), ROCM),
     Component("tvm_ffi", "TVM_FFI_CACHE_DIR", (rule(CREATED, ".so"),), ("torch", "@apache-tvm-ffi"), CUDA),
@@ -418,7 +419,11 @@ class JitCacheManager(FileSystemEventHandler):
         else:
             with suppress(OSError):  # seed an empty remote once; restarts stay quiet
                 if not any(self.store.remote_root.glob(f"*{store.SNAPSHOT_SUFFIX}")):
+                    self._seen = {}
                     self._dirty.set()
+        if self._seen is None:
+            with suppress(OSError):
+                _, self._seen = self._scan_snapshot()
         return self._start_watch()
 
     def _start_watch(self) -> bool:
@@ -468,20 +473,28 @@ class JitCacheManager(FileSystemEventHandler):
                             files[f"{item.name}/{rel}"] = path
         return files
 
-    def publish_pending_snapshot(self) -> None:
+    def _scan_snapshot(self):
         files, state = {}, {}
         for name, path in self._snapshot_files().items():
             with suppress(FileNotFoundError):
                 state[name], files[name] = store.file_sig(path), path
-        seen, self._seen = self._seen, state
+        return files, state
+
+    def publish_pending_snapshot(self) -> None:
+        files, state = self._scan_snapshot()
+        seen = self._seen
         if seen is not None and seen != state:  # inotify can go blind
             self._dirty.set()
-        lock, dirty = self._lock_path("publish"), self._dirty.is_set()
-        if (fd := store.acquire_flock(lock, False) if dirty else None) is None:
+        if not self._dirty.is_set():
+            self._seen = state
+            return
+        lock = self._lock_path("publish")
+        if (fd := store.acquire_flock(lock, False)) is None:
             return  # a peer holds the publish lock; our next poll picks the work up
         try:
             self._dirty.clear()
             self.store.publish_snapshot(files, self._snapshot_files)
+            self._seen = state
         except Exception as error:
             self._dirty.set()
             if not isinstance(error, store.SnapshotRaced):
@@ -500,18 +513,30 @@ class JitCacheManager(FileSystemEventHandler):
             # dirty when the tree moved under the watcher.
             woke = self._dirty.wait(SYNC_POLL_S)
             stopping = self._stop.wait(EARLY_WAKE_MIN_GAP_S if woke else 0)
-            if stopping:
-                # stop() nudges _dirty purely to interrupt this sleep; that
-                # nudge is not pending work. Clear it so the final publish
-                # below is content-driven -- a real diff re-marks the flag
-                # inside publish_pending_snapshot and still uploads.
-                self._dirty.clear()
-            try:
-                self.publish_pending_snapshot()
-            except Exception:
-                logging.exception("JIT_CACHE_FAIL_OPEN: snapshot sync failed")
-            if stopping:
-                return
+            if not stopping:
+                try:
+                    self.publish_pending_snapshot()
+                except Exception:
+                    logging.exception("JIT_CACHE_FAIL_OPEN: snapshot sync failed")
+                continue
+            # stop() nudges _dirty purely to interrupt this sleep; clear it
+            # once so the final flush is content-driven (a real diff or
+            # SnapshotRaced / publish flock contention re-arms _dirty and
+            # retries within the bounded stop budget instead of dropping it).
+            self._dirty.clear()
+            deadline = monotonic() + STOP_TIMEOUT_S * 0.5
+            while True:
+                try:
+                    self.publish_pending_snapshot()
+                except Exception:
+                    logging.exception("JIT_CACHE_FAIL_OPEN: snapshot sync failed")
+                    return
+                if not self._dirty.is_set():
+                    return
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return
+                sleep(min(0.1, remaining))
 
     def _cleanup(self, deadline: float) -> None:
         for worker in (self._observer, self._worker, self._prepare_thread):

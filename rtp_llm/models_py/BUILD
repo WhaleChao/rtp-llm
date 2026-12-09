@@ -229,6 +229,7 @@ py_library(
         ":kernels",
         ":tile_kernels_mhc",
         "//rtp_llm:warmup",
+        "//rtp_llm:torch_extension_lock",
         "//rtp_llm/models_py/kernel_tuning",
         "//rtp_llm/resident_weights",
         "//rtp_llm/models_py/triton_kernels:triton_kernels",

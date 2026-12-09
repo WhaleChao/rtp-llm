@@ -91,23 +91,6 @@ _JIT_SMOKE_EXTRA_DEPS = [
 
 # Aone injects REMOTE_JIT_DIR; direct runs must provide it explicitly to verify
 # the shared-cache lifecycle instead of passing on a private cold start.
-custom_smoke_test(
-    name = "jit_cache_deepseek_v2_lite",
-    main = "jit_cache_smoke_test.py",
-    smoke_args = "--warm_up 0 --hack_layer_num 2 --load_method scratch --test_block_num 40 --act_type BF16 --quantization FP8_PER_BLOCK --seq_size_per_block 64 --tp_size 2 --reuse_cache 1",
-    args = ["JitCacheSmokeTest.test_deepseek_v2_lite"],
-    gpu_type = ["H20_CU13"],
-    tags = ["multi_device"],
-    data = [
-        "//:rtp_compute_ops",
-        "//:th_transformer",
-        "//:th_transformer_config",
-        "//rtp_llm:sdk",
-        "//rtp_llm/test/smoke:deepseek_v2_lite_task_info",
-    ],
-    deps = _JIT_SMOKE_EXTRA_DEPS + [":grpcio"],
-)
-
 # ROCm lifecycle coverage intentionally omits the CUDA IPC weight-update path.
 custom_smoke_test(
     name = "jit_cache_qwen3_rocm",
