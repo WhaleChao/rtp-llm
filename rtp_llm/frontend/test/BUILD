@@ -1,5 +1,7 @@
 load("@arch_config//:arch_select.bzl", "telemetry_test_deps")
 
+package(default_visibility = ["//visibility:public"])
+
 py_test(
     name = "custom_output_response_test",
     srcs = ["custom_output_response_test.py"],

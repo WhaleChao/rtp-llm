@@ -186,6 +186,29 @@ test_suite(
     ],
 )
 
+test_suite(
+    name = "smoke_sm10x_arm",
+    tags = ["manual"],
+    tests = [
+        ":smoke_sm100_dense",
+        ":smoke_sm100_moe",
+        ":smoke_cuda13_arm",
+        ":smoke_flexlb_arm",
+    ],
+)
+
+test_suite(
+    name = "smoke_ppu_light",
+    tags = ["manual"],
+    tests = [
+        ":maga_model_smoke_light",
+        "//rtp_llm/models_py/modules/factory/attention/ppu_impl/test:test_fa3_decode_padding",
+        "//rtp_llm/models_py/kernels/ppu/int8_kernel/test:test_int8_quant",
+        "//rtp_llm/models_py/kernels/ppu/test:test_deepgemm_wrapper",
+        "//rtp_llm/models_py/kernels/ppu/test:test_deepgemm_masked_graph",
+    ],
+)
+
 py_library(
     name = "scr_checkpoint_probe",
     srcs = ["scr_checkpoint_probe.py"],

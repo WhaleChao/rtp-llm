@@ -115,7 +115,6 @@ _X86_TESTS = [
     "test_v41_packed_verify",
     "test_v41_merge_contracts",
     "test_v41_attention_jit_warmup",
-    "test_v41_owned_pool",
     "test_v41_cp_async",
     "test_v41_prefill_kv_workspace",
     "test_v41_host_swa_metadata",

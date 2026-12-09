@@ -290,6 +290,8 @@ py_test(
     timeout = "moderate",
 )
 
+# Marked manual: gpu_count=8 matches the other 4 manual 8-GPU SM103_CU13 targets
+# and avoids starving the small SM103_CU13 pool alongside smoke-sm10x and ut-sm10x.
 py_test(
     name = "nvlink_comm_test",
     srcs = ["nvlink_comm_test.py"],
@@ -301,6 +303,7 @@ py_test(
     tags = [
         "SM103_CU13",
         "open_skip",
+        "manual",
     ],
     exec_properties = {
         "gpu": "SM103_CU13",
