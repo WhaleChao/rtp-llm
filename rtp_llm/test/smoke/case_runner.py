@@ -910,10 +910,15 @@ class CaseRunner(object):
                     res = future.result()
                     results[res[0]] = res
         else:
-            for item in prepared:
+            last_pos = len(prepared) - 1
+            for pos, item in enumerate(prepared):
                 results[item[0]] = _run_one(item)
-                if self.sleep_time_qr > 0:
-                    time.sleep(self.sleep_time_qr)
+                if pos < last_pos:
+                    sleep_seconds = item[1].get("sleep_after")
+                    if sleep_seconds is None:
+                        sleep_seconds = self.sleep_time_qr
+                    if sleep_seconds > 0:
+                        time.sleep(sleep_seconds)
                 if self.kill_remote and self.remote_kvcm_server is not None:
                     self.remote_kvcm_server.stop_server()
                     logging.info("manually stop remote_kvcm_server")

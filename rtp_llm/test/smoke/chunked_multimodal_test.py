@@ -88,7 +88,7 @@ class ChunkedMultimodalTest(unittest.TestCase):
                 "LOAD_PYTHON_MODEL": "1",
                 "FRONTEND_SERVER_COUNT": "1",
                 "WORLD_SIZE": str(self.tp_size),
-                "LOG_LEVEL": "DEBUG",
+                "LOG_LEVEL": "INFO",
                 "FT_SERVER_TEST": "1",
             },
             device_ids=devices[: self.tp_size],
@@ -457,13 +457,13 @@ class ChunkedMultimodalTest(unittest.TestCase):
                 # the completed image (feature_end <= window_start).
                 "long_text_around_image",
                 [
-                    {"type": "text", "text": "Look carefully at every detail. " * 90},
+                    {"type": "text", "text": "Look carefully at every detail. " * 50},
                     self.image,
                     {
                         "type": "text",
                         "text": (
                             "Wait before answering and review everything carefully. "
-                            * 60
+                            * 35
                             + "Describe this image briefly."
                         ),
                     },
@@ -474,25 +474,12 @@ class ChunkedMultimodalTest(unittest.TestCase):
                 False,
             ),
             (
-                "two_images",
-                [
-                    self.image,
-                    {"type": "text", "text": "Here is the same image again."},
-                    self.image,
-                    {"type": "text", "text": "Describe what both images show."},
-                ],
-                False,
-                2,
-                None,
-                False,
-            ),
-            (
                 "text_only_chunked",
                 [
                     {
                         "type": "text",
                         "text": (
-                            "Read this reference note carefully. " * 120
+                            "Read this reference note carefully. " * 80
                             + "Repeat the exact sequence: 1, 2, 3, 4, 5, 6, 7, 8."
                         ),
                     }

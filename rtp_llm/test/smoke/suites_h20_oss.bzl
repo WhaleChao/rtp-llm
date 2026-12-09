@@ -254,7 +254,20 @@ def h20_oss_suites():
             custom_smoke_test(
                 name = "chunked_multimodal",
                 main = "chunked_multimodal_test.py",
+                args = ["ChunkedMultimodalTest"],
                 smoke_args = "--world_size 2",
+                gpu_type = ["H20_CU13"],
+                data = [
+                    "//rtp_llm:sdk",
+                    "data/model/qwen_vl/q_r_3.json",
+                    "data/model/qwen_vl/1.jpeg",
+                ],
+            ),
+            custom_smoke_test(
+                name = "chunked_multimodal_fp16",
+                main = "chunked_multimodal_test.py",
+                args = ["ChunkedMultimodalFP16Test"],
+                smoke_args = "--world_size 1",
                 gpu_type = ["H20_CU13"],
                 data = [
                     "//rtp_llm:sdk",
