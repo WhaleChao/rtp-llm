@@ -115,4 +115,31 @@ def community_smoke_suites():
     )
     _suite("smoke_community_hy4flash", [":hy4flash_dp4_ep4_dfly_sm103"])
 
-    _suite("smoke_community", [":smoke_community_ernie55", ":smoke_community_hy4flash"])
+    # Inkling-2-Mini (DP4+EP4 + DSpark)
+    smoke_test(
+        name = "inkling2_mini_dp4_ep4_dspark_sm103",
+        task_info = "data/model/inkling2/q_r_inkling2_mini_dp4_ep4_dspark_sm103.json",
+        smoke_args = (
+            "--tp_size 1 --dp_size 4 --ep_size 4 --world_size 4 "
+            + "--enable_cuda_graph 1 --decode_capture_config 1,2,4 "
+            + "--act_type BF16 --load_method auto "
+            + "--use_all_gather 1 --use_deepep_moe 0 --use_deepep_low_latency 0 "
+            + "--max_seq_len 8192 --seq_size_per_block 64 "
+            + "--reserver_runtime_mem_mb 16384 --kv_cache_mem_mb 16384 "
+            + "--reuse_cache 1 --enable_device_cache 1 --enable_memory_cache 0 --enable_remote_cache 0 "
+            + "--frontend_server_count 1 --concurrency_limit 8 --max_context_batch_size 4 "
+            + "--warm_up 0 --startup_health_check_timeout 3600 "
+            + "--sp_type dspark --sp_model_type inkling2_loop_mtp "
+            + "--sp_checkpoint_path "
+            + _INKLING2_MINI_CKPT
+            + " --sp_act_type BF16 --gen_num_per_cycle 7"
+        ),
+        envs = _COMMON_ENVS,
+        test_envs = _test_envs(5400),
+        sleep_time_qr = 0,
+        gpu_type = ["SM103_CU13"],
+        tags = ["community", "inkling2", "model_contract", "dp_contract"],
+    )
+    _suite("smoke_community_inkling2", [":inkling2_mini_dp4_ep4_dspark_sm103"])
+
+    _suite("smoke_community", [":smoke_community_ernie55", ":smoke_community_hy4flash", ":smoke_community_inkling2"])

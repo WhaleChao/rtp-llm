@@ -123,6 +123,9 @@ def _register_builtin_lazy_renderers() -> None:
     register_lazy_renderer(["kimi_k25"], "rtp_llm.openai.renderers.kimi_k25_renderer")
     register_lazy_renderer(["llava"], "rtp_llm.openai.renderers.llava_renderer")
     register_lazy_renderer(
+        ["inkling2", "inkling2_loop"], "rtp_llm.openai.renderers.inkling2_renderer"
+    )
+    register_lazy_renderer(
         ["hy_v4_flash", "hy_v4_flash_dfly", "hy_v4", "hy_v4_dfly", "hy_v4_vl"],
         "rtp_llm.openai.renderers.hy4flash_renderer",
     )

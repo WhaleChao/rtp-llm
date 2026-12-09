@@ -245,6 +245,18 @@ def _register_builtin_lazy_models() -> None:
     register_lazy_model("ernie5_5_moe", "rtp_llm.models.ernie55")
     register_lazy_model("ernie5_5_mtp", "rtp_llm.models.ernie55")
     register_lazy_model(
+        "inkling2",
+        "rtp_llm.models.inkling2",
+        ["Inkling2ForConditionalGeneration"],
+    )
+    register_lazy_model(
+        "inkling2_loop",
+        "rtp_llm.models.inkling2",
+        ["Inkling2LoopForConditionalGeneration"],
+    )
+    register_lazy_model("inkling2_mtp", "rtp_llm.models.inkling2")
+    register_lazy_model("inkling2_loop_mtp", "rtp_llm.models.inkling2")
+    register_lazy_model(
         "deepseek_vl_v2",
         "rtp_llm.models.deepseek_vl2.deepseek_vl2",
         ["DeepseekVL2ForCausalLM"],

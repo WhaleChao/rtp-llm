@@ -9,6 +9,8 @@ _ERNIE_MOD_DEPS = [":ernie55_test_helpers"] + _MOD_DEPS
 _ERNIE_MODEL_DEPS = _ERNIE_MOD_DEPS + ["//rtp_llm:models", "//rtp_llm/models_py:models"]
 _HY4_MOD_DEPS = [":hy4flash_test_helpers"] + _MOD_DEPS
 _HY4_MODEL_DEPS = _HY4_MOD_DEPS + ["//rtp_llm:config", "//rtp_llm/models_py:models"]
+_INK_MOD_DEPS = [":inkling2_test_helpers"] + _MOD_DEPS
+_INK_MODEL_DEPS = _INK_MOD_DEPS + ["//rtp_llm:config", "//rtp_llm:models", "//rtp_llm/models_py:models"]
 
 py_library(
     name = "community_pkg",
@@ -304,8 +306,104 @@ test_suite(
     ],
 )
 
+# ----------------------------------------------------------------------------
+# Inkling-2-Small & Inkling-2-Mini (Loop)
+# ----------------------------------------------------------------------------
+
+py_library(
+    name = "inkling2_test_helpers",
+    srcs = ["inkling2/__init__.py", "inkling2/inkling2_test_helpers.py"],
+    testonly = True,
+    deps = [":community_pkg"] + _MOD_DEPS,
+)
+
+community_py_test(
+    name = "inkling2_config_weight_test",
+    srcs = ["inkling2/inkling2_config_weight_test.py"],
+    env = {"GPU_COUNT": "0"},
+    deps = ["//rtp_llm:testlib"],
+)
+community_py_test(
+    name = "inkling2_renderer_test",
+    srcs = ["inkling2/inkling2_renderer_test.py"],
+    env = {"GPU_COUNT": "0"},
+    deps = ["//rtp_llm:testlib"],
+)
+community_py_test(
+    name = "inkling2_mm_test",
+    runner = "sm100",
+    srcs = ["inkling2/inkling2_mm_test.py"],
+    deps = ["//rtp_llm:multimodal", "//rtp_llm:testlib"],
+)
+community_py_test(
+    name = "test_inkling2_model",
+    runner = "sm100",
+    size = "medium",
+    timeout = "moderate",
+    srcs = ["inkling2/test_inkling2_model.py"],
+    deps = _INK_MODEL_DEPS,
+)
+community_py_test(
+    name = "test_attn_res",
+    runner = "sm100",
+    timeout = "moderate",
+    srcs = ["inkling2/test_attn_res.py"],
+    deps = _INK_MOD_DEPS,
+)
+community_py_test(
+    name = "test_sconv",
+    runner = "sm100",
+    timeout = "moderate",
+    srcs = ["inkling2/test_sconv.py"],
+    deps = _INK_MOD_DEPS,
+)
+community_py_test(
+    name = "test_attention",
+    runner = "sm100",
+    timeout = "long",
+    srcs = ["inkling2/test_attention.py"],
+    deps = _INK_MOD_DEPS,
+)
+community_py_test(
+    name = "test_moe",
+    runner = "sm100",
+    timeout = "moderate",
+    srcs = ["inkling2/test_moe.py"],
+    deps = _INK_MOD_DEPS,
+)
+community_py_test(
+    name = "test_inkling2_mtp",
+    runner = "sm100",
+    size = "large",
+    timeout = "long",
+    gpu_count = 2,
+    srcs = [
+        "inkling2/__init__.py",
+        "inkling2/test_inkling2_model.py",
+        "inkling2/test_inkling2_mtp.py",
+    ],
+    main = "inkling2/test_inkling2_mtp.py",
+    deps = [":community_pkg"] + _INK_MODEL_DEPS,
+)
+
+test_suite(
+    name = "inkling2_ut_suite",
+    tags = ["manual", "community"],
+    tests = [
+        ":inkling2_config_weight_test",
+        ":inkling2_mm_test_x86",
+        ":inkling2_renderer_test",
+        ":test_attention_x86",
+        ":test_attn_res_x86",
+        ":test_inkling2_model_x86",
+        ":test_inkling2_mtp_x86",
+        ":test_moe_x86",
+        ":test_sconv_x86",
+    ],
+)
+
 test_suite(
     name = "community_ut_suite",
     tags = ["manual", "community"],
-    tests = [":ernie55_ut_suite", ":hy4flash_ut_suite"],
+    tests = [":ernie55_ut_suite", ":hy4flash_ut_suite", ":inkling2_ut_suite"],
 )

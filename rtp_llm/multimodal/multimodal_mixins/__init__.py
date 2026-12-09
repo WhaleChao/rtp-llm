@@ -9,6 +9,7 @@ from .chatglm4v.chatglm4v_mixin import ChatGlmV4VisionMixin
 from .deepseek_v41.deepseek_v41_mixin import DeepSeekV41Mixin
 from .deepseek_vl2.deepseek_vl2_mixin import DeepSeekVLV2Mixin
 from .hy4flash.hy4flash_mixin import Hy4FlashMixin
+from .inkling2.mixin import Inkling2MultimodalMixin
 from .kimi_k25.kimi_k25_mixin import KimiK25Mixin
 from .llava.llava_mixin import LlavaMixin
 from .qwen2_5_vl.qwen2_5_vl_mixin import Qwen2_5_VLMixin
