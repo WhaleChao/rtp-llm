@@ -454,6 +454,18 @@ class CachedShardSource(LocalFileSource):
             return True
 
     def _bind_gpu_numa(self, dev_obj):
+        # Narrowing to NUMA-local NICs only pays off when several ranks share the
+        # host; a single/dual-rank load should use every NIC on the machine.
+        try:
+            ranks = (
+                torch.distributed.get_world_size()
+                if torch.distributed.is_initialized()
+                else 1
+            )
+        except (RuntimeError, ValueError):
+            ranks = 1
+        if ranks < 4:
+            return
         n = _gpu_numa_node(dev_obj)
         if n >= 0:
             try:
@@ -544,9 +556,24 @@ class CachedShardSource(LocalFileSource):
             "unavail": 0,
             "bytes": 0,
             "elapsed_s": 0.0,
+            "lookup_s": 0.0,
+            "hdr_s": 0.0,
+            "io_local_s": 0.0,
+            "io_rdma_s": 0.0,
+            "io_tcp_s": 0.0,
+            "b_local": 0,
+            "b_rdma": 0,
+            "b_tcp": 0,
         }
 
-    def _record_direct(self, kind, nbytes=0, elapsed=0.0):
+    def _record_direct(self, kind, nbytes=0, elapsed=0.0, rm=None):
+        lk, hd = 0.0, 0.0
+        try:
+            lk, hd = float(self._tls.lookup_s), float(self._tls.hdr_s)
+        except AttributeError:
+            pass
+        self._tls.lookup_s = 0.0
+        self._tls.hdr_s = 0.0
         with self._direct_lock:
             st = self._direct_stats
             st["calls"] += 1
@@ -554,6 +581,21 @@ class CachedShardSource(LocalFileSource):
                 st[kind] += 1
             st["bytes"] += nbytes
             st["elapsed_s"] += elapsed
+            st["lookup_s"] += lk
+            st["hdr_s"] += hd
+            if rm is not None:
+                for k in ("local", "rdma", "tcp"):
+                    st["b_" + k] += rm["b_" + k] if ("b_" + k) in rm else 0
+                if "local_s" in rm or "rdma_s" in rm or "tcp_s" in rm:
+                    for k in ("local", "rdma", "tcp"):
+                        st["io_" + k + "_s"] += (
+                            rm[k + "_s"] if (k + "_s") in rm else 0.0
+                        )
+                else:
+                    io = rm["io_s"] if "io_s" in rm else 0.0
+                    src = rm["src"] if "src" in rm else "tcp"
+                    if "io_" + src + "_s" in st:
+                        st["io_" + src + "_s"] += io
 
     def _rdma_skip_tcp(self):
         try:
@@ -585,8 +627,23 @@ class CachedShardSource(LocalFileSource):
         for wk in [k for k in self._win_cache if k[0] in cks]:
             self._win_cache.pop(wk, None)
 
-    def _open_shard(self, path, hot_only=None, prewarm=None):
-        key, ident = os.path.abspath(path), stat_file_identity(path)
+    def _open_shard(self, path, hot_only=None, prewarm=None, sp_ref=None):
+        key = os.path.abspath(path)
+        self._tls.lookup_s = 0.0
+        self._tls.hdr_s = 0.0
+        with self._lock:
+            hot = self._open[key] if key in self._open else None
+        if hot is not None:
+            try:
+                st_fast = os.stat(path)
+            except OSError:
+                st_fast = None
+            if st_fast is not None and (st_fast.st_mtime_ns, st_fast.st_size) == (
+                hot[0].mtime_ns,
+                hot[0].size_bytes,
+            ):
+                return hot
+        ident = stat_file_identity(path)
         if ident is None:
             return None
         _r, mt, sz = ident
@@ -633,7 +690,7 @@ class CachedShardSource(LocalFileSource):
                 if plan is not None:
                     th0 = time.monotonic()
                     try:
-                        db, hdr = self._load_header(plan)
+                        db, hdr = self._load_header(plan, sp_ref)
                         hdr_res = (db, hdr)
                     except Exception:
                         plan.close()
@@ -668,13 +725,50 @@ class CachedShardSource(LocalFileSource):
                 for dead in to_close:
                     _close_shard(dead, self._client)
 
-    @staticmethod
-    def _load_header(plan):
+    def _read_hdr_via(self, sp, c0, plan):
+        if not sp.has_rdma:
+            return None
+        sp.sync_slot(0)
+        mv = sp.slot_mv(0)
+        probe = min(c0.length, 256 << 10, len(mv))
+        if probe < 8:
+            return None
+        rd = self._client.read_remote_range_rdma
+        if not rd(c0, plan, 0, probe, lambda: sp.slot_mr(0), _noop):
+            return None
+        hlen = struct.unpack("<Q", bytes(mv[:8]))[0]
+        if hlen <= 0 or hlen > (64 << 20) or 8 + hlen > min(c0.length, len(mv)):
+            return None
+        if 8 + hlen > probe and not rd(
+            c0, plan, 0, 8 + hlen, lambda: sp.slot_mr(0), _noop
+        ):
+            return None
+        return bytes(mv[: 8 + hlen])
+
+    def _remote_header(self, c0, plan, sp_ref):
+        try:
+            ptrs = self._client.rdma_context_ptrs()
+            if not ptrs:
+                return None
+            if sp_ref is not None:
+                if sp_ref[0] is None:
+                    sp_ref[0] = _StreamPool(sp_ref[1], ptrs)
+                return self._read_hdr_via(sp_ref[0], c0, plan)
+            with self._rdma_sp_lock:
+                if self._cpu_sp is None:
+                    return None
+                return self._read_hdr_via(self._cpu_sp, c0, plan)
+        except Exception:
+            return None
+
+    def _load_header(self, plan, sp_ref=None):
         c0, raw = plan.chunks[0] if plan.chunks else None, None
         if c0 is not None and c0.is_local and c0.offset == 0 and c0.length >= 8:
             with mmap.mmap(c0.fd, c0.length, mmap.MAP_SHARED, mmap.PROT_READ) as mm:
                 hlen = struct.unpack("<Q", mm[:8])[0]
                 raw = bytes(mm[: 8 + hlen]) if 8 + hlen <= c0.length else None
+        elif c0 is not None and not c0.is_local and c0.offset == 0 and c0.length >= 8:
+            raw = self._remote_header(c0, plan, sp_ref)
         if raw is None:
             with open(plan.path, "rb") as f:
                 pfx = f.read(8)
@@ -698,7 +792,7 @@ class CachedShardSource(LocalFileSource):
             hits = ds["local"] + ds["rdma"] + ds["tcp"]
             misses = ds["cold"] + ds["tmo"] + ds["bypass"] + ds["unavail"]
             logging.info(
-                "ckpt_cache direct summary: calls=%d hits=%d (local=%d rdma=%d tcp=%d) misses=%d[cold=%d,tmo=%d,bypass=%d,unavail=%d] bytes=%.2fGiB elapsed=%.2fs",
+                "ckpt_cache direct summary: calls=%d hits=%d (local=%d rdma=%d tcp=%d) misses=%d[cold=%d,tmo=%d,bypass=%d,unavail=%d] bytes=%.2fGiB (local=%.2f rdma=%.2f tcp=%.2f) elapsed=%.2fs (lookup=%.2f hdr=%.2f local=%.2f rdma=%.2f tcp=%.2f)",
                 ds["calls"],
                 hits,
                 ds["local"],
@@ -710,7 +804,15 @@ class CachedShardSource(LocalFileSource):
                 ds["bypass"],
                 ds["unavail"],
                 ds["bytes"] / (1 << 30),
+                ds["b_local"] / (1 << 30),
+                ds["b_rdma"] / (1 << 30),
+                ds["b_tcp"] / (1 << 30),
                 ds["elapsed_s"],
+                ds["lookup_s"],
+                ds["hdr_s"],
+                ds["io_local_s"],
+                ds["io_rdma_s"],
+                ds["io_tcp_s"],
             )
         with self._lock:
             entries = list(self._open.values())
@@ -853,7 +955,7 @@ class CachedShardSource(LocalFileSource):
             not c.is_local and not is_cpu for c, _rel, _take, _doff in spans
         )
         pool = sp or (_StreamPool(dev, rdma_ptrs) if need_pool else None)
-        srcs = set()
+        srcs, sb = set(), {"local": 0, "rdma": 0, "tcp": 0}
         try:
             for c, rel, take, dst_off in spans:
                 if c.is_local:
@@ -873,6 +975,7 @@ class CachedShardSource(LocalFileSource):
                         sub.release()
                         mv.release()
                     srcs.add("local")
+                    sb["local"] += take
                     continue
                 seg_dst = dst[dst_off : dst_off + take]
                 if sp is None and is_cpu:
@@ -881,6 +984,7 @@ class CachedShardSource(LocalFileSource):
                             c, o[0], rel, take, seg_dst, rdma_ptrs
                         ):
                             srcs.add("rdma")
+                            sb["rdma"] += take
                             continue
                         with self._rdma_sp_lock:
                             if self._cpu_sp is None:
@@ -902,6 +1006,7 @@ class CachedShardSource(LocalFileSource):
                         if not ok:
                             return None
                         srcs.add(src_used)
+                        sb[src_used] += take
                         continue
                     if take <= _WIN_BYTES * 2:
                         pos, end, wr = rel, rel + take, dst_off
@@ -919,6 +1024,7 @@ class CachedShardSource(LocalFileSource):
                         except AttributeError:
                             win_src = "tcp"
                         srcs.add(win_src)
+                        sb[win_src] += take
                         continue
                     if self._cpu_sp is None:
                         cp_pool = _StreamPool("cpu", ())
@@ -942,6 +1048,7 @@ class CachedShardSource(LocalFileSource):
                     if not ok:
                         return None
                     srcs.add("tcp")
+                    sb["tcp"] += take
                     continue
 
                 def cb(bo, wr, n, _dst=seg_dst):
@@ -959,6 +1066,7 @@ class CachedShardSource(LocalFileSource):
                 if not ok:
                     return None
                 srcs.add(src_used)
+                sb[src_used] += take
             if sp is None and pool is not None:
                 pool.sync_all()
             if metrics is not None:
@@ -966,6 +1074,12 @@ class CachedShardSource(LocalFileSource):
                     "rdma" if "rdma" in srcs else ("tcp" if "tcp" in srcs else "local")
                 )
                 metrics["elapsed"] = time.monotonic() - rt0
+                metrics["io_s"] = metrics["elapsed"]
+                metrics["b_local"], metrics["b_rdma"], metrics["b_tcp"] = (
+                    sb["local"],
+                    sb["rdma"],
+                    sb["tcp"],
+                )
             return out
         finally:
             if sp is None and pool is not None:
@@ -1015,6 +1129,7 @@ class CachedShardSource(LocalFileSource):
                         rm["src"] if "src" in rm else "tcp",
                         sub_nbytes,
                         time.monotonic() - dt0,
+                        rm,
                     )
             else:
                 out = self._read_tensor(
@@ -1024,7 +1139,10 @@ class CachedShardSource(LocalFileSource):
                     self._record_direct("bypass", 0, time.monotonic() - dt0)
                     return None
                 self._record_direct(
-                    rm["src"] if "src" in rm else "tcp", e - b, time.monotonic() - dt0
+                    rm["src"] if "src" in rm else "tcp",
+                    e - b,
+                    time.monotonic() - dt0,
+                    rm,
                 )
                 if tensor_slice is not None:
                     out = out[tensor_slice].clone()
@@ -1050,6 +1168,7 @@ class CachedShardSource(LocalFileSource):
             0.0,
             "",
         )
+        src_b = {"local": 0, "rdma": 0, "tcp": 0}
 
         def _fits_batch(chunk, s0, s1):
             if s1 - s0 > wcap:
@@ -1139,6 +1258,7 @@ class CachedShardSource(LocalFileSource):
                             f"remote coalesced read failed ({err}) for {batch[0][0]}"
                         )
                     srcs.add(src_u)
+                    src_b[src_u] += sum(t[2] for t in batch)
                     try:
                         for nm, off, sz, dt, oshp in batch:
                             out = torch.empty(oshp, dtype=dt, device=dev)
@@ -1202,6 +1322,7 @@ class CachedShardSource(LocalFileSource):
                             f"remote coalesced read failed ({err}) for {batch[0][0]}"
                         )
                     srcs.add(src_u)
+                    src_b[src_u] += sum(t[2] for t in batch)
                     try:
                         for nm, off, sz, dt, oshp in batch:
                             out = torch.empty(oshp, dtype=dt, device=dev)
@@ -1243,6 +1364,8 @@ class CachedShardSource(LocalFileSource):
                 src_used = rm["src"] if "src" in rm else "local"
                 el = rm["elapsed"] if "elapsed" in rm else 0.0
                 srcs.add(src_used)
+                for k in ("local", "rdma", "tcp"):
+                    src_b[k] += rm["b_" + k] if ("b_" + k) in rm else 0
                 if src_used == "local":
                     local_s += el
                 elif src_used == "rdma":
@@ -1261,6 +1384,9 @@ class CachedShardSource(LocalFileSource):
                 metrics["local_s"] = local_s
                 metrics["rdma_s"] = rdma_s
                 metrics["tcp_s"] = tcp_s
+                metrics["b_local"] = src_b["local"]
+                metrics["b_rdma"] = src_b["rdma"]
+                metrics["b_tcp"] = src_b["tcp"]
                 metrics["empty"] = len(tgs) == 0
                 metrics["last_err"] = last_err
 
@@ -1268,13 +1394,25 @@ class CachedShardSource(LocalFileSource):
         dt0 = time.monotonic()
         try:
             self._bind_gpu_numa(torch.device(device))
-            o = self._open_shard(path)
+            sp_ref = [None, device]
+            try:
+                o = self._open_shard(path, sp_ref=sp_ref)
+            except BaseException:
+                if sp_ref[0] is not None:
+                    sp_ref[0].close()
+                raise
             if o is None:
                 self._record_direct(
                     self._lookup_miss_bucket(), 0, time.monotonic() - dt0
                 )
+                if sp_ref[0] is not None:
+                    sp_ref[0].close()
                 return None
-            sp = _StreamPool(device, self._client.rdma_context_ptrs())
+            sp = (
+                sp_ref[0]
+                if sp_ref[0] is not None
+                else _StreamPool(device, self._client.rdma_context_ptrs())
+            )
             sm = {}
             try:
                 res = dict(self._iter_shard(o, device, sp, None, {}, metrics=sm))
@@ -1286,6 +1424,15 @@ class CachedShardSource(LocalFileSource):
                     kind,
                     sm["bytes"] if "bytes" in sm else 0,
                     time.monotonic() - dt0,
+                    {
+                        "src": kind,
+                        "local_s": sm["local_s"] if "local_s" in sm else 0.0,
+                        "rdma_s": sm["rdma_s"] if "rdma_s" in sm else 0.0,
+                        "tcp_s": sm["tcp_s"] if "tcp_s" in sm else 0.0,
+                        "b_local": sm["b_local"] if "b_local" in sm else 0,
+                        "b_rdma": sm["b_rdma"] if "b_rdma" in sm else 0,
+                        "b_tcp": sm["b_tcp"] if "b_tcp" in sm else 0,
+                    },
                 )
                 return res
             finally:
@@ -1513,12 +1660,15 @@ class CachedShardSource(LocalFileSource):
         def _it():
             nonlocal eff_hot, eff_pw
             sp = None
+            sp_ref = [None, dev]
             it0 = time.monotonic()
             try:
                 for path in file_list:
                     yielded = set()
                     t_open = time.monotonic()
-                    o = self._open_shard(path, hot_only=eff_hot, prewarm=eff_pw)
+                    o = self._open_shard(
+                        path, hot_only=eff_hot, prewarm=eff_pw, sp_ref=sp_ref
+                    )
                     try:
                         l_s = float(self._tls.lookup_s)
                         h_s = float(self._tls.hdr_s)
@@ -1544,11 +1694,13 @@ class CachedShardSource(LocalFileSource):
                             )
                         yield from _fallback(path, yielded)
                         continue
-                    sp, failed, hdr_info = (
-                        sp or _StreamPool(dev, self._client.rdma_context_ptrs()),
-                        False,
-                        (o[1], o[2]),
+                    sp = (
+                        sp_ref[0]
+                        if sp_ref[0] is not None
+                        else (sp or _StreamPool(dev, self._client.rdma_context_ptrs()))
                     )
+                    sp_ref[0] = sp
+                    failed, hdr_info = False, (o[1], o[2])
                     sm = {}
                     sh0 = time.monotonic()
                     try:
@@ -1582,16 +1734,16 @@ class CachedShardSource(LocalFileSource):
                             src_lbl = "empty"
                         elif "rdma" in srcs:
                             stats["rdma"] += 1
-                            stats["b_rdma"] += sh_b
                             src_lbl = "rdma"
                         elif "tcp" in srcs:
                             stats["tcp"] += 1
-                            stats["b_tcp"] += sh_b
                             src_lbl = "tcp"
                         else:
                             stats["local"] += 1
-                            stats["b_local"] += sh_b
                             src_lbl = "local"
+                        stats["b_local"] += sm["b_local"] if "b_local" in sm else 0
+                        stats["b_rdma"] += sm["b_rdma"] if "b_rdma" in sm else 0
+                        stats["b_tcp"] += sm["b_tcp"] if "b_tcp" in sm else 0
                         _record_slow(path, src_lbl, sh_el, sh_b, sh_t)
                     if failed:
                         cd_hit = (
@@ -1606,7 +1758,9 @@ class CachedShardSource(LocalFileSource):
                             stats["fb_cd"] += 1
                         yield from _fallback(path, yielded, hdr_info=hdr_info)
             finally:
-                if sp is not None:
+                if sp_ref[0] is not None:
+                    sp_ref[0].close()
+                elif sp is not None:
                     sp.close()
                 if fb_state[0] is not None:
                     fb_state[0].shutdown(wait=True)

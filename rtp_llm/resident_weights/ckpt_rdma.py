@@ -117,6 +117,19 @@ def rail_qps_per_dev(info):
                 return min(2, max(1, len(slaves)))
     except OSError:
         pass
+    # bonding/slaves is often hidden inside container netns; fall back to the
+    # advertised port rate (>=400G means a 2x200G LAG) or the bond naming.
+    if dev.startswith("mlx5_bond_"):
+        return 2
+    try:
+        with open(
+            f"/sys/class/infiniband/{dev}/ports/{int(info.port_num)}/rate",
+            encoding="utf-8",
+        ) as rf:
+            if float(rf.read().split()[0]) >= 400.0:
+                return 2
+    except (OSError, ValueError, IndexError):
+        pass
     return 1
 
 
@@ -132,8 +145,13 @@ def open_ctxs(dev_spec="", max_nics=8, preferred_numa=-1):
             numa_devs = [
                 d for d in devs if d and dev_name_numa_node(d) == preferred_numa
             ]
-            if numa_devs:
+            if len(numa_devs) >= 4:
                 devs = numa_devs
+            elif numa_devs:
+                # Too few local NICs to saturate the host: keep every NIC but
+                # put the NUMA-local ones first.
+                numa_set = set(numa_devs)
+                devs = numa_devs + [d for d in devs if d not in numa_set]
     out = []
     for d in devs[:max_nics]:
         info = RdmaInfo()

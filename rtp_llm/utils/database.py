@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, Union
@@ -11,6 +12,7 @@ import torch
 from rtp_llm.lora.lora_file import LoraCkpt
 from rtp_llm.utils import ckpt_file_info
 from rtp_llm.utils.ckpt_file_info import CkptFileInfo, CkptMetaCache, FinetuneType
+from rtp_llm.utils.module_util import has_module
 from tqdm.auto import tqdm
 
 _LAYER_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks|layer)\.(\d+)\.")
@@ -576,11 +578,19 @@ class CkptDatabase(BaseDatabase):
                     model_total_bytes = sum(ident[2] for ident in idents)
                     self._shard_reader.set_model_total_bytes(model_total_bytes)
                     if world_size > 1:
-                        bypass = bool(
-                            self._shard_reader.should_bypass_oversized_cold(
-                                all_files, model_total_bytes
+                        # Oversized cold models are delegated to fastsafetensors;
+                        # without that wheel (PPU/ROCm) the cache iterator itself
+                        # handles them hot-only.
+                        try:
+                            can_delegate = has_module("fastsafetensors")
+                        except ValueError:
+                            can_delegate = sys.modules.get("fastsafetensors") is not None
+                        if can_delegate:
+                            bypass = bool(
+                                self._shard_reader.should_bypass_oversized_cold(
+                                    all_files, model_total_bytes
+                                )
                             )
-                        )
                 if world_size > 1 and pg is not None:
                     ar_dev = (
                         torch.device("cuda", torch.cuda.current_device())

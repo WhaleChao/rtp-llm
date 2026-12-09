@@ -37,7 +37,7 @@ _PARALLEL_FILL_THRESHOLD, _PARALLEL_FILL_STRIPE = 64 << 20, 16 << 20
 HEARTBEAT_INTERVAL_S, PEER_DEAD_TIMEOUT_S = 5.0, 15.0
 _MAX_LIVE_PEERS, _AUTH_MAX_SKEW_S, _STATS_INTERVAL_S = 1024, 60.0, 60.0
 _INV_LOG_MAX, _PREWARM_WORKERS, _PREWARM_MAX_PENDING = 4096, 4, 64
-_MAX_CONCURRENT_FILLS, _FILL_WAIT_S, _MEM_SAMPLE_TTL_S = 4, 5.0, 0.5
+_MAX_CONCURRENT_FILLS, _FILL_WAIT_S, _MEM_SAMPLE_TTL_S = 16, 5.0, 0.5
 _RDMA_TEMP_FALLBACK_S = 30.0
 _REDIS_PREFIX, _SEALS = "ckpt_cache:pool:", 0x000F
 _STAT_KEYS = (
@@ -461,7 +461,7 @@ def _fill_memfd_direct(sfd, direct, path, wfd, off, length):
             return False, got
 
         if len(stripes) > 1:
-            pool = _lazy_pool(_FILL_POOL_LOCK, _FILL_POOL_REF, 2, "ckpt_fill", cap=8)
+            pool = _lazy_pool(_FILL_POOL_LOCK, _FILL_POOL_REF, 2, "ckpt_fill", cap=32)
             futs = []
             try:
                 for sp in stripes:
@@ -945,8 +945,23 @@ class MemfdPool:
             ev0,
         )
         try:
-            sem_acq = self._fill_sem.acquire(timeout=self._fill_wait_s)
-            if not sem_acq:
+            with self._lock:
+                used_now = self._used
+                used_phy = self._used + self._deferred_bytes
+                inf_now = self._inflight_bytes
+            hu0, hl0 = self._sample(used_phy)
+            # Even evicting the whole cache cannot get host memory under the
+            # high watermark: fail fast instead of queueing on the fill slots.
+            hopeless = hl0 > 0 and (
+                max(0, hu0 - used_now - inf_now) + ln > int(self._high_wm * hl0)
+            )
+            if hopeless:
+                reason = "host_mem_high_watermark"
+            else:
+                sem_acq = self._fill_sem.acquire(timeout=self._fill_wait_s)
+            if hopeless:
+                pass
+            elif not sem_acq:
                 reason = "fill_busy"
             else:
                 with self._lock:

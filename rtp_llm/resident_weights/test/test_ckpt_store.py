@@ -1,6 +1,6 @@
 """Pure-stdlib unit, multi-NIC RDMA ABI/MR, security & 4-node chaos tests."""
 
-import ctypes, errno, fcntl, importlib, os, socket, sys, threading, time, types, unittest
+import ctypes, errno, fcntl, importlib, io, os, socket, sys, threading, time, types, unittest
 from unittest.mock import MagicMock, patch
 from rtp_llm.resident_weights import ckpt_rdma, ckpt_store as cs, store
 from rtp_llm.resident_weights.test import _ckpt_test_util as tu
@@ -1929,12 +1929,109 @@ class DistributedClusterTest(tu.CkptTestBase):
             ckpt_rdma, "rail_key", lambda inf: inf.device_name
         ):
             ctxs1 = ckpt_rdma.open_ctxs(preferred_numa=1)
-            self.assertEqual(opened, ["mlx5_bond_4"])
-            self.assertEqual(len(ctxs1), 1)
+            # Only 1 NUMA-local NIC (<4): keep every NIC, local one first.
+            self.assertEqual(opened, ["mlx5_bond_4", "mlx5_bond_0"])
+            self.assertEqual(len(ctxs1), 2)
             opened.clear()
             ctxs_fb = ckpt_rdma.open_ctxs(preferred_numa=3)
             self.assertEqual(opened, ["mlx5_bond_0", "mlx5_bond_4"])
             self.assertEqual(len(ctxs_fb), 2)
+
+        # 3b. 8-NIC host with 4 local NICs per NUMA narrows to the local NICs only;
+        #     a 4-NIC host with 2 local NICs keeps all 4 (local first).
+        opened.clear()
+        numa8 = {f"mlx5_bond_{i}": (0 if i < 4 else 1) for i in range(8)}
+        with patch.object(ckpt_rdma, "_LIB", dummy_lib), patch.object(
+            ckpt_rdma, "close_ctx", nop
+        ), patch.object(ckpt_rdma, "list_devs", return_value=list(numa8)), patch.object(
+            ckpt_rdma, "dev_name_numa_node", side_effect=lambda d: numa8[d]
+        ), patch.object(
+            ckpt_rdma, "rail_key", lambda inf: inf.device_name
+        ):
+            self.assertEqual(len(ckpt_rdma.open_ctxs(preferred_numa=1)), 4)
+            self.assertEqual(opened, [f"mlx5_bond_{i}" for i in range(4, 8)])
+        opened.clear()
+        numa4 = {"mlx5_4": 0, "mlx5_14": 0, "mlx5_17": 1, "mlx5_31": 1}
+        with patch.object(ckpt_rdma, "_LIB", dummy_lib), patch.object(
+            ckpt_rdma, "close_ctx", nop
+        ), patch.object(ckpt_rdma, "list_devs", return_value=list(numa4)), patch.object(
+            ckpt_rdma, "dev_name_numa_node", side_effect=lambda d: numa4[d]
+        ), patch.object(
+            ckpt_rdma, "rail_key", lambda inf: inf.device_name
+        ):
+            self.assertEqual(len(ckpt_rdma.open_ctxs(preferred_numa=1)), 4)
+            self.assertEqual(opened, ["mlx5_17", "mlx5_31", "mlx5_4", "mlx5_14"])
+
+        # 4. rail_qps_per_dev falls back to rate/name when bonding/slaves is hidden.
+        def info_for(name):
+            return ckpt_rdma.RdmaInfo(
+                dev_name=name,
+                port_num=1,
+                active_mtu=5,
+                link_layer=2,
+                gid_index=3,
+                max_rd_atomic=16,
+            )
+
+        def fake_open_rate(rate_txt):
+            def _fo(path, *_a, **_k):
+                if path.endswith("/rate"):
+                    return io.StringIO(rate_txt)
+                raise OSError("hidden in netns")
+
+            return _fo
+
+        self.assertEqual(ckpt_rdma.rail_qps_per_dev(info_for(b"mlx5_bond_3")), 2)
+        with patch.object(
+            ckpt_rdma,
+            "open",
+            create=True,
+            side_effect=fake_open_rate("400 Gb/sec (4X)"),
+        ):
+            self.assertEqual(ckpt_rdma.rail_qps_per_dev(info_for(b"mlx5_9")), 2)
+        with patch.object(
+            ckpt_rdma,
+            "open",
+            create=True,
+            side_effect=fake_open_rate("200 Gb/sec (2X)"),
+        ):
+            self.assertEqual(ckpt_rdma.rail_qps_per_dev(info_for(b"mlx5_9")), 1)
+
+        # 5. Hopeless host-memory pressure fails fast instead of queueing on fill slots.
+        hp_file = self.wb("hopeless.bin", b"h" * 300)
+        hp_id = cs.stat_file_identity(hp_file)
+        pool_h = cs.MemfdPool(
+            4096,
+            0.80,
+            0.60,
+            sample_fn=lambda _u: (900, 1000),
+            max_concurrent_fills=1,
+            fill_wait_s=5.0,
+        )
+        self.assertTrue(pool_h._fill_sem.acquire(timeout=1.0))
+        try:
+            t_h = time.monotonic()
+            self.assertFalse(pool_h.fill_from_file("hp:0", *hp_id, 0, 300))
+            self.assertLess(time.monotonic() - t_h, 0.5)
+            self.assertEqual(pool_h.last_bypass_reason(), "host_mem_high_watermark")
+        finally:
+            pool_h._fill_sem.release()
+            pool_h.close()
+        pool_ok = cs.MemfdPool(
+            4096,
+            0.80,
+            0.60,
+            sample_fn=lambda _u: (500, 1000),
+            max_concurrent_fills=1,
+            fill_wait_s=0.1,
+        )
+        self.assertTrue(pool_ok._fill_sem.acquire(timeout=1.0))
+        try:
+            self.assertFalse(pool_ok.fill_from_file("ok:0", *hp_id, 0, 300))
+            self.assertEqual(pool_ok.last_bypass_reason(), "fill_busy")
+        finally:
+            pool_ok._fill_sem.release()
+            pool_ok.close()
 
         # 4. Partial primary destroy followed by qp_connect failure on eqps must not double-destroy QPs.
         destroyed4, closed4 = [], []

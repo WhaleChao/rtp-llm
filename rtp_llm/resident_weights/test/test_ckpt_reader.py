@@ -650,6 +650,8 @@ class CkptCacheReaderTest(tu.CkptTestBase):
                 torch.distributed, "get_world_size", return_value=2
             ), patch.object(
                 torch.distributed, "get_rank", return_value=0
+            ), patch(
+                "rtp_llm.utils.database.has_module", return_value=True
             ):
                 list(db.fastsafetensors_weights_iterator("cpu", False))
                 leg.assert_called_once()
@@ -1008,7 +1010,11 @@ class CkptCacheReaderTest(tu.CkptTestBase):
                 cr, "_gpu_numa_node", return_value=1
             ), patch.object(
                 cli, "set_preferred_numa"
-            ) as numa_m, patch(
+            ) as numa_m, patch.object(
+                torch.distributed, "is_initialized", return_value=True
+            ), patch.object(
+                torch.distributed, "get_world_size", return_value=4
+            ), patch(
                 "rtp_llm.resident_weights.ckpt_reader.safe_open",
                 side_effect=AssertionError("safe_open must not run on RDMA prefetch"),
             ), self.assertLogs(
@@ -1019,6 +1025,11 @@ class CkptCacheReaderTest(tu.CkptTestBase):
                 for k, v in ts.items():
                     self.assertTrue(torch.equal(got[k], v))
                 numa_m.assert_called_with(1)
+                # Fewer than 4 ranks must NOT narrow to NUMA-local NICs.
+                numa_m.reset_mock()
+                with patch.object(torch.distributed, "get_world_size", return_value=2):
+                    dict(rdr.iter_safetensors([p_pf], "cpu"))
+                numa_m.assert_not_called()
                 self.assertGreaterEqual(len(set(seen_slots)), 2)
                 self.assertTrue(
                     any("rdma=1" in l and "fallback=0" in l for l in pf_logs.output)
@@ -1268,6 +1279,133 @@ class CkptCacheReaderTest(tu.CkptTestBase):
                 self.assertTrue(any("fallback=1[cd=1]" in l for l in cd_logs.output))
         finally:
             rdr_cd.close_all()
+
+    def test_remote_rdma_header_mixed_bytes_and_direct_breakdown(self):
+        # Remote chunk0 (header + "a") is read over RDMA without touching the
+        # NAS path; chunk1 ("b") is local. Bytes must be attributed per source.
+        ta = torch.arange(2048, dtype=torch.float32)
+        tb = torch.arange(2048, 4096, dtype=torch.float32)
+        p_mix = self.wb("mix.safetensors", b"")
+        safetensors.torch.save_file({"a": ta, "b": tb}, p_mix)
+        with open(p_mix, "rb") as rf:
+            raw = rf.read()
+        data_base, hdr = cr.parse_safetensors_header(raw)
+        nbytes = ta.numel() * ta.element_size()
+        (name_a, name_b) = sorted(("a", "b"), key=lambda n: hdr[n]["data_offsets"][0])
+        split_off = data_base + hdr[name_b]["data_offsets"][0]
+        p_c1 = self.wb("mix_c1.bin", raw[split_off:])
+        r, mt, sz = cs.stat_file_identity(p_mix)
+        fk = cs.make_file_key(r, mt, sz)
+        c1_fd = os.open(p_c1, os.O_RDONLY)
+        mix_fd = os.open(p_mix, os.O_RDONLY)
+        plan = cs.ShardPlan(
+            fk,
+            r,
+            mt,
+            sz,
+            [
+                cs.ChunkRef(f"{fk}:0", 0, split_off, host="127.0.0.1", port=61234),
+                cs.ChunkRef(f"{fk}:1", split_off, sz - split_off, fd=c1_fd),
+            ],
+        )
+        cli = cs.CkptCacheClient(tu.unique_socket("mix"), 2.0, True, auth_token="tok")
+        rdr = CachedShardSource(cli)
+
+        class FakeStreamPool:
+            is_cuda = False
+            has_rdma = True
+            device = torch.device("cpu")
+
+            def __init__(self, _dev, _ptrs):
+                self.bufs = [torch.empty(65536, dtype=torch.uint8) for _ in range(3)]
+                self.mvs = [memoryview(b.numpy()) for b in self.bufs]
+                self.evs = [None, None, None]
+                self._idx = -1
+
+            def _next(self):
+                self._idx = (self._idx + 1) % 3
+                return self._idx
+
+            def sync_slot(self, _slot):
+                pass
+
+            def slot_mr(self, slot):
+                return self.bufs[slot].data_ptr(), {1: 10 + slot}, self.mvs[slot]
+
+            def slot_mv(self, slot):
+                return self.mvs[slot]
+
+            def mark_slot(self, _slot):
+                pass
+
+            def copy_from_slot(self, slot, dst, bo, n):
+                dst.copy_(self.bufs[slot][bo : bo + n])
+
+            def sync_all(self):
+                pass
+
+            def close(self):
+                [m.release() for m in self.mvs]
+
+        def fake_rdma(c, _pl, rel, ln, acq_mr, on_chunk):
+            _ptr, _lks, mv = acq_mr()
+            mv[:ln] = os.pread(mix_fd, ln, c.offset + rel)
+            on_chunk(0, 0, ln)
+            return True
+
+        def guarded_open(path, *a, **kw):
+            if path == p_mix:
+                raise AssertionError("header must come over RDMA, not NAS open()")
+            return open(path, *a, **kw)
+
+        try:
+            with patch.object(
+                cli, "cluster_capacity", return_value=(0, 0, 0, 0)
+            ), patch.object(cli, "rdma_context_ptrs", return_value=[10]), patch.object(
+                cli, "lookup_shard", return_value=plan
+            ) as lk_m, patch.object(
+                cli, "release_shard_leases", return_value=None
+            ), patch.object(
+                cli, "read_remote_range_rdma", side_effect=fake_rdma
+            ), patch(
+                "rtp_llm.resident_weights.ckpt_reader._StreamPool", FakeStreamPool
+            ), patch.object(
+                cr, "open", create=True, side_effect=guarded_open
+            ), patch.object(
+                ckpt_rdma, "close_ctx", return_value=None
+            ):
+                sp_ref = [None, "cpu"]
+                o = rdr._open_shard(p_mix, sp_ref=sp_ref)
+                self.assertIsNotNone(o)
+                self.assertIsNotNone(sp_ref[0])
+                sm = {}
+                res = dict(rdr._iter_shard(o, "cpu", sp_ref[0], None, {}, metrics=sm))
+                sp_ref[0].close()
+                self.assertTrue(torch.equal(res["a"], ta))
+                self.assertTrue(torch.equal(res["b"], tb))
+                want = {name_a: "b_rdma", name_b: "b_local"}
+                self.assertEqual(sm[want[name_a]], nbytes)
+                self.assertEqual(sm[want[name_b]], nbytes)
+                self.assertEqual(sm["b_tcp"], 0)
+
+                # Hot re-open short-circuits lookup and header work.
+                self.assertIs(rdr._open_shard(p_mix), o)
+                self.assertEqual(lk_m.call_count, 1)
+                self.assertEqual((rdr._tls.lookup_s, rdr._tls.hdr_s), (0.0, 0.0))
+
+                # Local tensor via load_tensor: bytes counted under local.
+                got = rdr.load_tensor(p_mix, name_b, None)
+                self.assertTrue(torch.equal(got, tb if name_b == "b" else ta))
+                self.assertEqual(rdr._direct_stats["b_local"], nbytes)
+                self.assertEqual(rdr._direct_stats["b_rdma"], 0)
+                with self.assertLogs(level="INFO") as lg:
+                    rdr.close_all()
+                summary = [l for l in lg.output if "ckpt_cache direct summary" in l]
+                self.assertEqual(len(summary), 1)
+                for tok in ("(local=", "lookup=", "hdr="):
+                    self.assertIn(tok, summary[0])
+        finally:
+            os.close(mix_fd)
 
 
 if __name__ == "__main__":
