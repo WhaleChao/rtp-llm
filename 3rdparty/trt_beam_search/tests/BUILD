@@ -62,6 +62,7 @@ cc_test(
 cc_test(
     name = "beam_mapping_test",
     srcs = ["beam_mapping_test.cu"],
+    linkstatic = True,
     copts = any_cuda_copts(),
     deps = [
         "//3rdparty/trt_beam_search:trt_beam_search_impl",

@@ -19,15 +19,15 @@ public:
     RtpLLMOp();
     ~RtpLLMOp();
 
-    void init(py::object model,
-              py::object engine_config,
-              py::object vit_config,
-              py::object propose_model,
-              py::object mm_process_engine,
-              py::object trace_config = py::none());
+    __attribute__((visibility("default"))) void init(py::object model,
+                                                     py::object engine_config,
+                                                     py::object vit_config,
+                                                     py::object propose_model,
+                                                     py::object mm_process_engine,
+                                                     py::object trace_config = py::none());
     std::vector<torch::Tensor> gpuCacheTensors() const;
     void startRPCServer();
-    void updateRuntimeEndpoints(py::object runtime_config);
+    __attribute__((visibility("default"))) void updateRuntimeEndpoints(py::object runtime_config);
     void pause();
     void restart();
     void stop();
@@ -52,6 +52,6 @@ private:
     bool                            services_started_ = false;
 };
 
-void registerRtpLLMOp(const py::module& m);
+__attribute__((visibility("default"))) void registerRtpLLMOp(const py::module& m);
 
 }  // namespace rtp_llm

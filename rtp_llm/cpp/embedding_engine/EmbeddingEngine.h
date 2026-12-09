@@ -20,7 +20,7 @@ namespace rtp_llm {
 
 class EmbeddingEngine {
 public:
-    EmbeddingEngine(const EngineInitParams& params, py::object handler);
+    __attribute__((visibility("default"))) EmbeddingEngine(const EngineInitParams& params, py::object handler);
     ~EmbeddingEngine();
 
     absl::Status                     enqueue(EmbeddingStreamPtr stream);

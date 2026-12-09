@@ -966,7 +966,7 @@ void initRuntime(size_t device_id) {
 // Pybind registration
 // ============================================================
 
-void registerExecCtxOps(pybind11::module& m) {
+__attribute__((visibility("default"))) void registerExecCtxOps(pybind11::module& m) {
     m.def("get_device_id", &getDeviceId);
     m.def("cuda_graph_warmup_forward_enabled", &cudaGraphWarmupForwardEnabled);
     m.def("preprocess_weight_scale", &preprocessWeightScale, py::arg("weight"), py::arg("scale"));

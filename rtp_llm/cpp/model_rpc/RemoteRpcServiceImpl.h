@@ -10,9 +10,10 @@ namespace rtp_llm {
 
 class RemoteRpcServiceImpl: public LocalRpcServiceImpl {
 public:
-    grpc::Status init(const EngineInitParams&                                params,
-                      std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
-                      py::object                                             mm_process_engine) override;
+    __attribute__((visibility("default"))) grpc::Status
+    init(const EngineInitParams&                                params,
+         std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
+         py::object                                             mm_process_engine) override;
 
     grpc::Status GenerateStreamCall(grpc::ServerContext*                   context,
                                     const GenerateInputPB*                 request,

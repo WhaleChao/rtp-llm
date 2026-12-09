@@ -28,9 +28,10 @@ public:
             local_server_->startServices();
         }
     }
-    virtual grpc::Status init(const EngineInitParams&                                maga_init_params,
-                              std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
-                              py::object                                             mm_process_engine) {
+    __attribute__((visibility("default"))) virtual grpc::Status
+    init(const EngineInitParams&                                maga_init_params,
+         std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
+         py::object                                             mm_process_engine) {
         local_server_ = std::make_shared<LocalRpcServer>();
         return local_server_->init(maga_init_params, std::move(propose_params), mm_process_engine);
     }

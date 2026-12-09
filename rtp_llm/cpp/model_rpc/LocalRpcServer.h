@@ -38,9 +38,10 @@ public:
     LocalRpcServer() {}
     virtual ~LocalRpcServer() {}
     // Prepare engine state. The request loop and RPC transports start later.
-    virtual grpc::Status init(const EngineInitParams&                                maga_init_params,
-                              std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
-                              py::object                                             mm_process_engine);
+    __attribute__((visibility("default"))) virtual grpc::Status
+    init(const EngineInitParams&                                maga_init_params,
+         std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
+         py::object                                             mm_process_engine);
 
     // Start services after the startup barrier and before binding model RPC.
     virtual void startServices();

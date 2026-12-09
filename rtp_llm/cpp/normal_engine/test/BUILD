@@ -42,8 +42,12 @@ cuda13_torch_link_deps = select({
 
 device_runtime_deps = device_impl_target() + select({
     "@//:using_cuda": [
+        "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
         "@local_config_cuda//cuda:cuda_headers",
         "@local_config_cuda//cuda:cudart",
+    ],
+    "@//:using_rocm": [
+        "//rtp_llm/models_py/bindings/core:exec_ctx_rocm",
     ],
     "//conditions:default": [],
 })
@@ -95,7 +99,7 @@ cc_test(
         "//rtp_llm/cpp/normal_engine",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
-    ],
+    ] + torch_deps() + device_runtime_deps + cuda13_torch_link_deps,
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
 )
