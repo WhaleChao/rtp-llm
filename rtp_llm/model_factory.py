@@ -183,21 +183,6 @@ class ModelFactory:
                 engine_config.sp_config.type = SpeculativeType.EAGLE3
                 sp_type = SpeculativeType.EAGLE3
 
-            parallelism_config = engine_config.parallelism_config
-            if not is_last_stage(
-                parallelism_config.pp_rank, parallelism_config.pp_size
-            ):
-                return None
-
-            load_method = engine_config.load_config.load_method
-            if parallelism_config.pp_size > 1:
-                # Only the last PP stage loads draft weights, but fastsafetensors
-                # requires all WORLD ranks to participate in its collectives.
-                # Force SCRATCH here because AUTO may select fastsafetensors.
-                load_method = "scratch"
-
-            # Need to create GPT model for propose model
-            model_cls = ModelFactory.get_model_cls(propose_model_config.model_type)
             # propose model's max seq len must be equal to score model's max seq len
             propose_model_config.max_seq_len = model_config.max_seq_len
             if propose_model_config.model_type in ("deepseek_v4", "deepseek_v4_mtp"):
@@ -209,6 +194,27 @@ class ModelFactory:
                 )
             propose_model_config.gen_num_per_cycle = model_config.gen_num_per_cycle
 
+            parallelism_config = engine_config.parallelism_config
+            if not is_last_stage(
+                parallelism_config.pp_rank, parallelism_config.pp_size
+            ):
+                if sp_type == SpeculativeType.VANILLA:
+                    return None
+                return ProposeModel(
+                    sp_type,
+                    gen_num_per_circle,
+                    model_config=propose_model_config,
+                )
+
+            load_method = engine_config.load_config.load_method
+            if parallelism_config.pp_size > 1:
+                # Only the last PP stage loads draft weights, but fastsafetensors
+                # requires all WORLD ranks to participate in its collectives.
+                # Force SCRATCH here because AUTO may select fastsafetensors.
+                load_method = "scratch"
+
+            # Need to create GPT model for propose model
+            model_cls = ModelFactory.get_model_cls(propose_model_config.model_type)
             alias_names = ()
             if target_model is not None:
                 alias_names = tuple(
@@ -777,7 +783,10 @@ class ModelFactory:
         layer_ids = [int(layer_id) for layer_id in layer_ids]
         if not layer_ids or layer_ids != sorted(set(layer_ids)):
             raise ValueError("dflash target layer ids must be unique and ordered")
-        if any(layer_id < 0 or layer_id >= model_config.num_layers for layer_id in layer_ids):
+        if any(
+            layer_id < 0 or layer_id >= model_config.num_layers
+            for layer_id in layer_ids
+        ):
             raise ValueError(
                 f"dflash target layer ids {layer_ids} are invalid for target layers={model_config.num_layers}"
             )
@@ -787,10 +796,15 @@ class ModelFactory:
                 "dflash layer_types count must equal draft num_layers: "
                 f"{len(layer_types)} != {propose_model_config.num_layers}"
             )
-        if any(layer_type not in ("sliding_attention", "full_attention") for layer_type in layer_types):
+        if any(
+            layer_type not in ("sliding_attention", "full_attention")
+            for layer_type in layer_types
+        ):
             raise ValueError(f"unsupported dflash layer types: {layer_types}")
         if "sliding_attention" in layer_types and (window is None or int(window) <= 0):
-            raise ValueError("dflash sliding_attention requires a positive sliding_window")
+            raise ValueError(
+                "dflash sliding_attention requires a positive sliding_window"
+            )
         if native_block_size is None:
             raise ValueError(
                 "sp_type dflash requires checkpoint dflash_native_block_size "
@@ -819,7 +833,9 @@ class ModelFactory:
                 "dflash requires input_vocab_size to match the target shared embedding: "
                 f"{input_vocab} != {target_input_vocab}"
             )
-        config_dtype = str(getattr(propose_model_config, "config_dtype", None) or "").lower()
+        config_dtype = str(
+            getattr(propose_model_config, "config_dtype", None) or ""
+        ).lower()
         effective_dtype = getattr(propose_model_config, "data_type", None)
         # The effective dtype is resolved by init_precision_config from
         # --act_type or the checkpoint dtype, so a checkpoint json without an
@@ -835,7 +851,11 @@ class ModelFactory:
                 "DFlash V1 supports BF16 draft weights and activations only, got "
                 f"config_dtype={config_dtype!r}, data_type={effective_dtype!r}"
             )
-        if getattr(propose_model_config, "quantization", None) not in (None, "", "none"):
+        if getattr(propose_model_config, "quantization", None) not in (
+            None,
+            "",
+            "none",
+        ):
             raise ValueError("DFlash V1 does not support quantized draft weights")
         if getattr(propose_model_config, "quant_config", None) is not None:
             raise ValueError("DFlash V1 does not support a draft quant_config")
@@ -844,15 +864,16 @@ class ModelFactory:
             raise ValueError("DFlash V1 does not support a quantized draft quant_algo")
         if not bool(getattr(propose_model_config, "qk_norm", False)):
             raise ValueError("DFlash V1 requires Qwen3 Q/K RMSNorm and RoPE")
-        # The draft reuses the target's full-attention cache pool through
-        # CacheConfig::mergeMTPModule's default-group alias, which requires a
-        # byte-identical target group (dtype, KV geometry, block token span).
-        # DFlash writer/attention kernels are BF16-only, so an FP8 target
-        # cache can never back the draft, and a geometry/span mismatch would
-        # likewise leave mergeMTPModule without a compatible target group.
-        # Both cases otherwise only fail deep inside engine construction
-        # (RTP_LLM_FAIL in CacheConfig::mergeMTPModule); fail here instead
-        # with an actionable message.
+        # The DFlash draft reuses the target's FULL cache pool geometry: the
+        # independent draft pool must stay byte-identical to the target group
+        # (dtype, KV geometry, block token span) because the draft's default
+        # cache group is backed by the same kernel pages. DFlash writer and
+        # attention kernels are BF16-only, so an FP8 target cache can never
+        # back the draft, and a geometry/span mismatch would likewise leave
+        # the draft pool without a compatible target layout. Both cases
+        # otherwise only fail deep inside engine construction (the cache
+        # topology consistency CHECKs in CacheConfigCreator); fail here
+        # instead with an actionable message.
         if model_config.attn_config.kv_cache_dtype != KvCacheDataType.BASE:
             raise ValueError(
                 "DFlash V1 requires the target KV cache dtype to be BASE (BF16); "
@@ -860,9 +881,7 @@ class ModelFactory:
                 "the target cannot back a BF16-only DFlash draft"
             )
         for geometry_field in ("kv_head_num", "size_per_head"):
-            draft_value = int(
-                getattr(propose_model_config.attn_config, geometry_field)
-            )
+            draft_value = int(getattr(propose_model_config.attn_config, geometry_field))
             target_value = int(getattr(model_config.attn_config, geometry_field))
             if draft_value != target_value:
                 raise ValueError(

@@ -27,7 +27,7 @@ WritebackSourceBudget::tryReserve(const std::vector<SingleTypeCacheManagerPtr>& 
                                   const KVCacheResource&                       selected) {
     auto reservation = std::make_shared<Reservation>();
     for (const auto& group : groups) {
-        const auto& blocks = selected.blocks(group->tag());
+        const auto& blocks = selected.blocks(group->config().tag);
         const auto count = std::count_if(blocks.begin(), blocks.end(), [](auto block) { return !isNullBlockIdx(block); });
         if (count > 0) {
             reservation->blocks_[group->blockPool().get()] += count;
@@ -54,7 +54,7 @@ WritebackSourceBudget::tryReserve(const std::vector<SingleTypeCacheManagerPtr>& 
 bool WritebackRetainedKv::init(const P2PConnectorSchedulerConfig& config,
                                bool                               prefill,
                                kmonitor::MetricsReporterPtr       metrics_reporter) {
-    const auto& topology = config.topology;
+    const auto& topology = config.cache_config;
     if (!topology) {
         return false;
     }

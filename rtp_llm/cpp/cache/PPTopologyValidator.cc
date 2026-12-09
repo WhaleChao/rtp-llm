@@ -153,25 +153,20 @@ void mergeMinBlockNums(TierBlockNumOverrides& counts, const TierBlockNumOverride
 StageCacheSnapshot StageCacheSnapshot::captureLocalStage(const CacheConfig&          config,
                                                          uint32_t                    local_block_num,
                                                          const BlockTreeCacheSizing& block_tree_sizing) {
-    std::unordered_set<std::string> local_tags;
-    for (const auto& layer : config.topology().layers()) {
-        local_tags.insert(layer.group_tags.begin(), layer.group_tags.end());
-    }
-
     StageCacheSnapshot snapshot;
-    snapshot.groups.reserve(config.topology().groups().size());
-    for (const auto& group : config.topology().groups()) {
+    snapshot.groups.reserve(config.groups().size());
+    for (const GroupBase& group : config.groups()) {
         StageCacheGroupSnapshot captured;
         captured.tag                       = group.tag;
         captured.type                      = group.policy.group_type;
-        captured.has_local_backing         = local_tags.count(group.tag) != 0;
+        captured.has_local_backing         = !config.layerIdsForGroup(group.tag).empty();
         captured.block_tree_group_member   = cacheGroupParticipatesInBlockTree(group.policy);
         captured.seq_size_per_block        = group.seqSizePerBlock();
         captured.kernel_seq_size_per_block = group.kernelSeqSizePerBlock();
         captured.cache_key_token_stride    = group.cacheKeyTokenStride();
-        captured.block_num                 = captured.has_local_backing ? config.blockNumForGroup(group, local_block_num) : 0;
-        captured.explicit_block_num        = group.policy.explicit_block_num;
-        captured.policy_fingerprint        = group.policy.policyFingerprint();
+        captured.block_num          = captured.has_local_backing ? config.blockNumForGroup(group, local_block_num) : 0;
+        captured.explicit_block_num = group.policy.explicit_block_num;
+        captured.policy_fingerprint = group.policy.policyFingerprint();
         snapshot.groups.push_back(std::move(captured));
     }
     snapshot.block_tree = block_tree_sizing;
@@ -508,8 +503,8 @@ std::vector<StageCacheSnapshot> PPSnapshotCollector::collect() {
 NegotiatedCapacity PPCacheCapacityNegotiator::negotiate(const CacheConfig&          topology,
                                                         uint32_t                    local_block_num,
                                                         const BlockTreeCacheSizing& block_tree_sizing,
-                                                        const RuntimeConfig&        /*runtime_config*/) {
-    auto snapshot = StageCacheSnapshot::captureLocalStage(topology, local_block_num, block_tree_sizing);
+                                                        const RuntimeConfig& /*runtime_config*/) {
+    auto                snapshot = StageCacheSnapshot::captureLocalStage(topology, local_block_num, block_tree_sizing);
     PPSnapshotCollector collector(std::move(snapshot), pp_size_);
     auto                validation = validatePPTopology(collector.collect());
     if (!validation.ok) {

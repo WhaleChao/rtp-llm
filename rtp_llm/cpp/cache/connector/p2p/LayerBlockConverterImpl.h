@@ -1,5 +1,6 @@
 #pragma once
 
+#include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorConfig.h"
 #include <cstdint>
 #include <set>
 #include <tuple>
@@ -19,6 +20,8 @@ public:
 
     std::vector<BlockInfo> convertIndexToBuffer(
         int layer_id, const std::string& tag, int block_id, int partition_count, int partition_id) const override {
+        const auto& config = coordinator_manager_->cacheConfig();
+        layer_id -= p2pLayerOffset(config, config.group(tag).model_id);
         return filterValid(
             coordinator_manager_->convertIndexToBuffer(layer_id, tag, block_id, partition_count, partition_id));
     }
@@ -33,11 +36,11 @@ public:
                 return;
             }
             BlockInfo info;
-            info.is_cuda         = t.is_cuda();
-            info.device_index    = t.is_cuda() ? static_cast<int32_t>(t.get_device()) : 0;
-            info.scalar_type     = static_cast<int32_t>(t.scalar_type());
-            info.addr            = t.data_ptr();
-            info.size_bytes      = static_cast<size_t>(t.nbytes());
+            info.is_cuda      = t.is_cuda();
+            info.device_index = t.is_cuda() ? static_cast<int32_t>(t.get_device()) : 0;
+            info.scalar_type  = static_cast<int32_t>(t.scalar_type());
+            info.addr         = t.data_ptr();
+            info.size_bytes   = static_cast<size_t>(t.nbytes());
             // Layer tensors are indexed by physical block on the leading axis.
             // An MR boundary may separate blocks but must not bisect one.
             const size_t aligned = static_cast<size_t>(t.stride(0)) * t.element_size();
@@ -51,7 +54,7 @@ public:
             }
             result.push_back({info, aligned});
         };
-        for (const auto& [tag, group_layout] : layout.groups()) {
+        for (const auto& [tag, group_layout] : layout) {
             (void)tag;
             if (group_layout.empty()) {
                 continue;

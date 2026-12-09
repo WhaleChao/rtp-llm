@@ -85,6 +85,7 @@ cc_test(
     srcs = ["CacheTopologyTest.cc"],
     copts = test_copts,
     deps = [
+        ":cache_config_test_utils",
         "//rtp_llm/cpp/cache:cache_config",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
@@ -137,6 +138,8 @@ cc_test(
         "//rtp_llm/cpp/cache:cache_config",
         "//rtp_llm/cpp/cache:cache_core",
         "//rtp_llm/cpp/cache:kv_cache_specs",
+        "//rtp_llm/cpp/cache/block_tree_cache:block_tree_cache",
+        "//rtp_llm/cpp/cache/block_tree_cache:block_tree_cache_layout",
         "//rtp_llm/cpp/cache:pp_topology_validator",
         "//rtp_llm/cpp/config:model_config",
         "@com_google_googletest//:gtest",

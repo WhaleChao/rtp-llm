@@ -349,11 +349,11 @@ bool reduceDSparkCacheStoreStatus(bool local_ok, int tp_size, const torch::Strea
 
 }  // namespace
 
-void applyCacheStrideToModelInput(GptModelInputs& model_input, const CacheConfig& cache_config) {
+void applyCacheStrideToModelInput(GptModelInputs& model_input, const CacheConfig& cache_config, size_t model_id) {
     model_input.kv_block_stride_bytes = 0;
     model_input.kv_scale_stride_bytes = 0;
-    if (cache_config.groupNums() == 1) {
-        const auto& group                 = cache_config.topology().groups().front();
+    if (cache_config.groupNums() != 0 && cache_config.moduleTopology(model_id).groups().size() == 1) {
+        const auto& group                 = cache_config.moduleTopology(model_id).groups().front();
         model_input.kv_block_stride_bytes = group.kvBlockStrideBytes();
         model_input.kv_scale_stride_bytes = group.kvScaleStrideBytes();
     }
@@ -586,8 +586,7 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
             memcpy(combo_tokens_ptr + token_offset,
                    accept_tokens_ptr + i * (propose_step + 1),
                    accept_lens[i] * sizeof(int32_t));
-            hidden_states_list.push_back(
-                target_hidden_states.narrow(0, i * (propose_step + 1), accept_lens[i]));
+            hidden_states_list.push_back(target_hidden_states.narrow(0, i * (propose_step + 1), accept_lens[i]));
             input_lengths_ptr[i] = accept_lens[i];
             token_offset += accept_lens[i];
             output_indexes_ptr[i] = static_cast<int32_t>(token_offset - 1);
@@ -629,11 +628,11 @@ void execPackedCudaBroadcast(const std::vector<torch::Tensor*>& tensors, int roo
     if (tensors.empty()) {
         return;
     }
-    constexpr int64_t kAlignBytes            = 16;
-    constexpr int64_t kMaxPackedBroadcastB   = 4 << 20;
-    bool              can_pack               = tensors.size() > 1 && tensors.size() <= MAX_FUSED_D2D_COPIES;
-    int64_t           total_bytes            = 0;
-    c10::Device       first_dev(c10::kCPU);
+    constexpr int64_t    kAlignBytes          = 16;
+    constexpr int64_t    kMaxPackedBroadcastB = 4 << 20;
+    bool                 can_pack             = tensors.size() > 1 && tensors.size() <= MAX_FUSED_D2D_COPIES;
+    int64_t              total_bytes          = 0;
+    c10::Device          first_dev(c10::kCPU);
     std::vector<int64_t> offsets;
     std::vector<int64_t> sizes;
     if (can_pack) {

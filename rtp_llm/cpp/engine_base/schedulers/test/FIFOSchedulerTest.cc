@@ -1094,8 +1094,8 @@ TEST_F(FIFOSchedulerTest, LinearHistoryAdmissionAllowsLongGenerationWithinPhysic
                     EXPECT_EQ(stream->streamCacheResource().mallocFailedTimes(), 0);
                 }
                 const auto& pools = resources.cache_manager->coordinator_manager_->groupBlockPools();
-                for (size_t group_id = 0; group_id < config.topology().groups().size(); ++group_id) {
-                    if (config.topology().groups()[group_id].policy.group_type == CacheGroupType::LINEAR) {
+                for (size_t group_id = 0; group_id < config.groups().size(); ++group_id) {
+                    if (config.groups()[group_id].get().policy.group_type == CacheGroupType::LINEAR) {
                         // Reclaim keeps two completed checkpoints plus the
                         // current block per stream before retiring them;
                         // reclaim-off folds to the same rolling tail window.
@@ -1227,8 +1227,8 @@ TEST_F(FIFOSchedulerTest, PDLinearTailSwitchCombinationsFinishLongRequestsWithin
                         EXPECT_EQ(stream->streamCacheResource().mallocFailedTimes(), 0);
                     }
                     const auto& pools = resources.cache_manager->coordinator_manager_->groupBlockPools();
-                    for (size_t group_id = 0; group_id < config.topology().groups().size(); ++group_id) {
-                        if (config.topology().groups()[group_id].policy.group_type == CacheGroupType::LINEAR) {
+                    for (size_t group_id = 0; group_id < config.groups().size(); ++group_id) {
+                        if (config.groups()[group_id].get().policy.group_type == CacheGroupType::LINEAR) {
                             EXPECT_LE(pools[group_id]->referencedBlocksNum(), reserve_step == 0 ? 6u : 46u);
                         }
                     }
@@ -1265,9 +1265,9 @@ TEST_F(FIFOSchedulerTest, SharedPoolAdmissionSumsMemberDemand) {
                                          ParallelismConfig{},
                                          resources.cache_manager);
         const auto&            pools       = resources.cache_manager->coordinator_manager_->groupBlockPools();
-        const auto&            shared_pool = pools.at(config.topology().groupIdForTag("full"));
-        ASSERT_EQ(shared_pool, pools.at(config.topology().groupIdForTag("swa")));
-        ASSERT_NE(shared_pool, pools.at(config.topology().groupIdForTag("linear")));
+        const auto&            shared_pool = pools.at(config.requestRow("full"));
+        ASSERT_EQ(shared_pool, pools.at(config.requestRow("swa")));
+        ASSERT_NE(shared_pool, pools.at(config.requestRow("linear")));
         auto stream = makeStream(
             {1, 2, 3, 4}, resources.model_config, resources.runtime_config, resources.resource_context, max_new_tokens);
         const int full = stream->estimateInitialNeedBlocks("full");
@@ -1328,7 +1328,7 @@ TEST_F(FIFOSchedulerTest, WeightedPoolsWaitForExhaustedPoolAndReadmitAfterCancel
         verifyOnlyScheduledStream(scheduler, running);
         const auto& pools = resources.cache_manager->coordinator_manager_->groupBlockPools();
         for (size_t gid = 0; gid < config.groups().size(); ++gid) {
-            const bool limited = config.groups()[gid].tag == limiting_tag;
+            const bool limited = config.groups()[gid].get().tag == limiting_tag;
             EXPECT_EQ(pools[gid]->availableBlocksNum(), limited ? 0u : 8u);
         }
         ASSERT_TRUE(scheduler.enqueue(waiting).ok());
@@ -7461,10 +7461,10 @@ TEST_F(FIFOSchedulerTest, testChunkedPrefillChecksCyclicGroupBlocks) {
         auto cache_config = makeChunkCpGroupCacheConfig(
             test_case.group_block_size, test_case.prefix_reuse, test_case.block_size, test_case.shared_chunk_state);
         if (test_case.round_robin) {
-            auto groups                     = cache_config.groups();
+            auto groups                     = cache_config.moduleTopology(0).groups();
             groups.back().policy.cp_mapping = CpBlockMappingMode::BLOCK_ROUND_ROBIN;
-            cache_config.setTopology(std::move(groups), cache_config.topology().layers());
-// Full-checkpoint materialization window (pre-#1574 linear_step=1).
+            cache_config.setTopology(std::move(groups), cache_config.moduleTopology(0).layers());
+            // Full-checkpoint materialization window (pre-#1574 linear_step=1).
         }
         cache_config.reuse_cache_tail_blocks = test_case.tail_blocks;
         ChunkSchedulerTestConfig config;
@@ -7550,7 +7550,7 @@ TEST_F(FIFOSchedulerTest, testChunkedPrefillChecksCacheCompatibility) {
                                 test::makeSimpleMhaCacheConfig(1, 64, test_case.block_size, DataType::TYPE_FP16);
         cache_config.reuse_cache_tail_blocks = test_case.tail_blocks;
         if (test_case.group_block_size > 0) {
-            auto groups = cache_config.groups();
+            auto groups = cache_config.moduleTopology(0).groups();
             for (auto& group : groups) {
                 if (group.policy.group_type == CacheGroupType::LINEAR) {
                     auto spec                = group.spec->clone();
@@ -7559,7 +7559,7 @@ TEST_F(FIFOSchedulerTest, testChunkedPrefillChecksCacheCompatibility) {
                     group.policy.enable_prefix_reuse                           = test_case.group_reuse;
                 }
             }
-            cache_config.setTopology(std::move(groups), cache_config.topology().layers());
+            cache_config.setTopology(std::move(groups), cache_config.moduleTopology(0).layers());
         }
         ChunkSchedulerTestConfig config;
         config.seq_size_per_block = test_case.block_size;

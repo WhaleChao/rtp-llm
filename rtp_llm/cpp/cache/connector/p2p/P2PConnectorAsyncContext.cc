@@ -713,7 +713,7 @@ bool P2PConnectorAsyncReadContextChecker::init(const kmonitor::MetricsReporterPt
                                                const std::shared_ptr<P2PBroadcastClient>&        tp_broadcast_client,
                                                const std::shared_ptr<autil::LockFreeThreadPool>& control_pool,
                                                const P2PConnectorSchedulerConfig&                config) {
-    if (!control_pool || !config.topology) {
+    if (!control_pool || !config.cache_config) {
         RTP_LLM_LOG_ERROR("P2P lease checker requires a control pool and topology");
         return false;
     }

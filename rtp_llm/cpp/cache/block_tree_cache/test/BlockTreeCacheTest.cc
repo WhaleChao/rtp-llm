@@ -177,7 +177,7 @@ void initializeTestGroupSet(const GroupSetPtr&                     group_set,
     for (const auto& group : topology->groups()) {
         group_tags.push_back(group.tag);
     }
-    group_set->initialize(group_set_id, topology, group_tags, {}, 0);
+    group_set->initialize(group_set_id, block_transfer_engine_test::makeTestMembers(*topology, group_tags), {}, 0);
 }
 
 void initializeSingleMemberGroupSets(const std::vector<GroupSetPtr>&        group_sets,
@@ -208,7 +208,8 @@ void initializeSingleMemberGroupSets(const std::vector<GroupSetPtr>&        grou
     auto   topology     = block_transfer_engine_test::makeTestTopology(std::move(groups));
     size_t group_set_id = 0;
     for (const auto& tag : topology->groupTags()) {
-        group_sets[group_set_id]->initialize(group_set_id, topology, {tag}, {}, 0);
+        group_sets[group_set_id]->initialize(
+            group_set_id, block_transfer_engine_test::makeTestMembers(*topology, {tag}), {}, 0);
         ++group_set_id;
     }
 }
@@ -682,7 +683,7 @@ TEST_F(BlockTreeCacheMetricsTest, SharedPoolTransferBytesUseTheMemberRecord) {
         defaultCacheGroupPolicy(CacheGroupType::SWA), {0}, 4096, 0, 128, 64)});
     BackingLayout layout;
     layout.payload_bytes = layout.storage_bytes = layout.pool_stride = 4096;
-    group->initialize(0, topology, topology->groupTags(), layout, 4096);
+    group->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), layout, 4096);
     BlockTreeCacheMetricsReporter reporter(nullptr);
     BlockTreeTransferBytes        bytes;
     reporter.accumulateTransferBytes(TransferDescriptor::diskToDevice(0, 1, {2}), group, bytes);
@@ -3852,7 +3853,7 @@ TEST_F(BlockTreeCacheTest, ReorderedMembershipMapsBlocksByGroupId) {
                                                       block_transfer_engine_test::makeTestGroupBase(policy, {0}, 1)});
     auto device_pools = makeStructuralDevicePools(2, "reordered_membership");
     auto full         = std::make_shared<FullGroupSet>(device_pools, nullptr, nullptr);
-    full->initialize(0, topology, {"group1", "group0"}, {}, 0);
+    full->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, {"group1", "group0"}), {}, 0);
 
     std::vector<GroupSetPtr> group_sets = {full};
     auto                     cache      = makeBlockTreeCacheForTest(std::move(group_sets));
