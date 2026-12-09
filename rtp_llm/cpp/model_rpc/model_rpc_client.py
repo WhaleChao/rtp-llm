@@ -1080,6 +1080,7 @@ def _trans_frontend_metric_envelope(outputs_pb: GenerateOutputsPB) -> GenerateOu
     """Decode wrapper-level private metrics even when the payload is empty."""
     return GenerateOutputs(
         frontend_metric_only=bool(outputs_pb.frontend_metric_only),
+        decode_first_token_enqueued_us=outputs_pb.decode_first_token_enqueued_us,
         frontend_sp_tpot_samples=[
             (int(sample.sequence_id), float(sample.tpot_us))
             for sample in outputs_pb.frontend_sp_tpot_samples

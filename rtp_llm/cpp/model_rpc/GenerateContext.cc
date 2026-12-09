@@ -242,6 +242,15 @@ void GenerateContext::collectBasicMetrics(RpcMetricsCollector& collector) {
                           timing.pd_tokens.decode_first_token_enqueued_us,
                           timing.pd_tokens.decode_kv_complete_us,
                           timing.pd_tokens.decode_second_token_us);
+        const auto& tokens = timing.pd_tokens;
+        if (tokens.prefill_first_token_us > 0 && tokens.decode_first_token_enqueued_us > 0) {
+            collector.prefill_first_token_to_decode_enqueue_us =
+                tokens.decode_first_token_enqueued_us - tokens.prefill_first_token_us;
+        }
+        if (tokens.decode_kv_complete_us > 0 && tokens.decode_second_token_us > 0) {
+            collector.decode_kv_complete_to_second_token_commit_us =
+                tokens.decode_second_token_us - tokens.decode_kv_complete_us;
+        }
         collector.allocate_resource_rt_us = timing.initial_kv_allocation_rt_us;
         if (timing.loading_cache_start_time_us > 0
             && timing.loading_cache_done_time_us >= timing.loading_cache_start_time_us) {

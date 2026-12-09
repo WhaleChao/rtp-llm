@@ -425,6 +425,8 @@ message GenerateOutputsPB {
     google.protobuf.Int64Value frontend_speculative_accepted_token_num = 21;
     google.protobuf.Int64Value frontend_speculative_proposed_draft_tokens = 22;
     repeated FrontendSpTpotSamplePB frontend_sp_tpot_samples = 23;
+    // Epoch microseconds on the first PD Decode business output, zero when absent.
+    int64 decode_first_token_enqueued_us = 24;
 }
 
 message FrontendSpTpotSamplePB {

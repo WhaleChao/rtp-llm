@@ -1666,6 +1666,7 @@ TEST_F(GenerateStreamTest, PDDecodePublishesHandoffOnceThenHonorsStreamingMode) 
         auto first = stream->nextOutput(1);
         ASSERT_TRUE(first.ok());
         ASSERT_EQ(first.value().generate_outputs.size(), 2u);
+        EXPECT_EQ(first.value().decode_first_token_enqueued_us, first_timing.decode_first_token_enqueued_us);
         EXPECT_EQ(first.value().generate_outputs[0].aux_info.step_output_len, 1);
         update(43, false);
         const auto second_timing = stream->getTimeInfo().pd_tokens;

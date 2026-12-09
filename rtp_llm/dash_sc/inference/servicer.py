@@ -1785,6 +1785,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         max_seq_len: Optional[int] = None,
         monitor_interval_s: Optional[float] = None,
         request_metrics: Optional[FrontendRequestMetrics] = None,
+        frontend_metrics_enable: bool = False,
     ):
         if backend_visitor is None:
             raise ValueError("backend_visitor is required for DashScInferenceServicer")
@@ -1829,7 +1830,8 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         self._v41_processor_config = v41_processor_config
         self._max_seq_len = max_seq_len
         self._request_metrics = request_metrics or FrontendRequestMetrics(
-            concurrency_report_interval_s=monitor_interval_s
+            concurrency_report_interval_s=monitor_interval_s,
+            enabled=frontend_metrics_enable,
         )
 
     async def _validate_request_grammar(

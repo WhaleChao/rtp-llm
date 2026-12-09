@@ -2186,6 +2186,7 @@ class ModelRpcClientTest(TestCase):
         )
         outputs_pb = GenerateOutputsPB()
         outputs_pb.frontend_metric_only = True
+        outputs_pb.decode_first_token_enqueued_us = 1234567890123456
         outputs_pb.frontend_input_len.value = 19
         outputs_pb.frontend_output_len.value = 23
         outputs_pb.frontend_context_token_num.value = 11
@@ -2204,6 +2205,11 @@ class ModelRpcClientTest(TestCase):
         output = trans_output(input_py, outputs_pb, StreamState())
 
         self.assertTrue(output.frontend_metric_only)
+        self.assertEqual(output.decode_first_token_enqueued_us, 1234567890123456)
+        self.assertNotIn(
+            "decode_first_token_enqueued_us",
+            asdict(output.generate_outputs[0].aux_info),
+        )
         self.assertEqual(output.frontend_input_len, 19)
         self.assertEqual(output.frontend_output_len, 23)
         self.assertEqual(output.frontend_context_token_num, 11)

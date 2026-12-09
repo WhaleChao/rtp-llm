@@ -802,6 +802,7 @@ class DashScApp:
                     grammar_validator=grammar_validator,
                     v41_processor_config=v41_processor_config,
                     max_seq_len=model_config.max_seq_len,
+                    frontend_metrics_enable=self.server_config.frontend_metrics_enable,
                     monitor_interval_s=max(
                         float(self.server_config.monitor_interval or 1),
                         0.1,

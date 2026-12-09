@@ -58,6 +58,16 @@ Decode 每条成功 handoff 按事件时间上报以下微秒差值。
 | `rtp_llm_p2p_connector_prefill_first_token_to_decode_receive_us` | Decode 收到 StartLoad 首 token 响应 − Prefill 提交首 token |
 | `rtp_llm_p2p_connector_prefill_first_token_to_decode_kv_complete_us` | Decode 全部目标 KV 物理传输完成 − Prefill 提交首 token |
 
+另外三个 KMonitor gauge 按同一请求的两个事件计算微秒差值，上报独立于 trace 采样。
+
+| KMonitor 指标 | 计算口径 |
+| --- | --- |
+| `rtp_llm_p2p_connector_prefill_first_token_to_decode_enqueue_us` | Decode 首个业务输出入队 − Prefill 提交首 token |
+| `rtp_llm_p2p_connector_decode_kv_complete_to_second_token_commit_us` | Decode 引擎提交第二个 token − 全部参与 worker 完成 KV 传输 |
+| `py_rtp_pd_decode_enqueue_to_frontend_first_visible_us` | HTTP/Dash 首次交付有效 token − 对应 Decode 首个业务输出入队 |
+
+只有两个事件都有时间戳才上报。HTTP 和 Dash 的 Frontend 差值跟随已有的 `--frontend_metrics_enable` 开关（默认关闭）。开启后，请求级指标从内部 RPC 响应读取 Decode 入队时间，首个有效输出触发上报。
+
 首 token 接收时间取 Decode gRPC Finish 事件开始处理时。KV 完成时间取参与传输的所有 Decode worker 中最后一次成功物理完成的时间，包括 RDMA staging 路径上的 H2D。三个事件使用微秒墙钟，直接相减，假设 Prefill 和各 Decode worker 的时钟已同步。跨机时钟偏差会直接进入差值。没有实际 KV 传输或任一有任务的 worker 缺少时间戳时，只上报可计算的首 token 差值。
 
 Decode Stream 首次进入 RUNNING 时上报 `rtp_llm_p2p_connector_decode_handoff_ready_to_running_us`，即状态转换时间减去交接就绪时间。它包括 Decode 观察交接结果、应用首 token、等待调度及进入 RUNNING 前的 KV block 预留。RUNNING 是框架状态边界，GPU forward 在后续执行阶段开始。

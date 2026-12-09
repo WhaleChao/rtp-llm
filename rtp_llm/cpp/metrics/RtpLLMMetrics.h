@@ -77,6 +77,8 @@ public:
     int64_t prepare_generate_context_rt_us = 0;
     int64_t allocate_resource_rt_us        = 0;
     int64_t load_cache_from_prefill_rt_us  = 0;
+    std::optional<int64_t> prefill_first_token_to_decode_enqueue_us;
+    std::optional<int64_t> decode_kv_complete_to_second_token_commit_us;
     int64_t local_generate_rt_us           = 0;
 
     // pd-sep prefill metrics(decode entrance)
@@ -122,6 +124,8 @@ public:
 
     kmonitor::MutableMetric* prepare_generate_context_rt_us_metric = nullptr;
     kmonitor::MutableMetric* allocate_resource_rt_us_metric        = nullptr;
+    kmonitor::MutableMetric* prefill_first_token_to_decode_enqueue_us_metric     = nullptr;
+    kmonitor::MutableMetric* decode_kv_complete_to_second_token_commit_us_metric = nullptr;
     kmonitor::MutableMetric* load_cache_from_prefill_rt_us_metric  = nullptr;
     kmonitor::MutableMetric* local_generate_rt_us_metric           = nullptr;
 

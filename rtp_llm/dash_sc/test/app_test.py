@@ -198,6 +198,7 @@ class BindBarrierTest(TestCase):
                     dash_sc_grpc_server_port=26818,
                     rank_id=0,
                     frontend_server_id=0,
+                    frontend_metrics_enable=True,
                     monitor_interval=1,
                 )
                 app.py_env_configs.server_config = app.server_config
@@ -262,6 +263,7 @@ class BindBarrierTest(TestCase):
                 if mode == "restore":
                     expected.insert(0, "barrier")
                 self.assertEqual(events, expected)
+                self.assertTrue(servicer.call_args.kwargs["frontend_metrics_enable"])
                 self.assertEqual(
                     servicer.call_args.kwargs["ip"],
                     "192.0.2.2" if mode == "restore" else "192.0.2.1",
@@ -347,6 +349,7 @@ class TraceTelemetryLifecycleTest(TestCase):
             rank_id=3,
             dash_sc_grpc_server_port=18096,
             ip="127.0.0.1",
+            frontend_metrics_enable=False,
             frontend_server_id="42",
             monitor_interval=1,
         )

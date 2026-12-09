@@ -1441,7 +1441,9 @@ class FrontendServer(object):
                 async for response in response_generator:
                     end_time = current_time_ms()
                     if request_metrics is not None:
-                        request_metrics.observe(response)
+                        request_metrics.observe(
+                            response, visible_payload=_visible_output_count
+                        )
                     if first_response:
                         first_response = False
                         if trace_state is not None and is_streaming:

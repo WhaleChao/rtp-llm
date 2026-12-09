@@ -516,6 +516,7 @@ void NormalGenerateStream::enqueueGenerateOutput(GenerateOutputs&& generate_resu
         if (pd_token_timing_.decode_first_token_enqueued_us == 0 && seqLength() > last_output_pos_
             && queryPdSep() && resourceContext().role_type == RoleType::DECODE) {
             pd_token_timing_.decode_first_token_enqueued_us = autil::TimeUtility::currentTimeInMicroSeconds();
+            generate_outputs_.back().decode_first_token_enqueued_us = pd_token_timing_.decode_first_token_enqueued_us;
         }
         consumer_cv_->notify_all();
     }
