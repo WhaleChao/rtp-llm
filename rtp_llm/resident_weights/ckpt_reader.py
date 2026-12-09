@@ -11,7 +11,7 @@ import struct
 import threading
 import time
 import warnings
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 
 import torch
 from rtp_llm.resident_weights import ckpt_rdma
@@ -159,6 +159,7 @@ def _pread_span_parallel(
         cur = span_end
 
     def _run_sub(sub_off, req_start, req_end, span_end):
+        req_len = req_end - req_start
         if direct:
             sub_len = span_end - sub_off
             try:
@@ -169,12 +170,18 @@ def _pread_span_parallel(
                     raise EOFError(
                         f"unexpected EOF in {path} at offset {aligned_start + sub_off + got}"
                     )
-                return True
+                return True, req_len
             except OSError as exc:
                 if exc.errno not in _DIRECT_FALLBACK_ERRNOS:
                     raise
             fb_fd = os.open(path, os.O_RDONLY)
             try:
+                st_s, st_fb = os.fstat(fd), os.fstat(fb_fd)
+                if (st_fb.st_dev, st_fb.st_ino) != (
+                    st_s.st_dev,
+                    st_s.st_ino,
+                ) or st_fb.st_size < aligned_start + req_end:
+                    raise EOFError(f"unexpected EOF in {path}")
                 _pread_subspan_buffered(
                     fb_fd,
                     path,
@@ -187,15 +194,30 @@ def _pread_span_parallel(
                 )
             finally:
                 os.close(fb_fd)
-            return False
+            return False, req_len
         _pread_subspan_buffered(
             fd, path, dst_ptr, aligned_start, sub_off, req_start, req_end, span_end
         )
-        return False
+        return False, req_len
 
     if len(spans) == 1 or pool is None:
-        return lead, all(_run_sub(*sp) for sp in spans)
-    return lead, all(pool.map(lambda sp: _run_sub(*sp), spans))
+        results = [_run_sub(*sp) for sp in spans]
+    else:
+        futs = []
+        try:
+            for sp in spans:
+                futs.append(pool.submit(_run_sub, *sp))
+        finally:
+            if futs:
+                wait_futures(futs)
+        results = [f.result() for f in futs]
+    all_direct = all(d for d, _w in results)
+    total_written = sum(w for _d, w in results)
+    if total_written != length:
+        raise EOFError(
+            f"short span read in {path}: expected {length}, got {total_written}"
+        )
+    return lead, all_direct
 
 
 def _read_local_header(path):
@@ -1376,6 +1398,9 @@ class CachedShardSource(LocalFileSource):
             finally:
                 if sp is not None:
                     sp.close()
+                if fb_state[0] is not None:
+                    fb_state[0].shutdown(wait=True)
+                    fb_state[0] = None
                 if fb_state[2] is not None:
                     buf = fb_state[2]
                     fb_state[2] = None
@@ -1383,9 +1408,6 @@ class CachedShardSource(LocalFileSource):
                 if fb_state[1] is not None:
                     fb_state[1].close()
                     fb_state[1] = None
-                if fb_state[0] is not None:
-                    fb_state[0].shutdown(wait=True)
-                    fb_state[0] = None
                 total_el = time.monotonic() - it0
                 total_b = (
                     stats["b_local"] + stats["b_rdma"] + stats["b_tcp"] + stats["b_fb"]

@@ -1631,6 +1631,77 @@ class DistributedClusterTest(tu.CkptTestBase):
                 self.daemons.remove(d_hb)
                 d_hb.stop()
 
+    def test_multistripe_fill_fallback_and_dup_oserror_safety(self):
+        # 1. Multi-stripe _fill_memfd_direct waits for ALL stripes even when stripe 0 falls back.
+        data = (b"H" * 4096) + (b"A" * 4096) + (b"B" * 4096) + (b"C" * 4096)
+        mp = self.wb("multistripe.safetensors", data)
+        mt, sz = os.stat(mp).st_mtime_ns, os.stat(mp).st_size
+        real_pread = cs._pread_exact
+        einv0 = [0]
+
+        def einval_stripe0(fd, ptr, ln, offset):
+            if offset == 4096 and einv0[0] == 0:
+                einv0[0] = 1
+                raise OSError(errno.EINVAL, "simulated stripe 0 EINVAL")
+            if offset == 8192:
+                time.sleep(0.03)
+            return real_pread(fd, ptr, ln, offset)
+
+        with patch.object(cs, "_PARALLEL_FILL_STRIPE", 4096), patch.object(
+            cs, "_PARALLEL_FILL_THRESHOLD", 4096
+        ), patch.object(
+            cs,
+            "_open_direct_or_buffered",
+            side_effect=lambda p, ef=0: (os.open(p, os.O_RDONLY | ef), True),
+        ), patch.object(
+            cs, "_pread_exact", side_effect=einval_stripe0
+        ):
+            rfd = cs.create_sealed_memfd_from_file(mp, mt, sz, 4096, 12288)
+            self.assertIsNotNone(rfd)
+            try:
+                self.assertEqual(
+                    os.pread(rfd, 12288, 0),
+                    (b"A" * 4096) + (b"B" * 4096) + (b"C" * 4096),
+                )
+            finally:
+                os.close(rfd)
+            self.assertFalse(cs._FILL_TLS.last_direct)
+
+        # 2. os.dup OSError in acquire_rdma_lease never leaks an unset event in _reg_inflight.
+        pool = cs.MemfdPool(1 << 20)
+        p_dup = self.wb("dup_err.safetensors", b"D" * 4096)
+        id_dup = cs.stat_file_identity(p_dup)
+        self.assertTrue(pool.fill_from_file("k_dup:0", *id_dup, 0, 4096))
+        real_dup = os.dup
+        dup_fail = [0]
+
+        def fail_first_dup(fd):
+            if dup_fail[0] == 0:
+                dup_fail[0] = 1
+                raise OSError(errno.EMFILE, "simulated EMFILE")
+            return real_dup(fd)
+
+        pending_ev = threading.Event()
+        with patch.object(ckpt_rdma, "mmap_ro", return_value=0x2000), patch.object(
+            ckpt_rdma, "reg_mr", return_value=(300, 301, 400, 0)
+        ), patch.object(ckpt_rdma, "munmap", return_value=None), patch.object(
+            ckpt_rdma, "dereg_mr", return_value=None
+        ):
+            try:
+                with patch("os.dup", side_effect=fail_first_dup):
+                    self.assertIsNone(pool.acquire_rdma_lease("k_dup:0", [10]))
+                self.assertEqual(dup_fail[0], 1)
+                self.assertNotIn("k_dup:0", pool._reg_inflight)
+
+                lease = pool.acquire_rdma_lease("k_dup:0", [10])
+                self.assertIsNotNone(lease)
+                pool.release_rdma_lease("k_dup:0", lease[3])
+
+                pool._reg_inflight["k_wait"] = pending_ev
+            finally:
+                pool.close()
+        self.assertTrue(pending_ev.is_set())
+
 
 if __name__ == "__main__":
     unittest.main()

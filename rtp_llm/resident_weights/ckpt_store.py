@@ -20,7 +20,7 @@ import struct
 import threading
 import time
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 from . import ckpt_rdma, store
@@ -429,30 +429,49 @@ def _fill_memfd_direct(sfd, direct, path, wfd, off, length):
                     got = _pread_exact(sfd, base_ptr + pos, rd_len, off + pos)
                     if got < req_len:
                         raise EOFError(f"unexpected EOF in {path}")
-                    return True
+                    return True, req_len
                 except OSError as exc:
                     if exc.errno not in _DIRECT_FALLBACK_ERRNOS:
                         raise
                 fb_fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
                 try:
+                    st_s, st_fb = os.fstat(sfd), os.fstat(fb_fd)
+                    if (st_fb.st_dev, st_fb.st_ino) != (
+                        st_s.st_dev,
+                        st_s.st_ino,
+                    ) or st_fb.st_size < off + pos + req_len:
+                        raise EOFError(f"unexpected EOF in {path}")
                     got = _pread_exact(fb_fd, base_ptr + pos, req_len, off + pos)
-                    if got < req_len:
+                    if got != req_len:
                         raise EOFError(f"unexpected EOF in {path}")
                     _drop_range_cache(fb_fd, off + pos, req_len)
                 finally:
                     os.close(fb_fd)
-                return False
+                return False, got
             got = _pread_exact(sfd, base_ptr + pos, req_len, off + pos)
-            if got < req_len:
+            if got != req_len:
                 raise EOFError(f"unexpected EOF in {path}")
             _drop_range_cache(sfd, off + pos, req_len)
-            return False
+            return False, got
 
         if len(stripes) > 1:
             pool = _lazy_pool(_FILL_POOL_LOCK, _FILL_POOL_REF, 2, "ckpt_fill", cap=8)
-            all_direct = all(pool.map(_fill_stripe, stripes))
+            futs = []
+            try:
+                for sp in stripes:
+                    futs.append(pool.submit(_fill_stripe, sp))
+            finally:
+                if futs:
+                    wait_futures(futs)
+            results = [f.result() for f in futs]
         else:
-            all_direct = _fill_stripe(stripes[0])
+            results = [_fill_stripe(stripes[0])]
+        all_direct = all(d for d, _w in results)
+        total_written = sum(w for _d, w in results)
+        if total_written != length:
+            raise EOFError(
+                f"short memfd fill in {path}: expected {length}, got {total_written}"
+            )
     finally:
         if c_buf is not None:
             del c_buf
@@ -743,12 +762,8 @@ class MemfdPool:
                     return hit
                 wait_ev = _opt(self._reg_inflight, key)
                 if wait_ev is None:
-                    reg_ev = threading.Event()
-                    self._reg_inflight[key] = reg_ev
                     ent = _opt(self._entries, key)
                     if ent is None or ent[1] <= 0:
-                        self._reg_inflight.pop(key, None)
-                        reg_ev.set()
                         return None
                     rec = _opt(self._rdma_mrs, key)
                     if rec is not None:
@@ -756,9 +771,16 @@ class MemfdPool:
                         pinned, raddr, ln, is_rw = rec, rec[1], rec[2], bool(rec[6])
                         miss = [p for p in uniq if p not in rec[3]]
                     else:
-                        dup_fd, ln = os.dup(ent[0]), int(ent[1])
+                        try:
+                            dup_fd, ln = os.dup(ent[0]), int(ent[1])
+                        except OSError as exc:
+                            logging.warning("RDMA dup fd fail %s: %s", key, exc)
+                            return None
+                    reg_ev = threading.Event()
+                    self._reg_inflight[key] = reg_ev
             if wait_ev is not None:
-                wait_ev.wait()
+                if not wait_ev.wait(timeout=30.0):
+                    return None
                 continue
             try:
                 reg_pool = (
@@ -1057,8 +1079,11 @@ class MemfdPool:
             self._deferred_mrs.clear()
             self._deferred_bytes = 0
             self._mr_by_id.clear()
+            reg_evs = list(self._reg_inflight.values())
+            self._reg_inflight.clear()
             hp, self._hp_ref[0] = self._hp_ref[0], None
             rp, self._rp_ref[0] = self._rp_ref[0], None
+        [ev.set() for ev in reg_evs]
         [_destroy_mr(r) for r in left]
         if hp is not None:
             hp.shutdown(wait=True)

@@ -517,33 +517,50 @@ class CkptDatabase(BaseDatabase):
                 if filtered_files:
                     candidate_files = filtered_files
             files = sorted(f.file_name for f in candidate_files)
-            if files and all(
-                f.endswith(".safetensors") and stat_file_identity(f) is not None
-                for f in files
+            all_files = sorted(f.file_name for f in self.pretrain_file_list)
+            if (
+                files
+                and all_files
+                and all(f.endswith(".safetensors") for f in all_files)
             ):
-                all_files = sorted(f.file_name for f in self.pretrain_file_list)
-                model_total_bytes = sum(
-                    ident[2]
-                    for ident in (stat_file_identity(p) for p in all_files)
-                    if ident is not None
-                )
-                self._shard_reader.set_model_total_bytes(model_total_bytes)
-                rank, world_size = 0, 1
+                idents = [stat_file_identity(p) for p in all_files]
+                local_ok = all(ident is not None for ident in idents)
+                rank, world_size, pg = 0, 1, None
                 if torch.distributed.is_initialized():
                     world_size = torch.distributed.get_world_size()
+                    pg = torch.distributed.group.WORLD
+                    rank = torch.distributed.get_rank()
+                bypass = False
+                model_total_bytes = 0
+                if local_ok:
+                    model_total_bytes = sum(ident[2] for ident in idents)
+                    self._shard_reader.set_model_total_bytes(model_total_bytes)
+                    if world_size > 1:
+                        bypass = bool(
+                            self._shard_reader.should_bypass_oversized_cold(
+                                all_files, model_total_bytes
+                            )
+                        )
+                if world_size > 1 and pg is not None:
+                    ar_dev = (
+                        torch.device("cuda", torch.cuda.current_device())
+                        if torch.distributed.get_backend(pg) == "nccl"
+                        and torch.cuda.is_available()
+                        else torch.device("cpu")
+                    )
+                    flag = torch.tensor(
+                        [1 if (not local_ok or bypass) else 0],
+                        dtype=torch.uint8,
+                        device=ar_dev,
+                    )
+                    torch.distributed.all_reduce(
+                        flag, op=torch.distributed.ReduceOp.MAX, group=pg
+                    )
+                    bypass = bool(flag.item())
+                if local_ok and not bypass:
                     if world_size > 1 and len(files) > 1:
-                        rank = torch.distributed.get_rank()
                         start = (rank * len(files)) // world_size
                         files = files[start:] + files[:start]
-                if world_size > 1 and self._shard_reader.should_bypass_oversized_cold(
-                    all_files, model_total_bytes
-                ):
-                    logging.info(
-                        "ckpt_cache bypass oversized cold model (%.2fGiB, world_size=%d); delegating to fastsafetensors",
-                        model_total_bytes / (1 << 30),
-                        world_size,
-                    )
-                else:
                     logging.info(
                         "ckpt_cache fastsafetensors plan: files=%d/%d rank=%d/%d start_shard=%s",
                         len(files),
@@ -557,6 +574,12 @@ class CkptDatabase(BaseDatabase):
                         dev = f"cuda:{torch.cuda.current_device() if torch.cuda.is_available() else 0}"
                     return self._shard_reader.iter_safetensors(
                         files, dev, local_copyout_filter, stacked_key_config
+                    )
+                if local_ok and bypass:
+                    logging.info(
+                        "ckpt_cache bypass oversized cold model (%.2fGiB, world_size=%d); delegating to fastsafetensors",
+                        model_total_bytes / (1 << 30),
+                        world_size,
                     )
 
         if os.environ.get("FASTSAFETENSORS_NOGDS", "0") == "1":

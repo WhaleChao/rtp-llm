@@ -1,6 +1,7 @@
 """Reader tests: dtypes, slices, MoE, invalidation, fail-open & 4-node E2E."""
 
-import base64, errno, json, os, socket, struct, threading, types, unittest
+import base64, errno, json, os, socket, struct, threading, time, types, unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 import safetensors.torch, torch
 from rtp_llm.resident_weights import ckpt_rdma, ckpt_reader as cr, ckpt_store as cs
@@ -812,6 +813,113 @@ class CkptCacheReaderTest(tu.CkptTestBase):
             self.assertTrue(rdr2.should_bypass_oversized_cold(files40))
         self.assertLessEqual(probes[0], 16)
         rdr2.close_all()
+
+    def test_multispan_pread_fallback_and_distributed_bypass_consensus(self):
+        # 1. Multi-span _pread_span_parallel completes ALL spans even when span 0 falls back.
+        span_len = 8 << 20
+        mp = self.wb("multispan.bin", (b"X" * (4 << 20)) + (b"Y" * (4 << 20)))
+        raw = torch.empty(span_len + 4096, dtype=torch.uint8)
+        aligned_ptr = ((raw.data_ptr() + 4095) // 4096) * 4096
+        view_off = aligned_ptr - raw.data_ptr()
+        dst_view = raw[view_off : view_off + span_len]
+        real_pread = cr._pread_exact
+        einv0 = [0]
+
+        def einval_span0(fd, ptr, ln, offset):
+            if offset == 0 and einv0[0] == 0:
+                einv0[0] = 1
+                raise OSError(errno.EINVAL, "simulated span 0 EINVAL")
+            if offset == (4 << 20):
+                time.sleep(0.03)
+            return real_pread(fd, ptr, ln, offset)
+
+        fd = os.open(mp, os.O_RDONLY)
+        pool = ThreadPoolExecutor(2, thread_name_prefix="test_fb_io")
+        try:
+            with patch.object(cr, "_pread_exact", side_effect=einval_span0):
+                lead, used_direct = cr._pread_span_parallel(
+                    pool, fd, True, mp, aligned_ptr, 0, span_len, workers=2
+                )
+        finally:
+            pool.shutdown(wait=True)
+            os.close(fd)
+        self.assertEqual(lead, 0)
+        self.assertFalse(used_direct)
+        self.assertEqual(einv0[0], 1)
+        self.assertTrue(
+            torch.equal(
+                dst_view[: 4 << 20], torch.full((4 << 20,), ord("X"), dtype=torch.uint8)
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                dst_view[4 << 20 :], torch.full((4 << 20,), ord("Y"), dtype=torch.uint8)
+            )
+        )
+
+        # 2. iter_safetensors closes _fb_io executor before mmap buffer without BufferError.
+        p_fb = self.wb("fb_clean.safetensors", b"")
+        t_fb = torch.arange(32, dtype=torch.float32)
+        safetensors.torch.save_file({"w": t_fb}, p_fb)
+        cli_fb = cs.CkptCacheClient(tu.unique_socket("fb_clean"), 1.0, False)
+        rdr_fb = CachedShardSource(cli_fb)
+        try:
+            with patch.object(
+                cli_fb, "cluster_capacity", return_value=(0, 0, 0, 0)
+            ), patch.object(cli_fb, "lookup_shard", return_value=None), patch.object(
+                cr, "_FB_PREAD_THRESHOLD", 0
+            ):
+                got_fb = dict(rdr_fb.iter_safetensors([p_fb], "cpu"))
+            self.assertTrue(torch.equal(got_fb["w"], t_fb))
+        finally:
+            rdr_fb.close_all()
+
+        # 3. Distributed bypass consensus uses all_reduce(MAX) when peer rank votes bypass.
+        p0 = self.wb("cons_0.safetensors", b"")
+        p1 = self.wb("cons_1.safetensors", b"")
+        safetensors.torch.save_file({"t0": torch.zeros(4)}, p0)
+        safetensors.torch.save_file({"t1": torch.ones(4)}, p1)
+        cli_c = cs.CkptCacheClient(tu.unique_socket("cons"), 1.0, False)
+        rdr_c = CachedShardSource(cli_c)
+        db = CkptDatabase(None, shard_reader=rdr_c)
+        db.pretrain_file_list = [
+            cfi.CkptFileInfo(file_name=p0, tensor_names=["t0"]),
+            cfi.CkptFileInfo(file_name=p1, tensor_names=["t1"]),
+        ]
+        seen_ops = []
+
+        def fake_all_reduce(tensor, op=None, group=None):
+            del group
+            seen_ops.append((op, int(tensor.item())))
+            tensor.fill_(1)
+
+        try:
+            with patch.dict(os.environ, {"FASTSAFETENSORS_NOGDS": "1"}), patch.object(
+                rdr_c, "should_bypass_oversized_cold", return_value=False
+            ), patch.object(
+                rdr_c,
+                "iter_safetensors",
+                side_effect=AssertionError("must bypass when peer votes bypass"),
+            ), patch.object(
+                db, "_legacy_fastsafetensors_weights_iterator", return_value=iter([])
+            ) as leg, patch.object(
+                torch.distributed, "is_initialized", return_value=True
+            ), patch.object(
+                torch.distributed, "get_world_size", return_value=2
+            ), patch.object(
+                torch.distributed, "get_rank", return_value=0
+            ), patch.object(
+                torch.distributed, "group", types.SimpleNamespace(WORLD=object())
+            ), patch.object(
+                torch.distributed, "get_backend", return_value="gloo"
+            ), patch.object(
+                torch.distributed, "all_reduce", side_effect=fake_all_reduce
+            ):
+                list(db.fastsafetensors_weights_iterator("cpu", False))
+                leg.assert_called_once()
+            self.assertEqual(seen_ops, [(torch.distributed.ReduceOp.MAX, 0)])
+        finally:
+            rdr_c.close_all()
 
 
 if __name__ == "__main__":
