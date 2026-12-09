@@ -101,6 +101,7 @@ class CkptDatabase(BaseDatabase):
             if not self._owns_shard_reader
             else create_shard_reader(ckpt_cache_config)
         )
+        self._all_pretrain_file_list: List[CkptFileInfo] = []
 
         if path is None:
             return
@@ -118,6 +119,7 @@ class CkptDatabase(BaseDatabase):
             raise Exception(f"CkptDatabase needs directory contains checkpoint files")
 
         hf_index = self.load_hf_meta(path)
+        self._all_pretrain_file_list = list(self.pretrain_file_list)
         self._recycle_handles = self._recycle_handles and self.is_safetensor
 
         self.load_ptuning_meta(ptuning_path)
@@ -241,6 +243,8 @@ class CkptDatabase(BaseDatabase):
             )
             return
 
+        if not self._all_pretrain_file_list:
+            self._all_pretrain_file_list = list(self.pretrain_file_list)
         self.pretrain_file_list = filtered_file_list
         # Keep _tensor_index complete. pretrain_file_list limits the shards fed
         # to the bulk AutoLoader, while late-bound/misc weights may still use
@@ -406,7 +410,7 @@ class CkptDatabase(BaseDatabase):
                 pg = SingleGroup()
 
             hf_weights_files = sorted(
-                [file.file_name for file in self.pretrain_file_list]
+                [file.file_name for file in self._fastsafetensors_pretrain_files(pg)]
             )
             if device == "cuda":
                 device = f"cuda:{pg.rank()}"
@@ -457,13 +461,22 @@ class CkptDatabase(BaseDatabase):
 
         return iterator(device, use_tqdm_on_load)
 
+    def _fastsafetensors_pretrain_files(self, pg) -> List[CkptFileInfo]:
+        if (
+            self._all_pretrain_file_list
+            and torch.distributed.is_initialized()
+            and pg.size() > 1
+        ):
+            return self._all_pretrain_file_list
+        return self.pretrain_file_list
+
     def _fastsafetensors_read_filter(self, local_filter, stacked_key_config, pg):
         if local_filter is None:
             return None
         names = sorted(
             {
                 name
-                for shard in self.pretrain_file_list
+                for shard in self._fastsafetensors_pretrain_files(pg)
                 for name in shard.get_tensor_names()
             }
         )
@@ -604,8 +617,22 @@ class CkptDatabase(BaseDatabase):
             else:
                 pg = SingleGroup()
 
+            pretrain_files = self._fastsafetensors_pretrain_files(pg)
+            tensor_filter = self._fastsafetensors_read_filter(
+                local_copyout_filter, stacked_key_config, pg
+            )
+            if tensor_filter is not None:
+                filtered_files = [
+                    file.file_name
+                    for file in pretrain_files
+                    if any(tensor_filter(name) for name in file.get_tensor_names())
+                ]
+            else:
+                filtered_files = []
             hf_weights_files = sorted(
-                [file.file_name for file in self.pretrain_file_list]
+                filtered_files
+                if filtered_files
+                else [file.file_name for file in pretrain_files]
             )
             if device == "cuda":
                 device = f"cuda:{pg.rank()}"
