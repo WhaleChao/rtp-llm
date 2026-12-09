@@ -88,4 +88,31 @@ def community_smoke_suites():
     )
     _suite("smoke_community_ernie55", [":ernie55_flash_dp4_ep4_mtp_sm103", ":ernie55_flash_preview_dp4_ep4_dspark_sm103"])
 
-    _suite("smoke_community", [":smoke_community_ernie55"])
+    # Hy4-Flash (DP4+EP4 + DFly + VL)
+    smoke_test(
+        name = "hy4flash_dp4_ep4_dfly_sm103",
+        task_info = "data/model/hy4flash/q_r_hy4flash_dp4_ep4_dfly_sm103.json",
+        smoke_args = (
+            "--tp_size 1 --dp_size 4 --ep_size 4 --world_size 4 --act_type BF16 "
+            + "--use_all_gather 1 --use_deepep_moe 0 --use_deepep_low_latency 0 "
+            + "--seq_size_per_block 128 --max_seq_len 16384 --max_context_batch_size 4 "
+            + "--concurrency_limit 8 --frontend_server_count 1 "
+            + "--reuse_cache 1 --enable_device_cache 1 --enable_memory_cache 0 --enable_remote_cache 0 "
+            + "--load_method fastsafetensors --reserver_runtime_mem_mb 24576 "
+            + "--kv_cache_mem_mb 16384 --enable_cuda_graph 1 --decode_capture_config 1,2,4 --warm_up 0 "
+            + "--startup_health_check_timeout 3600 "
+            + "--sp_type dspark --sp_model_type hy_v4_flash_dfly "
+            + "--sp_checkpoint_path "
+            + _HY4_FLASH_CKPT
+            + " --sp_act_type BF16 --gen_num_per_cycle 5"
+        ),
+        envs = _COMMON_ENVS,
+        test_envs = _test_envs(5400),
+        data = _HY4_MEDIA,
+        sleep_time_qr = 0,
+        gpu_type = ["SM103_CU13"],
+        tags = ["community", "hy4flash_cuda13", "model_contract", "dp_contract", "mm_contract", "graph_contract"],
+    )
+    _suite("smoke_community_hy4flash", [":hy4flash_dp4_ep4_dfly_sm103"])
+
+    _suite("smoke_community", [":smoke_community_ernie55", ":smoke_community_hy4flash"])

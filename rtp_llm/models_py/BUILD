@@ -406,6 +406,7 @@ py_library(
         "model_desc/*.py",
         "model_desc/cuda_graph/*.py",
         "model_desc/ernie55/*.py",
+        "model_desc/hy4flash/*.py",
         "model_desc/qwen4_exp_runtime/*.py",
         "speculative/*.py",
     ]) + select({

@@ -215,6 +215,31 @@ def _register_builtin_lazy_models() -> None:
         "deepseek_v4_dspark", "rtp_llm.models.deepseek_v4", ["DSparkDraftModel"]
     )
     register_lazy_model(
+        "hy_v4_flash",
+        "rtp_llm.models.hy4flash",
+        ["HYV4FlashForConditionalGeneration"],
+    )
+    register_lazy_model(
+        "hy_v4_vl",
+        "rtp_llm.models.hy4flash",
+        ["HYV4VLForConditionalGeneration"],
+    )
+    register_lazy_model(
+        "hy_v4",
+        "rtp_llm.models.hy4flash",
+        ["HYV4ForCausalLM"],
+    )
+    register_lazy_model(
+        "hy_v4_dfly",
+        "rtp_llm.models.hy4flash",
+        ["HYV4ForCausalLMDFly"],
+    )
+    register_lazy_model(
+        "hy_v4_flash_dfly",
+        "rtp_llm.models.hy4flash",
+        ["HYV4DFlyForCausalLM"],
+    )
+    register_lazy_model(
         "ernie5_5", "rtp_llm.models.ernie55", ["Ernie5_5_MoeForCausalLM"]
     )
     register_lazy_model("ernie5_5_moe", "rtp_llm.models.ernie55")

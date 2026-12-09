@@ -226,6 +226,8 @@ cc_library(
             ":cp_row_gather_op",
             ":ernie55_moe_op",
             ":ernie55_vha_op",
+            "//rtp_llm/models_py/bindings/cuda/kernels:hy4_ihc_decode",
+            "//rtp_llm/models_py/bindings/cuda/kernels:hy4_indexer_kernels",
             "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3",
             "//rtp_llm/models_py/bindings/cuda/kernels:dsv41_grouped_score_bounds",
             "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3_tie_break",

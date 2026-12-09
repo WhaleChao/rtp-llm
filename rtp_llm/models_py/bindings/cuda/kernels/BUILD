@@ -615,3 +615,48 @@ cc_library(
     # Match legacy BF16 quantization, preserving finite subnormal inputs.
     copts = cuda_copts() + ["-nvcc_options=ftz=false"],
 )
+
+hy4_cuda_copts = [
+    "-DRTP_HY4_CUDA_ENABLED",
+    "-O3",
+    "-U__CUDA_NO_HALF_OPERATORS__",
+    "-U__CUDA_NO_HALF_CONVERSIONS__",
+    "-U__CUDA_NO_HALF2_OPERATORS__",
+    "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+    "-nvcc_options=expt-relaxed-constexpr",
+    "-nvcc_options=expt-extended-lambda",
+    "--cuda-include-ptx=sm_100a", "--cuda-gpu-arch=sm_100a",
+    "--cuda-include-ptx=sm_103a", "--cuda-gpu-arch=sm_103a",
+]
+
+cc_library(
+    name = "hy4_ihc_decode",
+    srcs = ["hy4_ihc_decode.cu"],
+    hdrs = ["hy4_ihc_decode.h"],
+    copts = copts() + cuda_default_copts_without_arch() + select({
+        "@//:using_cuda13_x86": hy4_cuda_copts,
+        "@//:using_cuda13_arm": hy4_cuda_copts,
+        "//conditions:default": [],
+    }),
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "hy4_indexer_kernels",
+    srcs = ["hy4_indexer_kernels.cu"],
+    hdrs = ["hy4_indexer_kernels.h"],
+    copts = copts() + cuda_default_copts_without_arch() + select({
+        "@//:using_cuda13_x86": hy4_cuda_copts,
+        "@//:using_cuda13_arm": hy4_cuda_copts,
+        "//conditions:default": [],
+    }),
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    visibility = ["//visibility:public"],
+)

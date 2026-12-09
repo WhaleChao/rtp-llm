@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 
 QWEN4_FP8_NVFP4_RECIPE = "qwen4_fp8_nvfp4"
+HY4_NVFP4_FP8_RECIPE = "hy4_nvfp4_fp8"
 
 
 def _parse_block_structure(
@@ -989,10 +990,19 @@ class ModelOptFp4Config(QuantizationConfig):
         self.dense_storage = kwargs.get("dense_storage", "fp8")
         self.mtp_dense_storage = kwargs.get("mtp_dense_storage", "inherit")
         qwen4_recipe = self.model_recipe == QWEN4_FP8_NVFP4_RECIPE
-        if self.model_recipe is not None and not qwen4_recipe:
+        hy4_recipe = self.model_recipe == HY4_NVFP4_FP8_RECIPE
+        if self.model_recipe is not None and not (qwen4_recipe or hy4_recipe):
             raise ValueError(f"Unsupported modelopt_fp4 recipe: {self.model_recipe}")
         if qwen4_recipe:
             self.supported_model_types = ("qwen4_exp", "qwen4_exp_mtp")
+        elif hy4_recipe:
+            self.supported_model_types = (
+                "hy_v4_flash",
+                "hy_v4_flash_dfly",
+                "hy_v4",
+                "hy_v4_vl",
+                "hy_v4_dfly",
+            )
         else:
             self.supported_model_types = None
         self.mixed_attention = kwargs.get("mixed_attention", False)
@@ -1013,6 +1023,9 @@ class ModelOptFp4Config(QuantizationConfig):
             if key in kwargs and kwargs[key] is not None:
                 raw_kv_cache_quant = kwargs[key]
                 break
+        else:
+            if hy4_recipe and not any(key in kwargs for key in kv_keys):
+                raw_kv_cache_quant = "NVFP4"
         kv_norm = "" if raw_kv_cache_quant is None else str(raw_kv_cache_quant)
         kv_norm = kv_norm.strip().upper()
         self.kv_cache_quant_algo = None if kv_norm in ("", "NONE") else kv_norm
@@ -1020,6 +1033,8 @@ class ModelOptFp4Config(QuantizationConfig):
             None if self.kv_cache_quant_algo is None else kv_norm.lower()
         )
         hybrid_attn_quant_method = kwargs.get("hybrid_attn_quant_method", None)
+        if hybrid_attn_quant_method is None and hy4_recipe:
+            hybrid_attn_quant_method = "FP8_PER_BLOCK"
         if hybrid_attn_quant_method is not None:
             method_norm = str(hybrid_attn_quant_method).upper()
             if method_norm not in self.SUPPORTED_HYBRID_ATTN_METHODS:
@@ -1281,6 +1296,15 @@ DEFAULT_QWEN4_FP8_NVFP4_QUANT_CONFIG = ModelOptFp4Config(
 )
 
 # Hy4-Flash mixed precision: NVFP4 routed MoE + FP8 W8A8 block-128 attention/dense/shared + NVFP4 KV.
+DEFAULT_HY4_NVFP4_FP8_QUANT_CONFIG = ModelOptFp4Config(
+    bits=4,
+    group_size=16,
+    is_quanted=False,
+    hybrid_attn_quant_method="FP8_PER_BLOCK",
+    model_recipe=HY4_NVFP4_FP8_RECIPE,
+    kv_cache_quant_algo="NVFP4",
+)
+
 preset_quant_config = {
     "INT8": DEFAULT_WEIGHT_ONLY_INT8_PER_CHANNEL_QUANT_CONFIG,
     "FP8": DEFAULT_FP8_PER_TENSOR_QUANT_CONFIG,
@@ -1292,6 +1316,8 @@ preset_quant_config = {
     "MODELOPT_FP4": DEFAULT_MODELOPT_FP4_QUANT_CONFIG,
     "MODELOPT_NVFP4": DEFAULT_MODELOPT_FP4_HYBRID_FP8_PER_BLOCK_QUANT_CONFIG,
     "QWEN4_FP8_NVFP4": DEFAULT_QWEN4_FP8_NVFP4_QUANT_CONFIG,
+    "HY4_NVFP4_FP8": DEFAULT_HY4_NVFP4_FP8_QUANT_CONFIG,
+    "HY4_NVFP4": DEFAULT_HY4_NVFP4_FP8_QUANT_CONFIG,
     "MODELOPT_FP4_HYBRID_FP8_PER_BLOCK": (
         DEFAULT_MODELOPT_FP4_HYBRID_FP8_PER_BLOCK_QUANT_CONFIG
     ),

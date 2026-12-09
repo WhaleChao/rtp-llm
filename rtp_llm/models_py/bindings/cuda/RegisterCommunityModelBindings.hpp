@@ -7,6 +7,8 @@
 #include "rtp_llm/models_py/bindings/cuda/cp_row_gather_op.h"
 #include "rtp_llm/models_py/bindings/cuda/ernie55_moe_op.h"
 #include "rtp_llm/models_py/bindings/cuda/ernie55_vha_op.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/hy4_ihc_decode.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/hy4_indexer_kernels.h"
 #endif
 
 namespace torch_ext {
@@ -151,6 +153,45 @@ inline void registerCommunityModelBindings(py::module& rtp_ops_m) {
                   py::arg("batch_size"), py::arg("max_rows"), py::arg("swa_tpb"), py::arg("swa_eb"),
                   py::arg("swa_blk_stride_bf16"), py::arg("hca_tpb"), py::arg("hca_eb"), py::arg("hca_blk_stride_bf16"),
                   py::arg("h_win_cap"), py::arg("h_req_kv_stride"), py::arg("has_comp"), py::arg("is_fixed_stride"));
+    rtp_ops_m.def("hy4_ihc_cuda_available",
+                  &torch_ext::hy4_ihc_cuda_available,
+                  "Whether SM100/SM103 Hy4 iHC fused CUDA kernels are available on target device",
+                  py::arg("device_id") = -1);
+    rtp_ops_m.def("hy4_ihc_combine_pre_mix_rmsnorm",
+                  &torch_ext::hy4_ihc_combine_pre_mix_rmsnorm,
+                  "Fused SM100+ Hy4 iHC post-norm/combine + pre-mix + RMSNorm + optional UE8M0",
+                  py::arg("op_mode"), py::arg("aux"), py::arg("res"), py::arg("post_prev"), py::arg("post_w_opt"),
+                  py::arg("post_eps"), py::arg("fn"), py::arg("scale"), py::arg("base"), py::arg("gamma"),
+                  py::arg("post_out"), py::arg("hidden_out"), py::arg("q_fp8_opt"), py::arg("q_s_opt"),
+                  py::arg("aligned_m"), py::arg("magnitude"), py::arg("norm_eps"), py::arg("hc_eps"),
+                  py::arg("rms_eps"), py::arg("out_rows"), py::arg("algo_mode") = 0);
+    rtp_ops_m.def("hy4_indexer_cuda_available",
+                  &torch_ext::hy4_indexer_cuda_available,
+                  "Whether SM100/SM103 Hy4 indexer CUDA/TMA kernels are available on target device",
+                  py::arg("device_id") = -1);
+    rtp_ops_m.def("hy4_indexer_cache_update",
+                  &torch_ext::hy4_indexer_cache_update,
+                  "CUDA-Graph-safe incremental paged group-key cache scan and dirty-block pooler",
+                  py::arg("src_flat"), py::arg("table"), py::arg("query_group_index"), py::arg("write_starts_opt"),
+                  py::arg("gk_buf"), py::arg("block_tags"), py::arg("pending_need"), py::arg("dirty_list"),
+                  py::arg("dirty_meta"), py::arg("wvu_f16"), py::arg("wgu_f16"), py::arg("ape"), py::arg("key_norm"),
+                  py::arg("pos_opt"), py::arg("rope_inv_opt"), py::arg("rope_plane_opt"), py::arg("scale_g"),
+                  py::arg("eps_v"), py::arg("seq"), py::arg("row_stride"), py::arg("n_blocks"), py::arg("n_groups"),
+                  py::arg("weight_sig"), py::arg("force_repool_all") = false);
+    rtp_ops_m.def("hy4_pool_groups_rope_cuda",
+                  &torch_ext::hy4_pool_groups_rope_cuda,
+                  "Persistent SM100+ Tensor-Core Hy4 group pooler + M-RoPE",
+                  py::arg("src"), py::arg("table_opt"), py::arg("wvu_f16"), py::arg("wgu_f16"), py::arg("ape"),
+                  py::arg("key_norm"), py::arg("g_cos_opt"), py::arg("g_sin_opt"), py::arg("out"), py::arg("scale_g"),
+                  py::arg("eps_v"), py::arg("B"), py::arg("n_groups"), py::arg("k_stride"), py::arg("seq"),
+                  py::arg("row_stride"), py::arg("n_blocks"));
+    rtp_ops_m.def("hy4_tma_mqa_logits_cuda",
+                  &torch_ext::hy4_tma_mqa_logits_cuda,
+                  "Direct-paged & contiguous SM100+ TMA MQA logits kernel",
+                  py::arg("query"), py::arg("keys_buf"), py::arg("table_opt"), py::arg("weights"), py::arg("row_lens"),
+                  py::arg("q_cos_opt"), py::arg("q_sin_opt"), py::arg("out"), py::arg("head_scale"), py::arg("B"),
+                  py::arg("S"), py::arg("n_groups"), py::arg("seq"), py::arg("skip_oob_fill"),
+                  py::arg("algo_mode") = 0);
 #endif  // !USE_PPU
 }
 

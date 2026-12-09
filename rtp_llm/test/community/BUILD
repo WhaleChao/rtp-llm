@@ -7,6 +7,8 @@ package(default_visibility = ["//visibility:public"])
 _MOD_DEPS = ["//rtp_llm/models_py:modules", "//rtp_llm:testlib"]
 _ERNIE_MOD_DEPS = [":ernie55_test_helpers"] + _MOD_DEPS
 _ERNIE_MODEL_DEPS = _ERNIE_MOD_DEPS + ["//rtp_llm:models", "//rtp_llm/models_py:models"]
+_HY4_MOD_DEPS = [":hy4flash_test_helpers"] + _MOD_DEPS
+_HY4_MODEL_DEPS = _HY4_MOD_DEPS + ["//rtp_llm:config", "//rtp_llm/models_py:models"]
 
 py_library(
     name = "community_pkg",
@@ -166,8 +168,144 @@ test_suite(
     ],
 )
 
+# ----------------------------------------------------------------------------
+# Hy4-Flash & Hy4-FP8 (with DFly & Engram)
+# ----------------------------------------------------------------------------
+
+py_library(
+    name = "hy4flash_test_helpers",
+    srcs = ["hy4flash/__init__.py", "hy4flash/hy4flash_test_helpers.py"],
+    testonly = True,
+    deps = [":community_pkg", "//rtp_llm/models_py:modules", "//rtp_llm:torch"],
+)
+
+community_py_test(
+    name = "hy4flash_config_weight_test",
+    srcs = ["hy4flash/hy4flash_config_weight_test.py"],
+    deps = [":hy4flash_test_helpers", "//rtp_llm:testlib"],
+)
+community_py_test(
+    name = "hy4flash_mm_test",
+    srcs = ["hy4flash/hy4flash_mm_test.py"],
+    deps = ["//rtp_llm:multimodal", "//rtp_llm:testlib"],
+)
+community_py_test(
+    name = "hy4flash_mm_vit_sep_test",
+    srcs = ["hy4flash/hy4flash_mm_vit_sep_test.py"],
+    env = {"GPU_COUNT": "1"},
+    deps = ["//rtp_llm:multimodal", "//rtp_llm:testlib"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
+    tags = ["manual", "SM103_CU13"],
+)
+community_py_test(
+    name = "hy4flash_modules_oracle_test",
+    srcs = ["hy4flash/hy4flash_modules_oracle_test.py"],
+    deps = _HY4_MOD_DEPS,
+)
+community_py_test(
+    name = "hy4flash_dfly_test",
+    srcs = ["hy4flash/hy4flash_dfly_test.py"],
+    deps = _HY4_MOD_DEPS,
+)
+community_py_test(
+    name = "hy4flash_renderer_test",
+    srcs = ["hy4flash/hy4flash_renderer_test.py"],
+    env = {"GPU_COUNT": "0"},
+    deps = ["//rtp_llm:testlib"],
+)
+community_py_test(
+    name = "hy4flash_model_desc_test",
+    runner = "sm100",
+    srcs = ["hy4flash/hy4flash_model_desc_test.py"],
+    deps = _HY4_MOD_DEPS + ["//rtp_llm/models_py:models"],
+)
+community_py_test(
+    name = "hy4flash_paged_test",
+    runner = "sm100",
+    srcs = ["hy4flash/hy4flash_paged_test.py"],
+    deps = _HY4_MODEL_DEPS,
+)
+community_py_test(
+    name = "hy4flash_flash_mla_test",
+    runner = "sm100",
+    srcs = ["hy4flash/hy4flash_flash_mla_test.py"],
+    deps = _HY4_MOD_DEPS,
+)
+community_py_test(
+    name = "hy4flash_ihc_kernels_test",
+    runner = "sm100",
+    srcs = ["hy4flash/hy4flash_ihc_kernels_test.py"],
+    deps = _HY4_MOD_DEPS,
+)
+community_py_test(
+    name = "hy4flash_attn_kernels_test",
+    runner = "sm100",
+    srcs = ["hy4flash/hy4flash_attn_kernels_test.py"],
+    deps = _HY4_MOD_DEPS + ["//rtp_llm:config"],
+)
+community_py_test(
+    name = "hy4flash_indexer_kernels_test",
+    runner = "sm100",
+    srcs = ["hy4flash/hy4flash_indexer_kernels_test.py"],
+    deps = _HY4_MOD_DEPS + ["//rtp_llm:config"],
+)
+community_py_test(
+    name = "hy4flash_moe_kernels_test",
+    runner = "sm100",
+    srcs = ["hy4flash/hy4flash_moe_kernels_test.py"],
+    deps = _HY4_MOD_DEPS + ["//rtp_llm:config"],
+)
+community_py_test(
+    name = "hy4flash_engram_uva_test",
+    runner = "sm100",
+    srcs = ["hy4flash/hy4flash_engram_uva_test.py"],
+    deps = _HY4_MOD_DEPS,
+)
+community_py_test(
+    name = "hy4flash_dfly_kernels_test",
+    runner = "sm100",
+    srcs = ["hy4flash/hy4flash_dfly_kernels_test.py"],
+    deps = _HY4_MOD_DEPS,
+)
+community_py_test(
+    name = "hy4flash_1m_chunked_prefill_test",
+    runner = "sm100",
+    srcs = ["hy4flash/hy4flash_1m_chunked_prefill_test.py"],
+    deps = _HY4_MODEL_DEPS,
+)
+community_py_test(
+    name = "hy4flash_nvfp4_test",
+    runner = "sm100",
+    timeout = "moderate",
+    srcs = ["hy4flash/hy4flash_nvfp4_test.py"],
+    deps = _HY4_MODEL_DEPS,
+)
+
+test_suite(
+    name = "hy4flash_ut_suite",
+    tags = ["manual", "community"],
+    tests = [
+        ":hy4flash_1m_chunked_prefill_test_x86",
+        ":hy4flash_attn_kernels_test_x86",
+        ":hy4flash_config_weight_test",
+        ":hy4flash_dfly_kernels_test_x86",
+        ":hy4flash_dfly_test",
+        ":hy4flash_engram_uva_test_x86",
+        ":hy4flash_flash_mla_test_x86",
+        ":hy4flash_ihc_kernels_test_x86",
+        ":hy4flash_indexer_kernels_test_x86",
+        ":hy4flash_mm_test",
+        ":hy4flash_model_desc_test_x86",
+        ":hy4flash_modules_oracle_test",
+        ":hy4flash_moe_kernels_test_x86",
+        ":hy4flash_nvfp4_test_x86",
+        ":hy4flash_paged_test_x86",
+        ":hy4flash_renderer_test",
+    ],
+)
+
 test_suite(
     name = "community_ut_suite",
     tags = ["manual", "community"],
-    tests = [":ernie55_ut_suite"],
+    tests = [":ernie55_ut_suite", ":hy4flash_ut_suite"],
 )
