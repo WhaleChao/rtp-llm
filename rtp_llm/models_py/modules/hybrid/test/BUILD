@@ -1,4 +1,4 @@
-load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test", "models_py_test")
 load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
 
 test_envs = {}
@@ -203,47 +203,17 @@ py_test (
     exec_properties = {"gpu": "H20_CU13"},
 )
 
-py_test(
-    name = "gated_residual_test",
-    srcs = ["gated_residual_test.py"],
-    deps = ["//rtp_llm:testlib", ":residual_fixtures"],
-    tags = ["RTX_5000_PRO_CU13"],
-    exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
-)
-
-py_test(
-    name = "residual_pending_test",
-    srcs = ["residual_pending_test.py"],
-    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py/modules/hybrid/test:residual_fixtures"],
-    env = {"GPU_COUNT": "1"},
-    tags = ["RTX_5000_PRO_CU13"],
-    exec_properties = {"gpu": "RTX_5000_PRO_CU13", "gpu_count": "1"},
-)
-
-models_py_test(
-    name = "residual_up_mix_test",
-    src = "residual_up_mix_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = [":residual_fixtures"],
-)
-
-models_py_test(
-    name = "residual_norm_fp8_test",
-    src = "residual_norm_fp8_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = [":residual_fixtures"],
-)
-
-models_py_test(
-    name = "residual_prefill_up_mix_test",
-    src = "residual_prefill_up_mix_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = [":residual_fixtures"],
-)
-
-models_py_test(
-    name = "residual_prefill_inject_norm_test",
-    src = "residual_prefill_inject_norm_test.py",
+models_py_merged_test(
+    name = "hybrid_residual_sm120_test",
+    srcs = [
+        "gated_residual_test.py",
+        "residual_pending_test.py",
+        "residual_up_mix_test.py",
+        "residual_norm_fp8_test.py",
+        "residual_prefill_up_mix_test.py",
+        "residual_prefill_inject_norm_test.py",
+        "residual_splitk_inject_test.py",
+    ],
     gpu = "RTX_5000_PRO_CU13",
     deps = [":residual_fixtures"],
 )
@@ -251,14 +221,7 @@ models_py_test(
 models_py_test(
     name = "residual_inject_projection_test",
     src = "residual_inject_projection_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = [":residual_fixtures"],
-)
-
-models_py_test(
-    name = "residual_splitk_inject_test",
-    src = "residual_splitk_inject_test.py",
-    gpu = "RTX_5000_PRO_CU13",
+    gpu = "L20_CU13",
     deps = [":residual_fixtures"],
 )
 

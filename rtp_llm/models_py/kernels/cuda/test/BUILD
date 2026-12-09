@@ -1,4 +1,4 @@
-load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test", "models_py_test")
 
 load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
 
@@ -6,67 +6,29 @@ py_test_deps = [
     "//rtp_llm/models_py/standalone:py_standalone_testlib",
 ]
 
-py_test (
-    name = "per_token_group_quant_8bit_test",
-    srcs = ["per_token_group_quant_8bit_test.py"],
-    deps = py_test_deps,
-    # Not sm90-bound: the op under test has an sm86 cubin, but the in-test Triton
-    # reference stores fp8e4nv, which Triton only allows at capability >= 89.
-    # A10 (sm86) would hard-fail, so this runs on L20 (sm89) instead of H20.
-    tags = [
-        "L20_CU13",
-        "open_skip",
+models_py_merged_test(
+    name = "kernels_cuda_quant_l20_test",
+    srcs = [
+        "per_token_group_quant_8bit_test.py",
+        "per_tensor_scaled_fp8_quant_test.py",
+        "per_token_scaled_fp8_quant_test.py",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
+    # Not sm90-bound: the ops use Triton fp8e4nv / CUDA13 AOT sm89, so run on L20 instead of H20.
+    gpu = "L20_CU13",
+    tags = ["open_skip"],
+    testlib = "//rtp_llm/models_py/standalone:py_standalone_testlib",
 )
 
-py_test (
-    name = "cutlass_fp8_grouped_gemm_test",
-    srcs = ["cutlass_fp8_grouped_gemm_test.py"],
-    deps = py_test_deps,
-    tags = [
-        "H20_CU13",
-        "open_skip",
+models_py_merged_test(
+    name = "kernels_cuda_h20_test",
+    srcs = [
+        "cutlass_fp8_grouped_gemm_test.py",
+        "cutlass_w4a8_group_gemm_test.py",
+        "pack_ue8m0_kernel_test.py",
     ],
-    exec_properties = {"gpu": "H20_CU13"},
-)
-
-py_test (
-    name = "cutlass_w4a8_group_gemm_test",
-    srcs = ["cutlass_w4a8_group_gemm_test.py"],
-    deps = py_test_deps,
-    tags = [
-        "H20_CU13",
-        "open_skip",
-    ],
-    exec_properties = {"gpu": "H20_CU13"},
-)
-
-py_test (
-    name = "per_tensor_scaled_fp8_quant_test",
-    srcs = ["per_tensor_scaled_fp8_quant_test.py"],
-    deps = py_test_deps,
-    # Verified on L20_CU13 (sm89): bit-exact (torch.equal) vs the torch
-    # float8_e4m3fn reference across 18 shapes, 0 skips. The CUDA13 AOT arch
-    # list covers 8.9.
-    tags = [
-        "L20_CU13",
-        "open_skip",
-    ],
-    exec_properties = {"gpu": "L20_CU13"},
-)
-
-py_test (
-    name = "per_token_scaled_fp8_quant_test",
-    srcs = ["per_token_scaled_fp8_quant_test.py"],
-    deps = py_test_deps,
-    # Verified on L20_CU13 (sm89): bit-exact (torch.equal) vs the torch
-    # float8_e4m3fn reference across 18 shapes, 0 skips.
-    tags = [
-        "L20_CU13",
-        "open_skip",
-    ],
-    exec_properties = {"gpu": "L20_CU13"},
+    gpu = "H20_CU13",
+    tags = ["open_skip"],
+    testlib = "//rtp_llm/models_py/standalone:py_standalone_testlib",
 )
 
 py_test (
@@ -76,16 +38,7 @@ py_test (
     tags = ["manual"],
 )
 
-py_test (
-    name = "pack_ue8m0_kernel_test",
-    srcs = ["pack_ue8m0_kernel_test.py"],
-    deps = py_test_deps,
-    tags = [
-        "H20_CU13",
-        "open_skip",
-    ],
-    exec_properties = {"gpu": "H20_CU13"},
-)
+# Merged into kernels_cuda_h20_test above.
 
 py_test (
     name = "fp8_quant_gemm_microbench",

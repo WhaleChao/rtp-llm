@@ -189,8 +189,8 @@ py_test(
         "RTP_LLM_RUN_PYWRAPPED_DIRTY_CAPTURE_TEST": "1",
         "TEST_USING_DEVICE": "CUDA",
     },
-    tags = ["H20_CU13"],
-    exec_properties = {"gpu": "H20_CU13"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
 )
 
 py_test(

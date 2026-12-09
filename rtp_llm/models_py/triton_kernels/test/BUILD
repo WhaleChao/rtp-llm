@@ -25,8 +25,8 @@ py_test(
         "//rtp_llm:torch",
         "//rtp_llm:triton",
     ],
-    exec_properties = {"gpu": "H20_CU13"},
-    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
     target_compatible_with = select({
         "@//:using_cuda13_x86": [],
         "//conditions:default": ["@platforms//:incompatible"],

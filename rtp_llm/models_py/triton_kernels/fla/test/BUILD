@@ -274,8 +274,8 @@ py_test(
         ":triton",
     ],
     visibility = ["//visibility:public"],
-    exec_properties = {"gpu": "H20_CU13"},
-    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )
 
 py_test(

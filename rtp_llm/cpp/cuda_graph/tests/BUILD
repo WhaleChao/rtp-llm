@@ -270,8 +270,8 @@ py_test(
         "RTP_LLM_RUN_DIRTY_CAPTURE_TEST": "1",
         "TEST_USING_DEVICE": "CUDA",
     },
-    tags = ["H20_CU13"],
-    exec_properties = {"gpu": "H20_CU13"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
 )
 
 py_test(
@@ -343,8 +343,8 @@ py_test(
     data = [":test_cuda_graph_runner", "//:th_transformer"],
     deps = [":cuda_graph_test_utils", "//rtp_llm/models_py:modules", "//rtp_llm/test/model_test/test_util:test_util"],
     env = {"TEST_USING_DEVICE": "CUDA", "LOAD_METHOD": "scratch"},
-    tags = ["RTX_5000_PRO_CU13"],
-    exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
 )
 
 py_test(

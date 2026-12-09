@@ -64,9 +64,9 @@ cc_test(
     ],
     exec_properties = select({
         "//:using_cuda13_arm": {"gpu": "SM100_ARM_CU13"},
-        "//conditions:default": {"gpu": "H20_CU13"},
+        "//conditions:default": {"gpu": "L20_CU13"},
     }),
-    tags = ["exclusive-if-local"],
+    tags = ["exclusive-if-local", "L20_CU13"],
 )
 
 CUDA13_ONLY = select({
@@ -93,9 +93,9 @@ cc_test(
     }),
     exec_properties = select({
         "//:using_cuda13_arm": {"gpu": "SM100_ARM_CU13"},
-        "//conditions:default": {"gpu": "H20_CU13"},
+        "//conditions:default": {"gpu": "L20_CU13"},
     }),
-    tags = ["exclusive-if-local"],
+    tags = ["exclusive-if-local", "L20_CU13"],
     target_compatible_with = CUDA13_ONLY,
 )
 

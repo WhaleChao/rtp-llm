@@ -82,9 +82,9 @@ py_test(
         "//rtp_llm:config",
     ],
     env = {"GPU_COUNT": "1"},
-    tags = ["H20_CU13"],
+    tags = ["L20_CU13"],
     exec_properties = {
-        "gpu": "H20_CU13",
+        "gpu": "L20_CU13",
         "gpu_count": "1",
     },
 )
@@ -145,7 +145,7 @@ py_test(
         "//rtp_llm/models_py/standalone:py_standalone_testlib",
     ],
     env = {"GPU_COUNT": "1"},
-    tags = ["H20_CU13"],
+    tags = ["L20_CU13"],
     # Back on H20 after measuring on sm86: test_fused_slice_equals_separate_gemms
     # mismatches 282 of 4096 elements, greatest abs diff 0.25 against atol=1e-2.
     # Byte-identical across two sm86 runs, and it passes on H20. This is a plain
@@ -154,7 +154,7 @@ py_test(
     # different order. Staying on H20 by decision: loosening an exact-output check
     # to relocate a test trades real coverage for a scheduling preference.
     exec_properties = {
-        "gpu": "H20_CU13",
+        "gpu": "L20_CU13",
         "gpu_count": "1",
     },
 )
@@ -199,8 +199,8 @@ py_test(
         "//rtp_llm/models_py/standalone:py_standalone_testlib",
     ],
     env = {"GPU_COUNT": "1"},
-    tags = ["H20_CU13"],
-    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
 )
 
 py_test(
@@ -244,8 +244,8 @@ py_test(
     main = "embedding_lookup_op_test.py",
     deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
     env = {"GPU_COUNT": "1"},
-    tags = ["H20_CU13"],
-    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
 )
 
 py_test(

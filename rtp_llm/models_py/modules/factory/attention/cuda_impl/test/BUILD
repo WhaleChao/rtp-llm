@@ -19,8 +19,8 @@ py_test(
         "//rtp_llm:flashinfer-python",
     ],
     target_compatible_with = CUDA13_X86_ONLY,
-    tags = ["RTX_5000_PRO_CU13"],
-    exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
 )
 
 py_test(
@@ -88,8 +88,8 @@ py_test(
     main = "dynamic_decode_replay_test.py",
     deps = flashinfer_test_deps,
     env = {"GPU_COUNT": "1"},
-    tags = ["H20_CU13"],
-    exec_properties = {"gpu": "H20_CU13", "gpu_count": "1"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
     target_compatible_with = select({
         "@//:using_cu12_9_or_13_x86": [],
         "//conditions:default": ["@platforms//:incompatible"],

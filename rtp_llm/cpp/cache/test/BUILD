@@ -61,8 +61,8 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
     env = {},
-    exec_properties = {"gpu": "H20_CU13"},
-    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )
 
 cc_library(
@@ -302,7 +302,7 @@ cc_test(
     }),
     exec_properties = select({
         "@//:using_cuda": {
-            "gpu": "H20_CU13",
+            "gpu": "L20_CU13",
             "gpu_count": "2",
         },
         "@//:using_rocm": {
@@ -314,7 +314,7 @@ cc_test(
     env = {
         "GPU_COUNT": "2",
     },
-    tags = ["H20_CU13"],
+    tags = ["L20_CU13"],
 )
 
 cc_test(
@@ -390,8 +390,8 @@ cc_test(
         "//rtp_llm/cpp/normal_engine",
     ],
     env = {},
-    exec_properties = {"gpu": "H20_CU13"},
-    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )
 
 cc_test(

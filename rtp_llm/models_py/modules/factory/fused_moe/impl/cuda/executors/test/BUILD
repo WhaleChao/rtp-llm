@@ -1,4 +1,4 @@
-load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test", "models_py_test")
 
 load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
 load("//rtp_llm/models_py/modules/dsv4/test:defs.bzl", "dsv4_sm100_py_test")
@@ -14,22 +14,34 @@ py_library(
     ],
 )
 
-py_test (
-    name = "deepgemm_masked_executor_test",
-    srcs = ["deepgemm_masked_executor_test.py"],
+py_library(
+    name = "executors_base_tests",
+    testonly = True,
+    srcs = [
+        "deepgemm_masked_executor_test.py",
+        "deepep_normal_executor_test.py",
+    ],
     deps = [
         ":fused_moe_executor_test_util",
+        "//rtp_llm:config",
         "//rtp_llm:testlib",
+        "//rtp_llm/models_py:modules",
     ],
-    env = {"GPU_COUNT": "1"},
-    tags = [
-        "H20_CU13",
-        "open_skip",
+)
+
+models_py_merged_test(
+    name = "fused_moe_executors_h20_test",
+    srcs = [
+        "deepgemm_masked_executor_test.py",
+        "deepep_normal_executor_test.py",
     ],
-    exec_properties = {
-        "gpu": "H20_CU13",
-        "gpu_count": "1",
-    },
+    gpu = "H20_CU13",
+    tags = ["open_skip"],
+    deps = [
+        ":fused_moe_executor_test_util",
+        "//rtp_llm:config",
+        "//rtp_llm/models_py:modules",
+    ],
 )
 
 py_test (
@@ -73,27 +85,20 @@ py_test (
     },
 )
 
-py_test (
-    name = "deepgemm_masked_executor_sm120_test",
+models_py_merged_test(
+    name = "fused_moe_executors_sm120_test",
     srcs = [
         "deepgemm_masked_executor_sm120_test.py",
-        "deepgemm_masked_executor_test.py",
+        "deepep_normal_executor_sm120_test.py",
     ],
+    gpu = "RTX_5000_PRO_CU13",
+    tags = ["open_skip"],
     deps = [
+        ":executors_base_tests",
         ":fused_moe_executor_test_util",
         "//rtp_llm:config",
-        "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
     ],
-    env = {"GPU_COUNT": "1"},
-    tags = [
-        "RTX_5000_PRO_CU13",
-        "open_skip",
-    ],
-    exec_properties = {
-        "gpu": "RTX_5000_PRO_CU13",
-        "gpu_count": "1",
-    },
 )
 
 py_test (
@@ -134,25 +139,7 @@ py_test (
     },
 )
 
-py_test (
-    name = "deepep_normal_executor_test",
-    srcs = ["deepep_normal_executor_test.py"],
-    deps = [
-        ":fused_moe_executor_test_util",
-        "//rtp_llm:config",
-        "//rtp_llm:testlib",
-        "//rtp_llm/models_py:modules",
-    ],
-    env = {"GPU_COUNT": "1"},
-    tags = [
-        "H20_CU13",
-        "open_skip",
-    ],
-    exec_properties = {
-        "gpu": "H20_CU13",
-        "gpu_count": "1",
-    },
-)
+# Merged into fused_moe_executors_h20_test above.
 
 py_test (
     name = "deepep_normal_executor_sm100_test",
@@ -179,28 +166,7 @@ py_test (
     },
 )
 
-py_test (
-    name = "deepep_normal_executor_sm120_test",
-    srcs = [
-        "deepep_normal_executor_sm120_test.py",
-        "deepep_normal_executor_test.py",
-    ],
-    deps = [
-        ":fused_moe_executor_test_util",
-        "//rtp_llm:config",
-        "//rtp_llm:testlib",
-        "//rtp_llm/models_py:modules",
-    ],
-    env = {"GPU_COUNT": "1"},
-    tags = [
-        "RTX_5000_PRO_CU13",
-        "open_skip",
-    ],
-    exec_properties = {
-        "gpu": "RTX_5000_PRO_CU13",
-        "gpu_count": "1",
-    },
-)
+# Merged into fused_moe_executors_sm120_test above.
 
 py_test (
     name = "trtllm_fp4_executor_test",

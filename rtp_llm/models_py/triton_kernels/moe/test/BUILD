@@ -1,4 +1,4 @@
-load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test", "models_py_test")
 
 load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
 load("//rtp_llm/models_py/modules/dsv4/test:defs.bzl", "dsv4_sm100_py_test")
@@ -63,7 +63,7 @@ py_test(
         ":triton",
     ],
     visibility = ["//visibility:public"],
-    tags = ["H20_CU13"],
+    tags = ["L20_CU13"],
     # The crash source is gone: test_old_kernel_reads_poison is now opt-in behind
     # RTP_LLM_EP_SCATTER_POISON_DIAG. It asserted nothing and only printed a
     # mismatch count, yet drove a knowingly racy kernel 100 times, and when that
@@ -76,7 +76,7 @@ py_test(
     # sm86 was never isolated -- it could have been the 200-round stress case in
     # TestEpScatter1Correctness rather than the poison class. Candidate for A10 once
     # someone confirms a clean sm86 run with the diagnostic gated.
-    exec_properties = {"gpu": "H20_CU13"},
+    exec_properties = {"gpu": "L20_CU13"},
 )
 
 py_test(
@@ -91,8 +91,8 @@ py_test(
         ":triton",
     ],
     visibility = ["//visibility:public"],
-    tags = ["H20_CU13"],
-    exec_properties = {"gpu": "H20_CU13"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
 )
 
 cuda13_sm100_py_test(
@@ -166,15 +166,12 @@ py_library(
     deps = ["//rtp_llm:testlib"],
 )
 
-models_py_test(
-    name = "decode_alignment_test",
-    src = "decode_alignment_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-)
-
-models_py_test(
-    name = "small_moe_gemv_test",
-    src = "small_moe_gemv_test.py",
+models_py_merged_test(
+    name = "triton_moe_sm120_test",
+    srcs = [
+        "decode_alignment_test.py",
+        "small_moe_gemv_test.py",
+    ],
     gpu = "RTX_5000_PRO_CU13",
     deps = [
         ":small_moe_test_support",

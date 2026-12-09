@@ -1,4 +1,4 @@
-load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test", "models_py_test")
 
 py_test_deps = [
     "//rtp_llm/models_py/standalone:py_standalone_testlib",
@@ -36,41 +36,15 @@ py_test(
     exec_properties = {"gpu": "L20_CU13"},
 )
 
-py_test(
-    name = "vocab_embedding_test",
-    srcs = ["vocab_embedding_test.py"],
-    deps = ["//rtp_llm:testlib"],
-    env = {"GPU_COUNT": "1"},
-    tags = ["RTX_5000_PRO_CU13"],
-    exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
-)
-
-py_test(
-    name = "grouped_qk_norm_test",
-    srcs = ["grouped_qk_norm_test.py"],
-    deps = ["//rtp_llm:testlib"],
-    env = {"GPU_COUNT": "1"},
-    tags = ["RTX_5000_PRO_CU13"],
-    exec_properties = {"gpu": "RTX_5000_PRO_CU13", "gpu_count": "1"},
-)
-
-py_test(
-    name = "vocab_byte_gather_test",
-    srcs = ["vocab_byte_gather_test.py"],
-    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py/triton_kernels/common/test:vocab_gather_test_support"],
-    env = {"GPU_COUNT": "1"},
-    tags = ["RTX_5000_PRO_CU13"],
-    exec_properties = {"gpu": "RTX_5000_PRO_CU13", "gpu_count": "1"},
-)
-
-models_py_test(
-    name = "fp8_quantization_contract_test",
-    src = "fp8_quantization_contract_test.py",
+models_py_merged_test(
+    name = "base_common_sm120_test",
+    srcs = [
+        "vocab_embedding_test.py",
+        "grouped_qk_norm_test.py",
+        "vocab_byte_gather_test.py",
+        "fp8_quantization_contract_test.py",
+        "fp8_dense_gemv_test.py",
+    ],
     gpu = "RTX_5000_PRO_CU13",
-)
-
-models_py_test(
-    name = "fp8_dense_gemv_test",
-    src = "fp8_dense_gemv_test.py",
-    gpu = "RTX_5000_PRO_CU13",
+    deps = ["//rtp_llm/models_py/triton_kernels/common/test:vocab_gather_test_support"],
 )

@@ -132,8 +132,8 @@ py_test(
     name = "beam_search_parallel_test",
     srcs = ["beam_search_parallel_test.py"],
     deps = [":sampling_test_support"],
-    tags = ["RTX_5000_PRO_CU13"],
-    exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
 )
 
 # The frozen sampler always queries and executes auto routing. Exercise the
@@ -145,8 +145,8 @@ py_test(
         main = "beam_search_parallel_test.py",
         deps = [":sampling_test_support"],
         env = {"RTP_LLM_BEAM_TOPK_FORCE_PATH": str(path)},
-        tags = ["RTX_5000_PRO_CU13"],
-        exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
+        tags = ["L20_CU13"],
+        exec_properties = {"gpu": "L20_CU13"},
     )
     for path in [1, 2]
 ]
