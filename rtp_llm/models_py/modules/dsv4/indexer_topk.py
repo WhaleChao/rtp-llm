@@ -182,16 +182,20 @@ class AutoIndexerTopKBackend(IndexerTopKBackend):
         lengths: Optional[torch.Tensor] = None,
         offset: int | torch.Tensor = 0,
     ) -> torch.Tensor:
-        ok = int(topk) > 0 and score.shape[-1] > 0 and lengths is None
-        if ok and score.is_cuda and score.dtype == torch.float32:
-            for allowed, be in (
-                (_FAST_TOPK_VALUES, self._fast),
-                (_PERSISTENT_TOPK_VALUES, self._persistent),
+        if (
+            int(topk) > 0
+            and score.shape[-1] > 0
+            and score.is_cuda
+            and score.dtype == torch.float32
+        ):
+            for allowed, be, allow_masked in (
+                (_FAST_TOPK_VALUES, self._fast, True),
+                (_PERSISTENT_TOPK_VALUES, self._persistent, False),
             ):
-                if int(topk) in allowed:
+                if int(topk) in allowed and (allow_masked or lengths is None):
                     try:
                         return be.select(score, topk, lengths=lengths, offset=offset)
-                    except ImportError:
+                    except (ImportError, AttributeError):
                         pass
         return self._torch.select(score, topk, lengths=lengths, offset=offset)
 
