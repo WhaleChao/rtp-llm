@@ -17,6 +17,14 @@ filegroup(
     visibility = ["//rtp_llm/cpp/models/test:__pkg__"],
 )
 
+filegroup(
+    name = "post_layers_sources",
+    srcs = [
+        "model_desc/post_layers.py",
+    ],
+    visibility = ["//rtp_llm/cpp/models/test:__pkg__"],
+)
+
 py_library(
     name = "utils",
     srcs = glob([
@@ -498,4 +506,12 @@ py_library(
         "//rtp_llm:warmup",
     ],
     visibility = ["//visibility:public"],
+)
+
+exports_files(
+    ["model_desc/post_layers.py"],
+    visibility = [
+        "//rtp_llm/models_py/model_desc/test:__pkg__",
+        "//rtp_llm/cpp/models/test:__pkg__",
+    ],
 )

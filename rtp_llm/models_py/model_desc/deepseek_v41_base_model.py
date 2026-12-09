@@ -1301,13 +1301,22 @@ class DeepSeekV4Model(GptModelBase):
                 prepare_hidden_fn=prep_decode,
             )
 
-    def prepare_moe_forward(self, tokens: int, is_prefill: bool) -> bool:
+    def prepare_moe_forward(
+        self,
+        tokens: int,
+        is_prefill: bool,
+        local_can_run_graph: bool = True,
+        q_len: int = 1,
+    ) -> bool:
         """Plan colocated EP work before the engine selects a decode graph."""
+        del local_can_run_graph, q_len
         from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer import (
             synchronize_moe_forward_plan,
         )
 
         self._moe_forward_plan = None
+        if self._is_speculative:
+            return True
         for layer in self.v4.layers:
             ffn = layer.ffn
             try:

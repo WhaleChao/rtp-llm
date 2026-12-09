@@ -695,9 +695,21 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
             for idx in range(self.layer_num)
         )
 
-    def prepare_moe_forward(self, tokens: int, is_prefill: bool) -> bool:
+    def prepare_moe_forward(
+        self,
+        tokens: int,
+        is_prefill: bool,
+        local_can_run_graph: bool = True,
+        q_len: int = 1,
+    ) -> bool:
         """Called by the engine before graph selection for non-MTP PDFUSION DP."""
+        del local_can_run_graph, q_len
         self._moe_forward_plan = None
+        try:
+            if self._is_speculative:
+                return True
+        except AttributeError:
+            pass
         if not is_mega_moe_strategy(self.moe_config.moe_strategy):
             return True
         backend = torch.distributed.get_backend()
