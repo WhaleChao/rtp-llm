@@ -18,7 +18,8 @@ static torch::Tensor wrapRawPtr(void* ptr, size_t size, torch::Device device) {
 static TransferErrorCode copyBlocks(const std::vector<CopyTask>& tasks,
                                     bool to_host,
                                     int64_t deadline_ms,
-                                    const std::function<bool()>& is_cancelled = {}) {
+                                    const std::function<bool()>& is_cancelled         = {},
+                                    const std::function<void()>& before_no_block_copy = {}) {
     MultiCopyParams params;
     params.multi_src.reserve(tasks.size());
     params.multi_dst.reserve(tasks.size());
@@ -48,6 +49,9 @@ static TransferErrorCode copyBlocks(const std::vector<CopyTask>& tasks,
         return TransferErrorCode::TIMEOUT;
     }
     if (!params.multi_src.empty()) {
+        if (before_no_block_copy) {
+            before_no_block_copy();
+        }
         execNoBlockCopy(params);
     }
     for (const auto& task : tasks) {
@@ -69,7 +73,7 @@ bool CudaCopyUtil::batchCopyToDevice(std::vector<CopyTask>& tasks) {
 TransferErrorCode CudaCopyUtil::batchCopyToDevice(std::vector<CopyTask>& tasks,
                                                   int64_t deadline_ms,
                                                   const std::function<bool()>& is_cancelled) {
-    return copyBlocks(tasks, /*to_host=*/false, deadline_ms, is_cancelled);
+    return copyBlocks(tasks, /*to_host=*/false, deadline_ms, is_cancelled, before_no_block_copy_for_test_);
 }
 
 }  // namespace tcp

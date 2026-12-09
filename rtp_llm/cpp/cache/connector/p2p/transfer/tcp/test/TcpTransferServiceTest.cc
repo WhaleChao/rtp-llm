@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -199,20 +200,6 @@ protected:
         return std::memcmp(cpu_tensor.data_ptr(), expected.data(), size) == 0;
     }
 
-    bool waitForTransferring(const std::shared_ptr<TransferTask>& task, std::chrono::milliseconds timeout) {
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
-        while (std::chrono::steady_clock::now() < deadline) {
-            {
-                std::shared_lock<std::shared_mutex> lock(task->mutex_);
-                if (task->in_flight_ > 0 && !task->done_) {
-                    return true;
-                }
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return false;
-    }
-
     // Issue one transfer RPC and return the closure for waiting.
     std::unique_ptr<BlockingClosure> issueTransfer(const ::tcp_transfer::TcpLayerBlockTransferRequest* req,
                                                    ::tcp_transfer::TcpLayerBlockTransferResponse*      resp) {
@@ -396,14 +383,29 @@ TEST_F(TcpTransferServiceTest, C3_CancelDuringBlockedH2d_KeepsTaskInflightUntilP
     service_ = std::make_shared<TcpTransferService>(task_store_);
     ASSERT_TRUE(service_->init(1000, 1));
 
+    constexpr size_t  size = 64;
+    const std::string content(size, 'H');
+    auto              gpu_buf = allocDevice(size);
+
+    // Initialize PyTorch's CUDA allocator and stream pool (plus this worker's
+    // thread-local copy stream) before CudaEventGate::init() launches a blocking
+    // cudaLaunchHostFunc, so standalone execution never stalls stream creation.
+    auto copy_stream_promise = std::make_shared<std::promise<cudaStream_t>>();
+    auto copy_stream_future  = copy_stream_promise->get_future();
+    ASSERT_EQ(service_->getWorkerThreadPool()->pushTask(
+                  [copy_stream_promise]() { copy_stream_promise->set_value(getNoBlockCopyStream(0).stream()); }),
+              autil::ThreadPoolBase::ERROR_NONE);
+    ASSERT_EQ(copy_stream_future.wait_for(kWait), std::future_status::ready);
+    const cudaStream_t copy_stream = copy_stream_future.get();
+
     CudaEventGate gate;
     ASSERT_TRUE(gate.init());
-    std::promise<cudaError_t> stream_primed;
-    auto                      stream_primed_future = stream_primed.get_future();
-    torch::Tensor                                 gpu_buf;
-    ::tcp_transfer::TcpLayerBlockTransferRequest   req;
-    ::tcp_transfer::TcpLayerBlockTransferResponse  resp;
-    std::unique_ptr<BlockingClosure>               closure;
+    std::once_flag                                h2d_started_once;
+    std::promise<void>                            h2d_started;
+    auto                                          h2d_started_future = h2d_started.get_future();
+    ::tcp_transfer::TcpLayerBlockTransferRequest  req;
+    ::tcp_transfer::TcpLayerBlockTransferResponse resp;
+    std::unique_ptr<BlockingClosure>              closure;
     // Destroy the service before any state referenced by its asynchronous tasks,
     // including when a fatal assertion returns before the gate is released.
     struct Cleanup {
@@ -415,17 +417,12 @@ TEST_F(TcpTransferServiceTest, C3_CancelDuringBlockedH2d_KeepsTaskInflightUntilP
         }
     } cleanup{gate, service_};
 
-    ASSERT_EQ(service_->getWorkerThreadPool()->pushTask([&]() {
-                  auto copy_stream = getNoBlockCopyStream(0).stream();
-                  stream_primed.set_value(cudaStreamWaitEvent(copy_stream, gate.event(), 0));
-              }),
-              autil::ThreadPoolBase::ERROR_NONE);
-    ASSERT_EQ(stream_primed_future.wait_for(kWait), std::future_status::ready);
-    ASSERT_EQ(stream_primed_future.get(), cudaSuccess);
+    service_->cuda_copy_util_->before_no_block_copy_for_test_ = [&]() {
+        std::call_once(h2d_started_once, [&]() { h2d_started.set_value(); });
+    };
 
-    constexpr size_t  size = 64;
-    const std::string content(size, 'H');
-    gpu_buf = allocDevice(size);
+    ASSERT_EQ(cudaStreamWaitEvent(copy_stream, gate.event(), 0), cudaSuccess);
+
     auto task = task_store_->addTask(
         "k_c3", makeBlocks(1, gpu_buf.data_ptr(), size, gpu_buf.get_device()), currentTimeMs() + 5000);
     ASSERT_NE(task, nullptr);
@@ -434,7 +431,7 @@ TEST_F(TcpTransferServiceTest, C3_CancelDuringBlockedH2d_KeepsTaskInflightUntilP
     addRequestBlock(req, 1, {{size, content}});
     closure = issueTransfer(&req, &resp);
 
-    ASSERT_TRUE(waitForTransferring(task, std::chrono::seconds(1)));
+    ASSERT_EQ(h2d_started_future.wait_for(kWait), std::future_status::ready);
     task->cancel();
     EXPECT_FALSE(task->done());
     EXPECT_FALSE(closure->waitFor(std::chrono::milliseconds(50)));
