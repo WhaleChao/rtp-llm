@@ -661,8 +661,8 @@ decorator==5.3.1 \
 deep-ep==2.1.0+a56d615 \
     --hash=sha256:4e7509a2ad6fd84d6f195fcac0aedc33f2a7c7b3965e777da821cb9d1cfc4787
     # via -r deps/requirements_cuda13_arm.txt
-deep-gemm==2.8.2+55c12bf.cu132 \
-    --hash=sha256:2f9865c47e70ca62ef27a04af83c9d686e5fe30f95d5c7f961b591494e7420bd
+deep-gemm==2.8.2+5387c2b.cu132 \
+    --hash=sha256:f2c019bd99c260ad5dd3d7cdf0135aa7ec0ee5629d4a3008c53594142b365a8d
     # via -r deps/requirements_cuda13_arm.txt
 distro==1.9.0 \
     --hash=sha256:2fa77c6fd8940f116ee1d6b94a2f90b13b5ea8d019b98bc8bafdcabcdd9bdbed \
