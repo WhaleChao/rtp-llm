@@ -156,7 +156,7 @@ _CUDA13_FLASHINFER_WHEEL_DEPS = [
 def whl_deps():
     return select({
         "@rtp_llm//:using_ppu": [
-            "deep-gemm-mega@https://rtp-opensource.oss-cn-hangzhou.aliyuncs.com/rtp_llm/ppu/deep_gemm_mega-2.1.0%2Bppu2.2.0.torch2.11.cu130.r1-cp312-cp312-linux_x86_64.whl#sha256=48039c6fbac4832b8990fdc1ace9ce1b5bfc3a7c4d7fa02a9b5172e01f78c392",
+            "deep-gemm-mega==2.1.0+ppu2.2.0.torch2.11.cu130.r1",
             "apache-tvm-ffi==0.1.12",
             # Runtime JIT dependencies are intentionally outside the Bazel lock.
             "tilelang==0.1.13",
@@ -182,9 +182,9 @@ def whl_deps():
             # GLM5 kernels shared by the CUDA13 inference paths.
             "deep-gemm==2.8.2+55c12bf.cu132",
             "flash-mla==1.0.0+2e5429f",
-            "flash-mla-legacy@https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/miji/whl/eplb-20261023-01a16309/flash_mla_legacy-1.0.0%2B9241ae3.rtp1-cp310-cp310-linux_x86_64.whl",
+            "flash-mla-legacy==1.0.0+9241ae3.rtp1",
             "deep-ep==2.1.0+a56d615",
-            "fast-hadamard-transform@https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/whls/fast_hadamard/fast_hadamard_transform-1.1.0-cp310-cp310-linux_x86_64.whl",
+            "fast-hadamard-transform==1.1.0",
             "flash_attn==2.8.3.post1+cu13torch2.11cxx11abitrue.r1",
             # Unified rtp_kernel from cuda_extension feat/port-nvfp4-xqa@94fd20eb;
             # NVFP4 mm only (no XQA wrappers).
@@ -199,7 +199,7 @@ def whl_deps():
             # FlashAttention 3 remains deferred on CUDA13.
 
             "quack-kernels @ https://github.com/Dao-AILab/quack/archive/77a750c0d9548d4a6e23c0f64062d61b3ea420ff.tar.gz#sha256=ebc940da966e88a05be318c3dc3f650a7359a281642f8f2f77c28ba4e9affa05",
-            "flash-attn-4 @ https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/rtp-kernel/rtp_kernel_260612/flash_attn_4-4.0.0b21-py3-none-any.whl#sha256=8ad0cdd22b279ef2ca8b4e43a4fb33b7dc78936d36c41788bad9d67372056949",
+            "flash-attn-4==4.0.0b21",
             "torch-c-dlpack-ext==0.1.5",
         ] + _CUDA13_FLASHINFER_WHEEL_DEPS + CUDA13_X86_WHEEL_REQUIREMENTS,
         "@rtp_llm//:using_cuda13_arm": [
@@ -216,10 +216,10 @@ def whl_deps():
             "tilelang==0.1.15+cuda.gita35f8ddf",
             "apache-tvm-ffi==0.1.12",
             # FlashAttention wheels remain deferred on CUDA13 ARM.
-            "fast-hadamard-transform@https://rtp-opensource.oss-cn-hangzhou.aliyuncs.com/rtp_llm/cu129/fast_hadamard_transform-1.0.4.post1-cp310-cp310-linux_aarch64.whl",
+            "fast-hadamard-transform==1.0.4.post1",
 
             "quack-kernels @ https://github.com/Dao-AILab/quack/archive/77a750c0d9548d4a6e23c0f64062d61b3ea420ff.tar.gz#sha256=ebc940da966e88a05be318c3dc3f650a7359a281642f8f2f77c28ba4e9affa05",
-            "flash-attn-4 @ https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/rtp-kernel/rtp_kernel_260612/flash_attn_4-4.0.0b21-py3-none-any.whl#sha256=8ad0cdd22b279ef2ca8b4e43a4fb33b7dc78936d36c41788bad9d67372056949",
+            "flash-attn-4==4.0.0b21",
             "torch-c-dlpack-ext==0.1.5",
         ] + _CUDA13_FLASHINFER_WHEEL_DEPS + CUDA13_ARM_WHEEL_REQUIREMENTS,
         "@rtp_llm//:using_cuda12_9_x86": [
@@ -262,7 +262,7 @@ def whl_deps():
         "@rtp_llm//:using_cuda12_arm": [
             # Legacy ARM cu12 lane (cuda13_arm is the supported one).  torch and
             # torchvision resolve from upstream; the remaining kernels come from
-            # the rtp-maga/rtp-opensource mirrors.
+            # the rtp-opensource PyPI mirror.
             "torch==2.9.0+cu129",
             "torchvision==0.24.0",
             "flash_attn==2.8.3",

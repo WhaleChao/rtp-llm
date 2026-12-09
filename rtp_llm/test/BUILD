@@ -545,3 +545,21 @@ py_test(
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
 )
+
+py_test(
+    name = "requirements_policy_test",
+    srcs = ["requirements_policy_test.py"],
+    args = [
+        "--deps-marker",
+        "$(rlocationpath @rtp_deps//:requirements_base.txt)",
+        "--arch-select-rloc",
+        "$(rlocationpath @arch_config//:arch_select.bzl)",
+    ],
+    data = [
+        "@arch_config//:arch_select.bzl",
+        "@rtp_deps//:requirements_base.txt",
+        "@rtp_deps//:requirements_policy_data",
+        "@rtp_deps//:tools/check_requirements_no_url.py",
+    ],
+    env = {"GPU_COUNT": "0"},
+)

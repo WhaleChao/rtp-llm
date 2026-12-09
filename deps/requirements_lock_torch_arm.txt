@@ -2934,7 +2934,7 @@ timm==0.9.12 \
 tokenizers==0.22.2 \
     --hash=sha256:2249487018adec45d6e3554c71d46eb39fa8ea67156c640f7513eb26f318cec7
     # via transformers
-torch @ https://mirrors.aliyun.com/pytorch-wheels/cpu/torch-2.1.2-cp310-cp310-manylinux_2_17_aarch64.manylinux2014_aarch64.whl#sha256=bef6996c27d8f6e92ea4e13a772d89611da0e103b48790de78131e308cf73076 ; platform_machine == "aarch64" \
+torch==2.1.2 ; platform_machine == "aarch64" \
     --hash=sha256:bef6996c27d8f6e92ea4e13a772d89611da0e103b48790de78131e308cf73076
     # via
     #   -r internal_source/deps/requirements_cpu_arm.txt
