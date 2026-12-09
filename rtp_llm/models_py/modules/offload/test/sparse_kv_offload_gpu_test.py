@@ -1256,6 +1256,21 @@ class SparseMlaOffloadTest(_CudaStreamTestCase):
         shared[0, "default"].storage.host_planes[0].fill_(11)
         self.assertTrue(shared[0, "default"].storage.host_planes[0].eq(11).all().item())
 
+    def test_draft_module_kv_cache_translates_spec_tag_for_offload_storage(self):
+        draft_cache = make_offload_test_cache(False, model_id=1)
+        self.assertEqual(draft_cache.group_tags, ["default"])
+        self.assertEqual(draft_cache.layer_count, 1)
+        storage = draft_cache.get_offload_storage(0, "default")
+        self.assertIsNotNone(storage)
+        self.assertEqual((storage.generations.numel(), storage.hbm_blocks), (6, 2))
+        plans = build_offload_plans(draft_cache, offload_descs({0: (0,)}))
+        self.assertEqual(
+            plans[0, "default"].storage.generations.data_ptr(),
+            storage.generations.data_ptr(),
+        )
+        with self.assertRaisesRegex(RuntimeError, "get_offload_storage"):
+            draft_cache.get_layer_cache(0, "default")
+
     def test_forward_failure_joins_pending_fetch(self):
         class DelayedLayout(PagedRowLayout):
             def fetch(self, storage, *args, **kwargs):

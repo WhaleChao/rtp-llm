@@ -1970,7 +1970,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     // Only dense commit layouts preserve verify's token/length geometry.
     // Ordinary host-state MTP compacts to accept_len after rejection; preparing
     // its metadata now would retain rejected rows in RoPE and KV writes.
-    const bool draft_geometry_preserved = is_block_draft_ || useStreamAsync() || useAsyncDeviceState();
+    const bool draft_geometry_preserved = is_block_draft_ || useStreamAsync();
     if (draft_geometry_preserved) {
         launchDraftPrefillPrepareAsync(model_input);
     }

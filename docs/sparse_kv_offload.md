@@ -583,7 +583,7 @@ GLM 在 48 请求/rank 时，RR 从 1× 增到 2× 多用 4.68 GiB/卡，TPOT �
 
 ### 6.6 GLM-5.3 128K CMP + Offload 对照（对比 `4056be72`）
 
-在 GLM-5.3 128K + CMP（`ENABLE_GLM5_CMP=1`）场景下，对比前期原型分支 `4056be72` 与本 PR 的最终实现（默认 `shared_rr` 全局共享时钟热池 + `16-CTA` 严格按层延迟预取 / `128-CTA` `MegaMoE` 并行 + `protect()` `tl.store` / `TILE_SIZE=128` 通用优化）。
+在 GLM-5.3 128K + CMP（`ENABLE_GLM5_CMP=1`）场景下，对比前期原型分支 `4056be72` 与本 PR 的最终实现（默认 `shared_rr` 全局共享时钟热池 + `16-CTA` 严格按层延迟预取与 `MegaMoE` 前 `quiesce` 避让 + `protect()` `tl.store` / `TILE_SIZE=128` 通用优化）。
 
 **测试配置**：单机 4×L20D SM100（NUMA1 GPUs 4–7，同机低负载背靠背复测），2P2D（DP2/EP2），GLM-5.3 FP4，输入 131072 / 输出 128 token，关闭 MTP 与 reuse，`kv_cache_mem_mb=44032`，`sparse_kv_offload_host_mb_per_rank=196608`，热池上限 `R=196,608` 行（`concurrency_limit=48, hot_rows=4096`），`--sparse_kv_offload_hbm_share_denominator=3`：
 
@@ -594,4 +594,4 @@ GLM 在 48 请求/rank 时，RR 从 1× 增到 2× 多用 4.68 GiB/卡，TPOT �
 | **32** | 1,312.65 / 48.76 ms | **1,392.24–1,417.08 / 45.16–45.97 ms** | **+6.1%–+8.0%（-2.79 ~ -3.60 ms）** | 45.44 → **41.36** | 33.7% → **64.1%** | 50.6 → **30.3** | — |
 | **48** | 1,377.38 / 69.70 ms | **1,579.00–1,586.50 / 60.51–60.80 ms** | **+14.6%–+15.2%（-8.90 ~ -9.19 ms）** | 65.56 → **56.37** | 22.7% → **41.7%** | 70.9 → **37.9** | — |
 
-全档位（B=8/16/32/48）均稳定领先 `4056be72`：低并发（B=8/16）主要受益于 `shared_rr` 共享满热池 + `protect()` 去原子写（4.1× / 2.5× 提速），中高并发（B=32/48）主要受益于 `16-CTA` 按层预取与 `128-CTA` `MegaMoE`/Attention 充分并行（Fetch 隐藏率提升 +19–+30 pp，Attention 延迟降低 40%–47%）。
+全档位（B=8/16/32/48）均稳定领先 `4056be72`：低并发（B=8/16）主要受益于 `shared_rr` 共享满热池 + `protect()` 去原子写（4.1× / 2.5× 提速），中高并发（B=32/48）主要受益于 `16-CTA` 按层预取与 Attention / Shared Expert 充分并行并在全卡 `MegaMoE` 前 `quiesce` 避让（Fetch 隐藏率提升 +19–+30 pp，Attention 延迟降低 40%–47%）。

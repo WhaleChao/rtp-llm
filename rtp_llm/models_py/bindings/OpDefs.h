@@ -119,9 +119,10 @@ public:
         return tags;
     }
 
-    rtp_llm::OffloadStoragePtr getOffloadStorage(int layer_id, const std::string& tag) const {
+    rtp_llm::OffloadStoragePtr getOffloadStorage(int layer_id, const std::string& spec_tag) const {
         validateLayer(layer_id);
-        return grouped_layout_.at(tag, static_cast<size_t>(layer_id)).offload;
+        const auto& group_tag = grouped_layout_.topology().groupForSpec(spec_tag).tag;
+        return grouped_layout_.at(group_tag, static_cast<size_t>(layer_id)).offload;
     }
 
     size_t layerCount() const {

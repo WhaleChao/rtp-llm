@@ -795,7 +795,8 @@ protected:
         context.kernel_tokens_per_block = 4;
         auto config = test::makeSingleGroupCacheConfig(SpecBuilder::build(desc, context), CacheGroupType::FULL, 2, 16);
         if (role == RoleType::DECODE) {
-            config.tiered_cache_configs.emplace(desc.tag, TieredCacheConfig{16, 3, 8});
+            // Disable HBM share throttling so blocks 1..2 land on HBM and blocks 3..4 overflow to Host.
+            config.tiered_cache_configs.emplace(desc.tag, TieredCacheConfig{16, 3, 8, 0});
         }
         return config;
     }

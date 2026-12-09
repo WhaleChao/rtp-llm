@@ -52,7 +52,8 @@ py::dict describeBasicConfig(const ModelConfig& model_config, int cp_size, bool 
     return groups;
 }
 
-torch_ext::KVCache makeOffloadTestCache(bool fp8, int max_selected_rows) {
+torch_ext::KVCache makeOffloadTestCache(bool fp8, int max_selected_rows, int model_id) {
+    RTP_LLM_CHECK_WITH_INFO(model_id >= 0, "model_id must be non-negative");
     AttentionConfigs attention;
     attention.kv_lora_rank  = 512;
     attention.rope_head_dim = 64;
@@ -64,19 +65,30 @@ torch_ext::KVCache makeOffloadTestCache(bool fp8, int max_selected_rows) {
     context.seq_size_per_block      = 256;
     context.kernel_tokens_per_block = 128;
     context.attn_config             = &attention;
+    const auto spec                 = SpecBuilder::build(desc, context);
     CacheConfig config;
     config.layer_num          = 2;
     config.seq_size_per_block = 256;
     config.use_mla            = true;
     config.dtype              = desc.dtype;
-    config.fromGroupedSpecs({SpecBuilder::build(desc, context)}, {{0, 1}}, {CacheGroupType::FULL}, {desc.tag});
-    config.finalizeBlockNums(6, RuntimeConfig{});
+    config.fromGroupedSpecs({spec}, {{0, 1}}, {CacheGroupType::FULL}, {desc.tag});
     config.tiered_cache_configs.emplace(
         desc.tag,
-        TieredCacheConfig{6, 2, static_cast<uint32_t>(max_selected_rows)});
+        TieredCacheConfig{6, 2, static_cast<uint32_t>(max_selected_rows), 0});
+    for (int slot = 1; slot <= model_id; ++slot) {
+        GroupBase draft_group;
+        draft_group.tag    = desc.tag;
+        draft_group.spec   = spec->clone();
+        draft_group.policy = defaultCacheGroupPolicy(CacheGroupType::FULL);
+        config.addDraftTopology({std::move(draft_group)}, {LayerBase{0, {desc.tag}}});
+        config.tiered_cache_configs.emplace(
+            "mtp." + std::to_string(slot) + "." + desc.tag,
+            TieredCacheConfig{6, 2, static_cast<uint32_t>(max_selected_rows), 0});
+    }
+    config.finalizeBlockNums(6, RuntimeConfig{});
     CoordinatorCacheManager manager(config);
     RTP_LLM_CHECK(manager.init());
-    return torch_ext::KVCache(manager.allLayerCacheBase());
+    return torch_ext::KVCache(manager.moduleCacheBase(static_cast<size_t>(model_id)));
 }
 
 PYBIND11_MODULE(libcache_config_creator_py_test, m) {
@@ -89,7 +101,8 @@ PYBIND11_MODULE(libcache_config_creator_py_test, m) {
     m.def("make_offload_test_cache",
           &makeOffloadTestCache,
           py::arg("fp8"),
-          py::arg("max_selected_rows") = 256);
+          py::arg("max_selected_rows") = 256,
+          py::arg("model_id") = 0);
 }
 
 }  // namespace rtp_llm::test
