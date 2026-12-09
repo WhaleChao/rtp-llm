@@ -30,6 +30,7 @@
 #include "rtp_llm/models_py/bindings/cuda/kernels/dsv4_top_k_per_row_prefill.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/deepselect_bf16.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/deepselect_fp32.h"
+#include "rtp_llm/models_py/bindings/cuda/RegisterNvlinkCommBindings.hpp"
 
 using namespace rtp_llm;
 
@@ -457,6 +458,7 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
 
 void registerBaseCudaBindings(py::module& rtp_ops_m) {
     registerBasicCudaOps(rtp_ops_m);
+    registerNvlinkCommBindings(rtp_ops_m);
     registerSelectTopkOp(rtp_ops_m);
     registerGroupTopKOp(rtp_ops_m);
     // RtpProcessGroup is deprecated, use rtp_llm.distribute.collective_torch instead

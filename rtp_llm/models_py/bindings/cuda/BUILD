@@ -196,6 +196,7 @@ cc_library(
     name = "cuda_bindings_base",
     hdrs = [
         "RegisterBaseBindings.hpp",
+        "RegisterNvlinkCommBindings.hpp",
     ],
     copts = copts(),
     deps = [
@@ -206,7 +207,12 @@ cc_library(
         "//rtp_llm/models_py/bindings/cuda/kernels:dsv4_top_k_per_row_prefill",
         ":cuda_bindings",
         "//rtp_llm/models_py/bindings/cuda/kernels:v41_quantization",
-    ],
+    ] + select({
+        "@//:using_ppu": [],
+        "//conditions:default": [
+            "//rtp_llm/models_py/bindings/cuda/kernels:nvlink_comm_kernels",
+        ],
+    }),
     visibility = ["//visibility:public"],
     alwayslink = 1,
 )

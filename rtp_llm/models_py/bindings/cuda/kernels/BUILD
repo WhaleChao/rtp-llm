@@ -477,6 +477,15 @@ cc_library(
 )
 
 cc_library(
+    name = "nvlink_comm_kernels",
+    srcs = ["nvlink_comm_kernels.cu"],
+    hdrs = ["nvlink_comm_kernels.h"],
+    deps = cuda_deps + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "user_buffers",
     srcs = ["user_buffer/user_buffers.cu"],
     hdrs = ["user_buffer/user_buffers.h"],
