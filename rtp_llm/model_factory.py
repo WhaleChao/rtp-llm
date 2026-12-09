@@ -124,6 +124,9 @@ class ModelFactory:
             moe_pure_tp_preshard=engine_config.load_config.moe_pure_tp_preshard,
             resident_weights_config=engine_config.load_config.resident_weights_config,
             ckpt_cache_config=_ckpt_cache_config(engine_config.load_config),
+            repeat_layer_weights=ModelFactory._repeat_layer_weights(
+                engine_config.load_config
+            ),
         )
         return model
 
@@ -263,6 +266,9 @@ class ModelFactory:
                 ckpt_cache_config=_ckpt_cache_config(engine_config.load_config),
                 weight_alias_owner=target_model if alias_names else None,
                 weight_alias_names=alias_names,
+                repeat_layer_weights=ModelFactory._repeat_layer_weights(
+                    engine_config.load_config
+                ),
             )
             aliased_local_bytes = 0
             for name in alias_names:
@@ -486,6 +492,13 @@ class ModelFactory:
 
         # Set model_name to engine_config.runtime_config.model_name (for backward compatibility)
         engine_config.runtime_config.model_name = model_config.model_name
+
+    @staticmethod
+    def _repeat_layer_weights(load_config) -> bool:
+        try:
+            return bool(load_config.repeat_layer_weights)
+        except AttributeError:
+            return False
 
     @staticmethod
     def create_propose_model_config(

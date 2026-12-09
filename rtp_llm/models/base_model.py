@@ -13,7 +13,6 @@ from typing import (
     Sequence,
     Type,
     Union,
-    cast,
     runtime_checkable,
 )
 
@@ -88,6 +87,7 @@ class BaseModel(object):
     kv_cache_config: KVCacheConfig
     fmha_config: FMHAConfig
     moe_config: MoeConfig
+    repeat_layer_weights: bool = False
 
     def __init__(
         self,
@@ -106,6 +106,7 @@ class BaseModel(object):
         moe_pure_tp_preshard: bool = False,
         resident_weights_config: Optional[ResidentWeightsConfig] = None,
         ckpt_cache_config: Optional[CkptCacheConfig] = None,
+        repeat_layer_weights: bool = False,
     ) -> None:
         """Initialize BaseModel with independent configuration objects.
         Args:
@@ -133,6 +134,11 @@ class BaseModel(object):
         self.force_cpu_load_weights = force_cpu_load_weights
         self.loader_recycle_handles = loader_recycle_handles
         self.moe_pure_tp_preshard = moe_pure_tp_preshard
+        self.repeat_layer_weights = repeat_layer_weights
+        if self.repeat_layer_weights:
+            logging.warning(
+                "REPEAT_LAYER_WEIGHTS ENABLED (UNSAFE BENCHMARK MODE: outputs are invalid)"
+            )
         self.resident_weights_config = (
             resident_weights_config or ResidentWeightsConfig()
         )
@@ -333,6 +339,11 @@ class BaseModel(object):
             self._resident_weights.finalize_after_initialize(self.py_model)
 
     def _create_resident_weights(self) -> Optional[ResidentWeights]:
+        if self.repeat_layer_weights:
+            logging.warning(
+                "resident weights disabled: not supported with repeat_layer_weights"
+            )
+            return None
         if not vmm.is_available(self.parallelism_config.local_rank):
             logging.warning(
                 "resident weights disabled: CUDA VMM with POSIX FD export is unavailable"
@@ -509,6 +520,7 @@ class BaseModel(object):
         ckpt_cache_config: Optional[CkptCacheConfig] = None,
         weight_alias_owner: Optional["BaseModel"] = None,
         weight_alias_names: Sequence[str] = (),
+        repeat_layer_weights: bool = False,
     ) -> "BaseModel":
         """Create model from independent configuration objects.
 
@@ -539,6 +551,7 @@ class BaseModel(object):
             moe_pure_tp_preshard=moe_pure_tp_preshard,
             resident_weights_config=resident_weights_config,
             ckpt_cache_config=ckpt_cache_config,
+            repeat_layer_weights=repeat_layer_weights,
         )
         if weight_alias_names and weight_alias_owner is None:
             raise ValueError(
@@ -711,4 +724,5 @@ class BaseModel(object):
             load_method=self.load_method,
             force_cpu_load_weights=self.force_cpu_load_weights,
             moe_pure_tp_preshard=self.moe_pure_tp_preshard,
+            repeat_layer_weights=self.repeat_layer_weights,
         )
