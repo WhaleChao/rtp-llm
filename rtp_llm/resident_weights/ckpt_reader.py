@@ -307,8 +307,11 @@ class _StreamPool:
     """Reusable pinned bounce buffers (with optional multi-NIC RDMA MRs) + CUDA events."""
 
     def __init__(self, device, ctx_ptrs=()):
-        self.device = torch.device(device)
-        self.is_cuda = self.device.type == "cuda" and torch.cuda.is_available()
+        dev = torch.device(device)
+        self.is_cuda = dev.type == "cuda" and torch.cuda.is_available()
+        if self.is_cuda and dev.index is None:
+            dev = torch.device("cuda", torch.cuda.current_device())
+        self.device = dev
         ptrs = (
             [ctx_ptrs]
             if (type(ctx_ptrs) is int and ctx_ptrs)
@@ -1037,40 +1040,52 @@ class CachedShardSource(LocalFileSource):
         tgs = _plan_shard_targets(o[2], o[1], filt, stacked)
         chunks = o[0].chunks
         wcap, blk, need_align = len(sp.bufs[0]), DIGEST_BLOCK_BYTES, self._need_digest()
-        srcs, shard_bytes, shard_tens, local_s, rdma_s, tcp_s = (
+        align_plan = need_align or not sp.has_rdma
+        srcs, shard_bytes, shard_tens, local_s, rdma_s, tcp_s, last_err = (
             set(),
             0,
             0,
             0.0,
             0.0,
             0.0,
+            "",
         )
+
+        def _fits_batch(chunk, s0, s1):
+            if s1 - s0 > wcap:
+                return False
+            if not align_plan and wcap >= 2 * blk:
+                ta0 = (s0 // blk) * blk
+                ta1 = min(chunk.length, ((s1 + blk - 1) // blk) * blk)
+                return ta1 - ta0 <= wcap
+            return True
+
         ops, idx = [], 0
         while idx < len(tgs):
             off0, sz0 = tgs[idx][1], tgs[idx][2]
             c = _containing_chunk(chunks, off0, sz0) if sz0 > 0 else None
             if c is not None and not c.is_local and sz0 > 0:
                 r0 = off0 - c.offset
-                if need_align:
+                if align_plan:
                     a0 = (r0 // blk) * blk
                     a1 = min(c.length, ((r0 + sz0 + blk - 1) // blk) * blk)
                 else:
                     a0, a1 = r0, r0 + sz0
-                if 0 <= r0 and a1 - a0 <= wcap:
+                if 0 <= r0 and _fits_batch(c, a0, a1):
                     ce, ei = r0 + sz0, idx + 1
                     while ei < len(tgs):
                         no, ns = tgs[ei][1], tgs[ei][2]
                         nr = no - c.offset
                         na1 = (
                             min(c.length, ((nr + ns + blk - 1) // blk) * blk)
-                            if need_align
+                            if align_plan
                             else (nr + ns)
                         )
                         if ns > 0 and (
                             nr < a0
                             or no + ns > c.offset + c.length
                             or nr - ce > _COALESCE_GAP_BYTES
-                            or na1 - a0 > wcap
+                            or not _fits_batch(c, a0, na1)
                         ):
                             break
                         if ns > 0:
@@ -1110,7 +1125,7 @@ class CachedShardSource(LocalFileSource):
             return False, a0, "", rs, ts, st or "tcp_fail"
 
         def _consume_run(run):
-            nonlocal rdma_s, tcp_s, shard_bytes, shard_tens
+            nonlocal rdma_s, tcp_s, shard_bytes, shard_tens, last_err
             if not (sp.has_rdma and len(sp.bufs) >= 2 and len(run) >= 2):
                 for _tag, c, a0, a1, batch in run:
                     slot = sp._next()
@@ -1119,6 +1134,7 @@ class CachedShardSource(LocalFileSource):
                     tcp_s += ts
                     if not ok:
                         sp.mark_slot(slot)
+                        last_err = err
                         raise RuntimeError(
                             f"remote coalesced read failed ({err}) for {batch[0][0]}"
                         )
@@ -1139,37 +1155,39 @@ class CachedShardSource(LocalFileSource):
             pipe = _SlotPipe(len(sp.bufs))
 
             def _produce():
+                slot = None
+                cur_batch = run[0][4]
                 try:
-                    if sp.is_cuda:
+                    if sp.is_cuda and sp.device.index is not None:
                         torch.cuda.set_device(sp.device)
                     for _tag, c, a0, a1, batch in run:
+                        cur_batch = batch
                         slot = pipe.acquire_free()
                         if slot is None:
                             return
-                        try:
-                            if sp.is_cuda:
-                                sp.sync_slot(slot)
-                            ok, base_off, src_u, rs, ts, err = _fetch_batch(
-                                c, a0, a1, slot
-                            )
-                        except BaseException as exc:
-                            pipe.release_free(slot)
-                            pipe.put_ready(
-                                (False, -1, 0, 0, "", 0.0, 0.0, batch, str(exc))
-                            )
-                            return
+                        if sp.is_cuda:
+                            sp.sync_slot(slot)
+                        ok, base_off, src_u, rs, ts, err = _fetch_batch(c, a0, a1, slot)
                         if not ok:
                             pipe.release_free(slot)
+                            slot = None
                             pipe.put_ready((False, -1, 0, 0, "", rs, ts, batch, err))
                             return
+                        s, slot = slot, None
                         pipe.put_ready(
-                            (True, slot, c.offset, base_off, src_u, rs, ts, batch, "")
+                            (True, s, c.offset, base_off, src_u, rs, ts, batch, "")
                         )
+                except BaseException as exc:
+                    if slot is not None:
+                        pipe.release_free(slot)
+                        slot = None
+                    pipe.put_ready((False, -1, 0, 0, "", 0.0, 0.0, cur_batch, str(exc)))
                 finally:
                     pipe.put_ready(None)
 
             pf = threading.Thread(target=_produce, name="ckpt_prefetch", daemon=True)
             pf.start()
+            done = 0
             try:
                 while True:
                     item = pipe.get_ready()
@@ -1179,6 +1197,7 @@ class CachedShardSource(LocalFileSource):
                     rdma_s += rs
                     tcp_s += ts
                     if not ok:
+                        last_err = err
                         raise RuntimeError(
                             f"remote coalesced read failed ({err}) for {batch[0][0]}"
                         )
@@ -1196,6 +1215,12 @@ class CachedShardSource(LocalFileSource):
                     finally:
                         sp.mark_slot(slot)
                         pipe.release_free(slot)
+                    done += 1
+                if done != len(run):
+                    last_err = "prefetch_truncated"
+                    raise RuntimeError(
+                        f"remote coalesced prefetch exited early ({done}/{len(run)})"
+                    )
             finally:
                 pipe.close()
                 pf.join()
@@ -1237,6 +1262,7 @@ class CachedShardSource(LocalFileSource):
                 metrics["rdma_s"] = rdma_s
                 metrics["tcp_s"] = tcp_s
                 metrics["empty"] = len(tgs) == 0
+                metrics["last_err"] = last_err
 
     def load_file_tensors(self, path, device):
         dt0 = time.monotonic()
@@ -1568,11 +1594,16 @@ class CachedShardSource(LocalFileSource):
                             src_lbl = "local"
                         _record_slow(path, src_lbl, sh_el, sh_b, sh_t)
                     if failed:
-                        try:
-                            if self._client.last_rdma_status() == "cooldown":
-                                stats["fb_cd"] += 1
-                        except AttributeError:
-                            pass
+                        cd_hit = (
+                            sm["last_err"] if "last_err" in sm else ""
+                        ) == "cooldown"
+                        if not cd_hit:
+                            try:
+                                cd_hit = self._client.last_rdma_status() == "cooldown"
+                            except AttributeError:
+                                cd_hit = False
+                        if cd_hit:
+                            stats["fb_cd"] += 1
                         yield from _fallback(path, yielded, hdr_info=hdr_info)
             finally:
                 if sp is not None:

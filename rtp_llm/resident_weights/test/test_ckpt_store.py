@@ -1936,6 +1936,70 @@ class DistributedClusterTest(tu.CkptTestBase):
             self.assertEqual(opened, ["mlx5_bond_0", "mlx5_bond_4"])
             self.assertEqual(len(ctxs_fb), 2)
 
+        # 4. Partial primary destroy followed by qp_connect failure on eqps must not double-destroy QPs.
+        destroyed4, closed4 = [], []
+        qids = iter([101, 201, 102, 202])
+
+        def qp_create_4(cp, inf):
+            qid = next(qids)
+            return qid, {
+                "qpn": qid,
+                "psn": 1,
+                "lid": 0,
+                "gid": inf.gid_hex,
+                "mtu": 5,
+                "dev": f"bond_{cp}",
+            }
+
+        def qp_connect_4(qp, _peer):
+            if qp == 201:
+                raise OSError("extra_boom")
+
+        dummy_sock = type(
+            "Sock4",
+            (),
+            {
+                "close": lambda self: closed4.append(True),
+                "setsockopt": lambda *_: None,
+            },
+        )()
+        partial_rep = {
+            "status": "OK",
+            "qpn": 1,
+            "psn": 1,
+            "lid": 0,
+            "gid": c_inf.gid_hex,
+            "mtu": 5,
+            "rails": [{"qpn": 1, "psn": 1, "lid": 0, "gid": c_inf.gid_hex, "mtu": 5}],
+            "extra_rails": [
+                {"qpn": 2, "psn": 1, "lid": 0, "gid": c_inf.gid_hex, "mtu": 5}
+            ],
+        }
+        with patch.multiple(
+            ckpt_rdma,
+            close_ctx=nop,
+            rail_key=lambda inf: inf.device_name,
+            rail_qps_per_dev=lambda _inf: 2,
+            qp_create=qp_create_4,
+            qp_connect=qp_connect_4,
+            qp_destroy=destroyed4.append,
+        ):
+            cli4 = cs.CkptCacheClient(
+                tu.unique_socket("ddest"), 2.0, True, auth_token=tok
+            )
+            cli4._rdma_init = True
+            cli4._rdma_ctxs = [(200, c_inf), (201, c_inf)]
+            try:
+                with patch.object(
+                    cli4, "_rpc", return_value=(dummy_sock, partial_rep, b"")
+                ):
+                    self.assertIsNone(cli4._get_rdma_peer("127.0.0.5", 61234))
+            finally:
+                cli4.close()
+        self.assertEqual(closed4, [True])
+        self.assertEqual(len(destroyed4), 4)
+        self.assertEqual(set(destroyed4), {101, 102, 201, 202})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -211,18 +211,18 @@ class CkptCacheGpuTest(tu.CkptTestBase):
             socks, nodes = self.c4(**opts)
             mf = os.path.join(_QWEN25_PATH, "model.safetensors")
             ident = cs.stat_file_identity(mf)
-            own = (
-                cs.select_owner(
-                    f"{cs.make_file_key(*ident)}:0",
-                    nodes[0]._active_ring(True),
-                    ident[2],
-                )
-                if ident
-                else None
-            )
-            use_sock = (
-                socks[1] if (own and own["peer_id"] == nodes[0].peer_id) else socks[0]
-            )
+            owner_pids = set()
+            if ident is not None:
+                fkey = cs.make_file_key(*ident)
+                for _i, _o, _l, _ck, _h, own in nodes[0]._route_layout(
+                    fkey, ident[2], nodes[0]._active_ring(True)
+                ):
+                    if own is not None:
+                        owner_pids.add(own["peer_id"])
+            non_owners = [
+                s for s, n in zip(socks, nodes) if n.peer_id not in owner_pids
+            ]
+            use_sock = non_owners[0] if non_owners else socks[0]
             sr = create_shard_reader(socket_name=use_sock, timeout_s=15.0)
             try:
                 cms, csig = run_load(sr)
@@ -239,7 +239,8 @@ class CkptCacheGpuTest(tu.CkptTestBase):
         self.assertTrue(
             res["tcp"][2]["remote_hits"] > 0
             and res["tcp"][2]["rdma_hits"] == 0
-            and res["rdma"][2]["rdma_hits"] > 0
+            and res["rdma"][2]["rdma_hits"] > 0,
+            f"unexpected stats: tcp={res['tcp'][2]} rdma={res['rdma'][2]}",
         )
         print(
             f"[ckpt_bench] nas={nas_ms:.1f}ms tcp={res['tcp'][:2]} rdma={res['rdma'][:2]}",

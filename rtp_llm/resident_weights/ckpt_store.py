@@ -66,7 +66,13 @@ _FILL_TLS = threading.local()
 
 _opt = lambda m, k, d=None: m[k] if k in m else d
 _norm_ip = lambda a: a.strip()[7:] if a.strip().startswith("::ffff:") else a.strip()
-_destroy_qps = lambda qps: [ckpt_rdma.qp_destroy(q) for q in qps]
+
+
+def _destroy_qps(qps):
+    for q in dict.fromkeys(q for q in qps if q):
+        ckpt_rdma.qp_destroy(q)
+
+
 close_fds = lambda fds: store._close([fd for fd in fds if fd >= 0])
 
 
@@ -1346,8 +1352,10 @@ class CkptCacheClient:
                 req["extra_rails"] = ehs
             sock, rep, _ = self._rpc(host, port, req, True)
             if _opt(rep, "status") != "OK":
-                sock.close()
+                _qclose(sock)
+                sock = None
                 _destroy_qps(all_qps)
+                all_qps = []
                 if _opt(rep, "status") == "FALLBACK_TCP":
                     rsn = str(_opt(rep, "reason", ""))
                     logging.warning(
@@ -1370,20 +1378,24 @@ class CkptCacheClient:
             k = min(len(qps), len(rrs))
             [ckpt_rdma.qp_connect(qps[i], rrs[i]) for i in range(k)]
             _destroy_qps(qps[k:])
+            all_qps = qps[:k] + eqps
             rails = [(created[i][0], qps[i]) for i in range(k)]
             errs = _opt(rep, "extra_rails")
             errs = errs if type(errs) is list else []
             ek = min(len(eqps), len(errs))
             [ckpt_rdma.qp_connect(eqps[i], errs[i]) for i in range(ek)]
             _destroy_qps(eqps[ek:])
+            all_qps = qps[:k] + eqps[:ek]
             rails.extend((extra[i][0], eqps[i]) for i in range(ek))
             peer = [sock, rails, threading.Lock(), {}, 0]
             with self._rdma_lock:
                 prev = _opt(self._rdma_peers, key)
                 if prev is not None:
+                    sock, all_qps = None, []
                     _close_peer(peer)
                     return prev
                 self._rdma_peers[key] = peer
+                sock, all_qps = None, []
             logging.info(
                 "ckpt_cache RDMA connected peer=%s:%d rails=%d elapsed=%.3fs",
                 host,

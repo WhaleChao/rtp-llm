@@ -1119,6 +1119,156 @@ class CkptCacheReaderTest(tu.CkptTestBase):
             finally:
                 rdr_u.close_all()
 
+        # 4. Unaligned RDMA->TCP fallback keeps block-aligned span <= wcap.
+        p_tb = self.wb("tcp_bound.safetensors", b"")
+        tb_ts = {
+            f"tb{i}": torch.arange(i * 1000, i * 1000 + 1000, dtype=torch.float32)
+            for i in range(6)
+        }
+        safetensors.torch.save_file(tb_ts, p_tb)
+        _fk_tb, _ref_tb, plan_tb = tu.make_remote_plan(p_tb, "127.0.0.1", 61234)
+        cli_tb = cs.CkptCacheClient(
+            tu.unique_socket("tb"),
+            2.0,
+            True,
+            auth_token="tok",
+            verify_rdma_digests=False,
+        )
+        cli_tb._rdma_init = True
+        cli_tb._rdma_ctxs = [(10, None)]
+        rdr_tb = CachedShardSource(cli_tb)
+        tcp_spans = []
+
+        def rec_tcp(c, _pl, ta0, tlen, acq, on_chunk):
+            del c
+            mv = acq()
+            tcp_spans.append((ta0, tlen, len(mv)))
+            with open(p_tb, "rb") as rf:
+                rf.seek(ta0)
+                mv[:tlen] = rf.read(tlen)
+            on_chunk(0, 0, tlen)
+            return True
+
+        class Wcap8KSP(FakeStreamPool):
+            def __init__(self, _dev, _ptrs):
+                self.bufs = [torch.empty(8192, dtype=torch.uint8) for _ in range(3)]
+                self.mvs = [memoryview(b.numpy()) for b in self.bufs]
+                self.evs = [None, None, None]
+                self._idx = -1
+
+        with patch.object(ckpt_rdma, "close_ctx", return_value=None):
+            try:
+                with patch.object(cr, "DIGEST_BLOCK_BYTES", 4096), patch.object(
+                    cli_tb, "cluster_capacity", return_value=(0, 0, 0, 0)
+                ), patch.object(
+                    cli_tb, "rdma_context_ptrs", return_value=[10]
+                ), patch.object(
+                    cli_tb, "lookup_shard", return_value=plan_tb
+                ), patch.object(
+                    cli_tb, "release_shard_leases", return_value=None
+                ), patch.object(
+                    cli_tb, "read_remote_range_rdma", return_value=False
+                ), patch.object(
+                    cli_tb, "stream_remote_range", side_effect=rec_tcp
+                ), patch(
+                    "rtp_llm.resident_weights.ckpt_reader._StreamPool", Wcap8KSP
+                ), patch(
+                    "rtp_llm.resident_weights.ckpt_reader.safe_open",
+                    side_effect=AssertionError("safe_open must not run on bounded TCP"),
+                ), self.assertLogs(
+                    level="INFO"
+                ) as tb_logs:
+                    got_tb = dict(rdr_tb.iter_safetensors([p_tb], "cpu"))
+                    for k, v in tb_ts.items():
+                        self.assertTrue(torch.equal(got_tb[k], v))
+                    self.assertGreaterEqual(len(tcp_spans), 4)
+                    for _ta0, tlen, cap in tcp_spans:
+                        self.assertLessEqual(tlen, cap)
+                        self.assertLessEqual(tlen, 8192)
+                    self.assertTrue(
+                        any("tcp=1" in l and "fallback=0" in l for l in tb_logs.output)
+                    )
+            finally:
+                rdr_tb.close_all()
+
+        # 5. _StreamPool normalizes unindexed 'cuda', _produce early failure doesn't truncate, and cooldown increments fb_cd.
+        ev_stub = type(
+            "EvStub", (), {"synchronize": lambda s: None, "record": lambda s: None}
+        )
+        orig_empty = torch.empty
+        with patch.object(torch.cuda, "is_available", return_value=True), patch.object(
+            torch.cuda, "current_device", return_value=2
+        ), patch.object(torch.cuda, "Event", side_effect=ev_stub), patch.object(
+            torch,
+            "empty",
+            side_effect=lambda *a, **kw: orig_empty(
+                *a, **{k: v for k, v in kw.items() if k != "pin_memory"}
+            ),
+        ), patch.object(
+            cr, "_CUDA_BOUNCE_BYTES", 4096
+        ):
+            sp_norm = cr._StreamPool(torch.device("cuda"), ())
+            try:
+                self.assertEqual(sp_norm.device, torch.device("cuda", 2))
+            finally:
+                sp_norm.close()
+
+        class CudaFlagFakeSP(SmallFakeSP):
+            def __init__(self, _dev, _ptrs):
+                super().__init__(_dev, _ptrs)
+                self.is_cuda = True
+                self.device = torch.device("cuda", 0)
+
+        rdr_e = CachedShardSource(cli)
+        try:
+            with patch.object(
+                cli, "cluster_capacity", return_value=(0, 0, 0, 0)
+            ), patch.object(cli, "rdma_context_ptrs", return_value=[10]), patch.object(
+                cli, "lookup_shard", return_value=plan
+            ), patch.object(
+                cli, "release_shard_leases", return_value=None
+            ), patch.object(
+                torch.cuda, "set_device", side_effect=RuntimeError("set_dev_boom")
+            ), patch(
+                "rtp_llm.resident_weights.ckpt_reader._StreamPool", CudaFlagFakeSP
+            ), self.assertLogs(
+                level="INFO"
+            ) as err_logs:
+                got_e = dict(rdr_e.iter_safetensors([p_pf], "cpu"))
+                for k, v in ts.items():
+                    self.assertTrue(torch.equal(got_e[k], v))
+                self.assertTrue(
+                    any("ckpt_cache iter fallback" in l for l in err_logs.output)
+                )
+        finally:
+            rdr_e.close_all()
+
+        def cd_fail(*_a, **_kw):
+            cli._set_tls(last_rdma_status="cooldown")
+            return False
+
+        rdr_cd = CachedShardSource(cli)
+        try:
+            with patch.object(
+                cli, "cluster_capacity", return_value=(0, 0, 0, 0)
+            ), patch.object(cli, "rdma_context_ptrs", return_value=[10]), patch.object(
+                cli, "lookup_shard", return_value=plan
+            ), patch.object(
+                cli, "release_shard_leases", return_value=None
+            ), patch.object(
+                cli, "read_remote_range_rdma", side_effect=cd_fail
+            ), patch(
+                "rtp_llm.resident_weights.ckpt_reader._StreamPool", SmallFakeSP
+            ), self.assertLogs(
+                level="INFO"
+            ) as cd_logs:
+                got_cd = dict(rdr_cd.iter_safetensors([p_pf], "cpu"))
+                for k, v in ts.items():
+                    self.assertTrue(torch.equal(got_cd[k], v))
+                self.assertTrue(any("fallback=1[cd=1]" in l for l in cd_logs.output))
+        finally:
+            rdr_cd.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()
