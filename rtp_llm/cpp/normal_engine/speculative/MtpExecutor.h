@@ -165,7 +165,10 @@ protected:
     SamplerOutput sampleDSparkDraft(const StreamGroups&  stream_groups,
                                     const torch::Tensor& base_logits,
                                     const torch::Tensor& anchors,
-                                    const torch::Tensor& confidence_hidden_logits = torch::Tensor());
+                                    const torch::Tensor& confidence_hidden_logits = torch::Tensor(),
+                                    const torch::Tensor& propose_hidden_states    = {},
+                                    const torch::Tensor& f_rnn                    = {},
+                                    bool                 allow_point_mass_greedy  = false);
     struct DSparkVerifyPlan {
         // -1 means the original full-width path (full budget, or no plan).
         int64_t                           draft_budget = -1;
@@ -363,6 +366,7 @@ private:
     std::deque<DSparkBudgetObservation> dspark_budget_observations_;
     int64_t                             dspark_last_budget_batch_ = -1;
     int                                 dspark_last_budget_       = -1;
+    speculative::DSparkMarkovRuntimeWeights dspark_runtime_;
     // The two wrappers keep stable runtime roles. Ordinary MTP uses decode and
     // post-verify prefill roles; DSpARK supplies propose and commit construction
     // parameters to the same two slots.

@@ -1549,6 +1549,13 @@ class W:
     # V4.1 acceptance-rate predictor: [1, hidden + markov_rank]. Checkpoint BF16
     # is loaded as FP32; enabling confidence requires this checkpoint tensor.
     dspark_confidence_head = "dspark_confidence_head.weight"
+    dspark_rnn_proj_w = "dspark_rnn_proj.weight"
+    dspark_rnn_proj_b = "dspark_rnn_proj.bias"
+    dspark_hidden_out_w = "dspark_hidden_out.weight"
+    dspark_hidden_out_b = "dspark_hidden_out.bias"
+    dspark_logit_softcap = "dspark_logit_softcap"
+    dspark_multimax_ranges = "dspark_multimax_ranges"
+    dspark_multimax_ts = "dspark_multimax_ts"
 
     gpt_style_tp_strategy: Dict[str, Any] = {
         embedding: sp_neg1,
@@ -1775,6 +1782,13 @@ class W:
         dspark_markov_w1: sp_id,
         dspark_markov_w2: sp_id,
         dspark_confidence_head: sp_id,
+        dspark_rnn_proj_w: sp_id,
+        dspark_rnn_proj_b: sp_id,
+        dspark_hidden_out_w: sp_id,
+        dspark_hidden_out_b: sp_id,
+        dspark_logit_softcap: sp_id,
+        dspark_multimax_ranges: sp_id,
+        dspark_multimax_ts: sp_id,
     }
 
     weights_list = [

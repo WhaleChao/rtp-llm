@@ -887,5 +887,25 @@ std::string finishDSparkCachePublication(ModelBase*                       target
     return error;
 }
 
+void prepareTargetTopkBus(const pybind11::object& py_sp_model, const GroupedCacheLayerLayout& target_layout) {
+    if (py_sp_model.is_none()) {
+        return;
+    }
+    size_t max_target_n_blocks = 0;
+    for (const auto& [tag, group] : target_layout.groups()) {
+        (void)tag;
+        for (const auto& layer : group.layers()) {
+            if (layer.kv_addr.defined() && layer.kv_addr.dim() > 0) {
+                max_target_n_blocks = std::max(max_target_n_blocks, static_cast<size_t>(layer.kv_addr.size(0)));
+                break;
+            }
+        }
+    }
+    pybind11::gil_scoped_acquire gil;
+    if (pybind11::hasattr(py_sp_model, "prepare_target_topk_bus")) {
+        py_sp_model.attr("prepare_target_topk_bus")(max_target_n_blocks);
+    }
+}
+
 }  // namespace mtp
 }  // namespace rtp_llm

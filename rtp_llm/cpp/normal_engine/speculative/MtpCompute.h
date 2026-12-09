@@ -163,5 +163,8 @@ std::string finishDSparkCachePublication(ModelBase*                       target
                                          torch::Tensor&                   status,
                                          const std::function<bool(bool)>& reduce_status = {});
 
+/** Tell the Python draft model how many KV blocks the target pool has so it can size its target top-k bus. */
+void prepareTargetTopkBus(const pybind11::object& py_sp_model, const GroupedCacheLayerLayout& target_layout);
+
 }  // namespace mtp
 }  // namespace rtp_llm
