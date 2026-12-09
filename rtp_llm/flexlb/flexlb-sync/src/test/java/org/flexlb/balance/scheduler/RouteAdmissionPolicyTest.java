@@ -172,7 +172,17 @@ class RouteAdmissionPolicyTest {
     @Test
     void unknownEngineCursorCannotProveOvertakeOfBlockedHead() {
         GroupPlanner.Item head = item(1L, 50, 1L, 100L);
-        WorkSnapshot unknownWork = RouteProjectionTestSupport.work(List.of(), List.of(), 1L);
+        WorkSnapshot unknownWork =
+                new WorkSnapshot(
+                        RouteProjectionTestSupport.NOW_MS,
+                        List.of(),
+                        List.of(
+                                new WorkSnapshot.BatchWork(
+                                        7L,
+                                        List.of("7"),
+                                        WorkSnapshot.Phase.ENGINE_RUNNING,
+                                        OptionalLong.empty())),
+                        0L);
         RouteProjection.Candidate result =
                 project(
                         blockedQueue(

@@ -560,6 +560,7 @@ public final class PrefillState {
             lastCompletedRunningBatchComputeTokens = 0L;
             unobservedDispatches = 0L; unknownEngineRequestCount = 0L;
             latestActivity = null ;
+            foreignRunningSinceMs.clear();
             committedWorkCapture = null;
             recordMutationUnderLock();
         } finally {
@@ -949,7 +950,27 @@ public final class PrefillState {
                             batch.servicePhase,
                             OptionalLong.of(batch.remainingAt(nowMs))));
         }
-        return new WorkCapture(nowMs, individual, batches, unknownEngineRequestCount);
+        List<WorkSnapshot.ForeignWork> foreignRequests;
+        if (latestActivity == null || latestActivity.foreignWorkSpecs.isEmpty()) {
+            foreignRequests = List.of();
+        } else {
+            foreignRequests = new ArrayList<>(latestActivity.foreignWorkSpecs.size());
+            for (ForeignWorkSpec spec : latestActivity.foreignWorkSpecs) {
+                long elapsedMs = 0L;
+                if (spec.phase() == Phase.ENGINE_RUNNING) {
+                    long startedAtMs = foreignRunningSinceMs.getOrDefault(spec.requestId(), nowMs);
+                    elapsedMs = Math.max(0L, nowMs - startedAtMs);
+                }
+                foreignRequests.add(
+                        new WorkSnapshot.ForeignWork(
+                                spec.requestId(),
+                                spec.phase(),
+                                spec.seqLen(),
+                                spec.hitCache(),
+                                elapsedMs));
+            }
+        }
+        return new WorkCapture(nowMs, individual, batches, unknownEngineRequestCount, foreignRequests);
     }
 
     private static long individualRemaining(RequestEntry entry, long nowMs) {
@@ -2032,6 +2053,7 @@ private long tokenWork;
         private final long capturedAtMs;
         private final List<WorkSnapshot.RequestWork> requests;
         private final List<WorkSnapshot.BatchWork> batches;
+        private final List<WorkSnapshot.ForeignWork> foreignRequests;
         private final long unknownRequestCount;
         private volatile WorkSnapshot materialized;
 
@@ -2039,11 +2061,13 @@ private long tokenWork;
                 long capturedAtMs,
                 List<WorkSnapshot.RequestWork> requests,
                 List<WorkSnapshot.BatchWork> batches,
-                long unknownRequestCount) {
+                long unknownRequestCount,
+                List<WorkSnapshot.ForeignWork> foreignRequests) {
             this.capturedAtMs = capturedAtMs;
             this.requests = List.copyOf(requests);
             this.batches = List.copyOf(batches);
             this.unknownRequestCount = unknownRequestCount;
+            this.foreignRequests = List.copyOf(foreignRequests);
         }
 
         /** Shared lazy projection; callers never hold the endpoint ownership lock. */
@@ -2080,7 +2104,8 @@ private long tokenWork;
                                     capturedAtMs,
                                     orderedRequests,
                                     orderedBatches,
-                                    unknownRequestCount);
+                                    unknownRequestCount,
+                                    foreignRequests);
                 }
                 return materialized;
             }
@@ -2389,30 +2414,41 @@ private ActiveObservations prepareActiveObservationsUnderLock(
                 detailedWaitingCount++;
             }
         }
+        List<ForeignWorkSpec> foreignWorkSpecs =
+                unknownDetailed.isEmpty() ? List.of() : new ArrayList<>(unknownDetailed.size());
         for (var foreignEntry : unknownDetailed.entrySet()) {
             WorkerStatus.TaskObservation task = foreignEntry.getValue();
+            long seqLen = task.inputLength();
+            long hit = seqLen > 0L ? Math.max(0L, Math.min(task.prefixLength(), seqLen)) : 0L;
+            Phase foreignPhase =
+                    task.phase() == TaskPhase.RUNNING ? Phase.ENGINE_RUNNING : Phase.ENGINE_QUEUED;
+            if (seqLen > 0L) {
+                foreignWorkSpecs.add(
+                        new ForeignWorkSpec(foreignEntry.getKey(), foreignPhase, seqLen, hit));
+            }
             if (task.phase() == TaskPhase.RUNNING) {
                 runningIds.add(foreignEntry.getKey());
-                long seqLen = Math.max(0L, task.inputLength());
-                long hit = Math.max(0L, Math.min(task.prefixLength(), seqLen));
                 if (seqLen > 0L) {
                     runningItems.add(new PrefillBatchFeatures.Item(seqLen, hit));
                 }
             } else {
                 detailedWaitingCount++;
                 foreignWaitingCount++;
-                if (task.inputLength() > 0L) {
-                    long foreignCompute = Math.max(0L, task.inputLength() - Math.max(0L, task.prefixLength()));
+                if (seqLen > 0L) {
+                    long foreignCompute = Math.max(0L, seqLen - hit);
                     foreignWaitingComputeTokens = saturatedAdd(foreignWaitingComputeTokens, foreignCompute);
                 }
             }
+        }
+        if (foreignWorkSpecs.size() > 1) {
+            foreignWorkSpecs.sort(Comparator.comparing(ForeignWorkSpec::requestId));
         }
         long unreportedWaitingCount = Math.max(0L, waiting - detailedWaitingCount);
         Set<String> immutableRunningIds = runningIds.isEmpty() ? Set.of() : Set.copyOf(runningIds);
         PrefillBatchFeatures runningFeatures = runningItems.isEmpty() ? null : new PrefillBatchFeatures(runningItems);
         return new ActiveObservations(unknownCount, waiting, running, knownObserved, unknownDetailed,
                 foreignWaitingComputeTokens, foreignWaitingCount, unreportedWaitingCount,
-                immutableRunningIds, runningFeatures);
+                immutableRunningIds, runningFeatures, List.copyOf(foreignWorkSpecs));
     }
 
 private void recordCompletedRunningBatchUnderLock(long nowMs) {
@@ -2430,15 +2466,33 @@ private void recordCompletedRunningBatchUnderLock(long nowMs) {
         lastCompletedRunningBatchComputeTokens = computeTokens;
     }
 
-private ActivityPublication publishActivityUnderLock(ActiveObservations activity, long nowMs) {
+    private ActivityPublication publishActivityUnderLock(ActiveObservations activity, long nowMs) {
         requireLock();
         boolean wasAvailable = waitingCapacityAvailable;
         ActiveObservations previous = latestActivity;
+        boolean foreignWorkChanged = previous == null
+                || !previous.foreignWorkSpecs.equals(activity.foreignWorkSpecs);
         boolean dispatchChanged = previous == null
                 || previous.foreignWaitingComputeTokens != activity.foreignWaitingComputeTokens
                 || previous.foreignWaitingCount != activity.foreignWaitingCount
                 || previous.unreportedWaitingCount != activity.unreportedWaitingCount
-                || !currentRunningIds.equals(activity.runningIds);
+                || !currentRunningIds.equals(activity.runningIds)
+                || foreignWorkChanged;
+
+        if (foreignWorkChanged) {
+            if (activity.foreignWorkSpecs.isEmpty()) {
+                foreignRunningSinceMs.clear();
+            } else {
+                Set<String> runningForeignIds = new HashSet<>();
+                for (ForeignWorkSpec spec : activity.foreignWorkSpecs) {
+                    if (spec.phase() == Phase.ENGINE_RUNNING) {
+                        runningForeignIds.add(spec.requestId());
+                        foreignRunningSinceMs.putIfAbsent(spec.requestId(), nowMs);
+                    }
+                }
+                foreignRunningSinceMs.keySet().retainAll(runningForeignIds);
+            }
+        }
 
         activity.owned.forEach((id, task) -> {
             RequestEntry entry = requests.get(id);
@@ -2489,7 +2543,10 @@ private ActivityPublication publishActivityUnderLock(ActiveObservations activity
 private record ActivityPublication(boolean waitingReopened, boolean dispatchInputsChanged) {
     }
 
-private record ActiveObservations(
+    private record ForeignWorkSpec(String requestId, Phase phase, long seqLen, long hitCache) {
+    }
+
+    private record ActiveObservations(
             long unknownCount,
             long reportedWaiting,
             long reportedRunning,
@@ -2499,7 +2556,8 @@ private record ActiveObservations(
             long foreignWaitingCount,
             long unreportedWaitingCount,
             Set<String> runningIds,
-            PrefillBatchFeatures runningFeatures) {
+            PrefillBatchFeatures runningFeatures,
+            List<ForeignWorkSpec> foreignWorkSpecs) {
     }
 
 private boolean observeEngineQueueReleaseUnderLock(
@@ -2881,6 +2939,8 @@ private long localPendingRouteCount;
 private long localPendingRouteComputeTokens;
 
 private ActiveObservations latestActivity;
+
+private final Map<String, Long> foreignRunningSinceMs = new HashMap<>();
 
 private volatile boolean waitingCapacityAvailable;
 

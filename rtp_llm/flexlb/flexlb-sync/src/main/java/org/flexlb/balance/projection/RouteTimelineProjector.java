@@ -102,7 +102,7 @@ final class RouteTimelineProjector {
             return unavailable(predictionFailure.detail("SINGLE_PREDICTION_FAILED"));
         }
 
-        if (committed.hasUnknownWork()) {
+        if (committed.hasUnmodeledBatchWork()) {
             if (containsActiveRequest(queue, requestId)) {
                 return unavailable("INCOMING_ALREADY_ACTIVE");
             }
@@ -117,7 +117,7 @@ final class RouteTimelineProjector {
             return unmodeledEngineWork(incomingPrefillMs);
         }
 
-        long committedMs = knownRemainingWorkMsAt(committed, projectionAtMs);
+        long committedMs = committedRemainingWorkMsAt(committed, projectionAtMs, predictions);
 
         /*
          * With no active endpoint queue, known committed work only advances
@@ -364,9 +364,17 @@ final class RouteTimelineProjector {
                 "ENGINE_WORK_UNOBSERVABLE");
     }
 
-    /** Remaining committed work normalized to the projection's common clock. */
-    private static long knownRemainingWorkMsAt(WorkSnapshot committed, long projectionAtMs) {
-        return committed.knownRemainingWorkMsAt(projectionAtMs);
+    /** Remaining committed and detailed foreign engine work normalized to the projection's common clock. */
+    private static long committedRemainingWorkMsAt(
+            WorkSnapshot committed, long projectionAtMs, PredictionBoundary predictions) {
+        long total = committed.knownRemainingWorkMsAt(projectionAtMs);
+        if (committed.foreignRequests().isEmpty()) {
+            return total;
+        }
+        long foreignMs =
+                committed.foreignRemainingWorkMsAt(
+                        projectionAtMs, predictions.evaluator.snapshotIdentity(), predictions);
+        return saturatedAdd(total, foreignMs);
     }
 
     private RouteProjection.CandidateView projectIdleSingleton(
@@ -667,7 +675,8 @@ final class RouteTimelineProjector {
      * Predictor failures remain distinguishable from invalid returned values,
      * while every numeric output is validated before it reaches scheduling.
      */
-    private static final class PredictionBoundary implements RouteProjection.Predictions {
+    private static final class PredictionBoundary
+            implements RouteProjection.Predictions, WorkSnapshot.ForeignDurationPricer {
         private PrefillTimePredictor.Evaluator evaluator;
         private Object cachedSingleSnapshot;
 
@@ -739,6 +748,11 @@ final class RouteTimelineProjector {
             return committedGroupDurationMs(singletonBatchPlanningDurationMs(seqLen, hitCache));
         }
 
+        @Override
+        public long estimateMs(long seqLen, long hitCache) {
+            return singleMsUncached(seqLen, hitCache);
+        }
+
         private void reset(PrefillTimePredictor.Evaluator evaluator) {
             this.evaluator = evaluator;
             // Prediction caches are keyed by immutable model snapshot and
@@ -753,15 +767,18 @@ final class RouteTimelineProjector {
                     && cachedHitCache == hitCache) {
                 return cachedSingleMs;
             }
+            long predicted = singleMsUncached(seqLen, hitCache);
+            cachedSingleSnapshot = snapshot;
+            cachedSeqLen = seqLen;
+            cachedHitCache = hitCache;
+            cachedSingleMs = predicted;
+            return predicted;
+        }
+
+        private long singleMsUncached(long seqLen, long hitCache) {
             try {
-                long predicted =
-                        PrefillPredictionBoundary.predictSingleRequestMs(
-                                evaluator, seqLen, hitCache);
-                cachedSingleSnapshot = snapshot;
-                cachedSeqLen = seqLen;
-                cachedHitCache = hitCache;
-                cachedSingleMs = predicted;
-                return predicted;
+                return PrefillPredictionBoundary.predictSingleRequestMs(
+                        evaluator, seqLen, hitCache);
             } catch (InvalidPrefillPredictionException invalidPrediction) {
                 throw PredictionFailure.invalid(invalidPrediction);
             } catch (RuntimeException predictionFailure) {

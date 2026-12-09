@@ -559,4 +559,59 @@ class PrefillStateSnapshotTest {
         reconcile(Map.of("2", task(2, null, 0, 200)), Map.of("2", bWaiting), unused -> 0L);
         assertEquals(50L, state.queuedComputeTokens().orElseThrow());
     }
+
+    @Test
+    void foreignWorkTracksDetailedTasksAndRunningElapsedMs() {
+        TaskInfo queued = task(901L, TaskPhase.PENDING, 0, 0);
+        queued.setInputLength(500L);
+        queued.setPrefixLength(100L);
+        TaskInfo running = task(902L, TaskPhase.RUNNING, 0, 0);
+        running.setInputLength(800L);
+        running.setPrefixLength(200L);
+        TaskInfo zeroLen = task(903L, TaskPhase.RUNNING, 0, 0);
+        zeroLen.setInputLength(0L);
+
+        clock.set(1_000L);
+        reconcile(
+                Map.of(),
+                Map.of("901", queued, "902", running, "903", zeroLen),
+                unused -> 0L);
+
+        WorkSnapshot first = state.committedSnapshot();
+        assertEquals(
+                List.of(
+                        new WorkSnapshot.ForeignWork(
+                                "901", WorkSnapshot.Phase.ENGINE_QUEUED, 500L, 100L, 0L),
+                        new WorkSnapshot.ForeignWork(
+                                "902", WorkSnapshot.Phase.ENGINE_RUNNING, 800L, 200L, 0L)),
+                first.foreignRequests());
+
+        clock.set(1_040L);
+        reconcile(
+                Map.of(),
+                Map.of("901", queued, "902", running, "903", zeroLen),
+                unused -> 0L);
+
+        WorkSnapshot second = state.committedSnapshot();
+        assertEquals(
+                List.of(
+                        new WorkSnapshot.ForeignWork(
+                                "901", WorkSnapshot.Phase.ENGINE_QUEUED, 500L, 100L, 0L),
+                        new WorkSnapshot.ForeignWork(
+                                "902", WorkSnapshot.Phase.ENGINE_RUNNING, 800L, 200L, 40L)),
+                second.foreignRequests());
+
+        // When foreign running task disappears, its tracking entry is cleaned up.
+        reconcile(Map.of(), Map.of("901", queued), unused -> 0L);
+        clock.set(1_100L);
+        reconcile(Map.of(), Map.of("901", queued, "902", running), unused -> 0L);
+        WorkSnapshot restarted = state.committedSnapshot();
+        assertEquals(
+                0L,
+                restarted.foreignRequests().stream()
+                        .filter(f -> "902".equals(f.requestId()))
+                        .findFirst()
+                        .orElseThrow()
+                        .runningElapsedMs());
+    }
 }

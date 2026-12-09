@@ -71,6 +71,7 @@ class CostBasedPrefillSelectionMetricTest {
     private EndpointRegistry registry;
     private CacheAwareService cache;
     private EngineHealthReporter reporter;
+    private PrefillCandidateRanking ranking;
     private CostBasedPrefillStrategy strategy;
     private BalanceContext context;
 
@@ -91,7 +92,8 @@ class CostBasedPrefillSelectionMetricTest {
         when(cache.findMatchingEngines(any()))
                 .thenReturn(CacheMatchResult.empty(CacheMatchSource.KVCM));
         reporter = mock(EngineHealthReporter.class);
-        ranking = new PrefillCandidateRanking(reporter); strategy = new CostBasedPrefillStrategy(new WorkerDirectory(registry), cache, reporter);
+        ranking = new PrefillCandidateRanking(reporter);
+        strategy = new CostBasedPrefillStrategy(new WorkerDirectory(registry), cache, reporter);
 
         Request request = new Request();
         request.setRequestId("10001");
@@ -699,7 +701,183 @@ class CostBasedPrefillSelectionMetricTest {
         assertEquals(expectedAccepting, snapshot.accepting());
     }
 
-private PrefillCandidateRanking ranking;
+    @Test
+    void detailedForeignEngineWorkContributesToProjectedTtftAndAvoidsBlackHole() {
+        publish("10.0.0.2", 8080);
+        var first = (PrefillEndpoint) registry.get(RoleType.PREFILL, "10.0.0.1:8080@0");
+        var response =
+                StrategyTestSupport.response(
+                        RoleType.PREFILL,
+                        true,
+                        1_000_000L,
+                        1_000_000L,
+                        first.getStatus().appliedStatusCursor().statusVersion() + 1L);
+        var task = new TaskInfo();
+        task.setRequestId("foreign-1");
+        task.setPhase(TaskPhase.PENDING);
+        task.setInputLength(5_000L);
+        task.setPrefixLength(1_000L);
+        response.setWaitingQueryLen(1L);
+        response.setRunningTaskInfo(Map.of("foreign-1", task));
+        applyStatus(first, response);
+
+        try (SelectedRole selected = select()) {
+            assertEquals("10.0.0.2", selected.serverStatus().getServerIp());
+        }
+        var decision = context.getRoutingTelemetry().routingDecisions().get(RoleType.PREFILL);
+        assertNotNull(decision);
+        var firstSnapshot =
+                decision.candidates().stream()
+                        .filter(c -> "10.0.0.1:8080@0".equals(c.endpoint()))
+                        .findFirst()
+                        .orElseThrow();
+        var secondSnapshot =
+                decision.candidates().stream()
+                        .filter(c -> "10.0.0.2:8080@0".equals(c.endpoint()))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals("MODELED", firstSnapshot.predictionState());
+        assertEquals(5_000L, firstSnapshot.projectedTtftMs());
+        assertEquals("MODELED", secondSnapshot.predictionState());
+        assertEquals(1_000L, secondSnapshot.projectedTtftMs());
+    }
+
+    @Test
+    void detailLessForeignEngineWorkIsIgnoredWhilePreservingLocalWork() {
+        publish("10.0.0.2", 8080);
+        var first = (PrefillEndpoint) registry.get(RoleType.PREFILL, "10.0.0.1:8080@0");
+        var second = (PrefillEndpoint) registry.get(RoleType.PREFILL, "10.0.0.2:8080@0");
+
+        var zeroLenTask = new TaskInfo();
+        zeroLenTask.setRequestId("foreign-zero");
+        zeroLenTask.setPhase(TaskPhase.PENDING);
+        zeroLenTask.setInputLength(0L);
+        var firstResponse =
+                StrategyTestSupport.response(
+                        RoleType.PREFILL,
+                        true,
+                        1_000_000L,
+                        1_000_000L,
+                        first.getStatus().appliedStatusCursor().statusVersion() + 1L);
+        firstResponse.setWaitingQueryLen(1L);
+        firstResponse.setRunningQueryLen(1L);
+        firstResponse.setRunningTaskInfo(Map.of("foreign-zero", zeroLenTask));
+        applyStatus(first, firstResponse);
+
+        try (var secondWork = occupyRouteSlot(second, "local-2", 3_000L)) {
+            context.getRequest().setRequestId("40101");
+            try (SelectedRole selected = select()) {
+                assertEquals("10.0.0.1", selected.serverStatus().getServerIp());
+            }
+            var firstSnapshot =
+                    context.getRoutingTelemetry().routingDecisions().get(RoleType.PREFILL).candidates().stream()
+                            .filter(c -> "10.0.0.1:8080@0".equals(c.endpoint()))
+                            .findFirst()
+                            .orElseThrow();
+            assertEquals("MODELED", firstSnapshot.predictionState());
+            assertEquals(1_000L, firstSnapshot.projectedTtftMs());
+        }
+
+        // Known committed work on first must be preserved even when detail-less unknown work exists.
+        try (var firstWork = occupyRouteSlot(first, "local-1", 5_000L)) {
+            context.getRequest().setRequestId("40102");
+            try (SelectedRole selected = select()) {
+                assertEquals("10.0.0.2", selected.serverStatus().getServerIp());
+            }
+            var firstSnapshot =
+                    context.getRoutingTelemetry().routingDecisions().get(RoleType.PREFILL).candidates().stream()
+                            .filter(c -> "10.0.0.1:8080@0".equals(c.endpoint()))
+                            .findFirst()
+                            .orElseThrow();
+            assertEquals("MODELED", firstSnapshot.predictionState());
+            assertEquals(6_000L, firstSnapshot.projectedTtftMs());
+        }
+    }
+
+    @Test
+    void unmodeledCandidateNeverBeatsModeledWorkerInRanking() {
+        config.getRouter().getRoles().getPrefill().getHotspotRelease().setEnabled(false);
+        config.getRouter().getRoles().getPrefill().getCacheAffinity().setEnabled(true);
+        config.getRouter().getRoles().getPrefill().getCacheAffinity().setMaxExtraTtftMs(1_000L);
+        config.getRouter().getRoles().getPrefill().getCacheAffinity().setMinPrefixHitPercent(0.0);
+
+        for (long unmodeledCacheHit : new long[] {0L, 500L}) {
+            PrefillCandidateSet set = new PrefillCandidateSet();
+            set.reset(2);
+            PrefillEndpoint unmodeledEp = mock(PrefillEndpoint.class);
+            PrefillEndpoint modeledEp = mock(PrefillEndpoint.class);
+            when(unmodeledEp.tokenWorkloadSnapshot()).thenReturn(new PrefillTokenWorkload.Snapshot(0L));
+            when(modeledEp.tokenWorkloadSnapshot()).thenReturn(new PrefillTokenWorkload.Snapshot(0L));
+            set.addCandidate(
+                    "10.0.0.1:8080",
+                    unmodeledEp,
+                    new RouteProjection.Candidate(
+                            RouteProjection.Candidate.State.UNMODELED_ENGINE_WORK,
+                            RouteProjection.Candidate.UNKNOWN,
+                            100L,
+                            RouteProjection.Candidate.InitialHeadDisposition.NONE,
+                            "ENGINE_WORK_UNOBSERVABLE",
+                            null,
+                            unmodeledCacheHit,
+                            unmodeledCacheHit),
+                    1L);
+            set.addCandidate(
+                    "10.0.0.2:8080",
+                    modeledEp,
+                    new RouteProjection.Candidate(
+                            RouteProjection.Candidate.State.MODELED,
+                            134L,
+                            134L,
+                            RouteProjection.Candidate.InitialHeadDisposition.NONE,
+                            "",
+                            null,
+                            0L,
+                            0L),
+                    1L);
+
+            assertEquals(1, ranking.select(set, RoleType.PREFILL, null, context).index());
+        }
+    }
+
+    private void applyStatus(
+            PrefillEndpoint endpoint, org.flexlb.dao.master.WorkerStatusResponse response) {
+        WorkerStatus status = endpoint.getStatus();
+        status.lock.lock();
+        try {
+            endpoint.applyPreparedStatus(
+                            status, status.prepareNewStatus(status.freezeStatusResponse(response)))
+                    .run();
+        } finally {
+            status.lock.unlock();
+        }
+    }
+
+    private PrefillState.RouteReservation occupyRouteSlot(
+            PrefillEndpoint endpoint, String id, long predictedMs) {
+        BalanceContext occupiedContext = new BalanceContext(config);
+        Request occupied = new Request();
+        occupied.setRequestId(id);
+        occupied.setSeqLen(100);
+        occupiedContext.setRequest(occupied);
+        occupiedContext.setSchedulingMetadata(
+                SchedulingMetadata.explicit(50, System.currentTimeMillis() + 60_000L));
+        ScheduledRequest incumbent =
+                new ScheduledRequest(
+                        occupiedContext,
+                        new CompletableFuture<>(),
+                        null,
+                        null,
+                        null,
+                        endpoint,
+                        null,
+                        null,
+                        System.currentTimeMillis());
+        try (var pin = endpoint.tryPinGeneration()) {
+            var reservation = endpoint.reserveUnqueuedRoute(pin, incumbent, predictedMs).reservation();
+            assertNotNull(reservation);
+            return reservation;
+        }
+    }
 
     private int rank(PrefillCandidateSet candidates) {
         var ranking = new PrefillCandidateRanking(reporter);

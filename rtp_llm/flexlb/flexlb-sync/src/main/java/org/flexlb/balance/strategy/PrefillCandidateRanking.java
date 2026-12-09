@@ -241,17 +241,17 @@ final class PrefillCandidateRanking {
         boolean preferCache = affinity != null && affinity.isEnabled();
         int baseline = eligible.nextSetBit(0);
         for (int i = eligible.nextSetBit(baseline + 1); i >= 0; i = eligible.nextSetBit(i + 1)) {
-            long time = survivors.projectedTtftMs(i);
-            long bestTime = survivors.projectedTtftMs(baseline);
+            long time = survivors.ttftRank(i);
+            long bestTime = survivors.ttftRank(baseline);
             if (time < bestTime || time == bestTime && preferCache && survivors.compareCacheMatch(i, baseline) > 0) {
                 baseline = i;
             }
         }
         String reason = null;
-        if (preferCache) {
+        if (preferCache && survivors.projectedTtftMs(baseline) >= 0L) {
             BitSet preferred = new BitSet(survivors.size());
             long maxExtraTtftMs = affinity.resolveMaxExtraTtftMs(config.getScheduler().getQueueTimeoutMs());
-            long cutoff = saturatedAdd(survivors.projectedTtftMs(baseline), maxExtraTtftMs);
+            long cutoff = saturatedAdd(survivors.ttftRank(baseline), maxExtraTtftMs);
             double minimumHitRate = normalizedHitRate(affinity.getMinPrefixHitPercent());
             boolean strongerCache = false;
             boolean minimumHitRateMet = false;
@@ -265,7 +265,8 @@ final class PrefillCandidateRanking {
                     continue;
                 }
                 minimumHitRateMet = true;
-                if (hotspotRelease || survivors.projectedTtftMs(i) <= cutoff) {
+                if (survivors.projectedTtftMs(i) >= 0L
+                        && (hotspotRelease || survivors.ttftRank(i) <= cutoff)) {
                     preferred.set(i);
                 }
             }
@@ -280,7 +281,7 @@ final class PrefillCandidateRanking {
             }
         }
         int reference = baseline;
-        IntPredicate tied = i -> eligible.get(i) && survivors.projectedTtftMs(i) == survivors.projectedTtftMs(reference)
+        IntPredicate tied = i -> eligible.get(i) && survivors.ttftRank(i) == survivors.ttftRank(reference)
                 && (!preferCache || survivors.compareCacheMatch(i, reference) == 0);
         int lightest = reference;
         boolean zeroDuration = survivors.prefillMs(reference) == 0;
@@ -329,7 +330,7 @@ final class PrefillCandidateRanking {
              candidateIndex = preferredCandidates.nextSetBit(candidateIndex + 1)) {
             int cacheOrder = best < 0 ? 1 : survivors.compareCacheMatch(candidateIndex, best);
             if (cacheOrder > 0 || cacheOrder == 0
-                    && survivors.projectedTtftMs(candidateIndex) < survivors.projectedTtftMs(best)) {
+                    && survivors.ttftRank(candidateIndex) < survivors.ttftRank(best)) {
                 best = candidateIndex;
             }
         }
@@ -339,7 +340,7 @@ final class PrefillCandidateRanking {
         int leader = best;
         return rotation.next(role, group, survivors.size(),
                 i -> preferredCandidates.get(i) && survivors.compareCacheMatch(i, leader) == 0
-                        && survivors.projectedTtftMs(i) == survivors.projectedTtftMs(leader),
+                        && survivors.ttftRank(i) == survivors.ttftRank(leader),
                 survivors::endpointAddress);
     }
 }
