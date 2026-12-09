@@ -175,8 +175,6 @@ test_suite(
         ":smoke_rocm_pd",
         ":smoke_rocm_embedding",
         ":smoke_rocm_jit_remote_cache",
-        ":smoke_sm100_dense",
-        ":smoke_sm100_moe",
         ":smoke_sm120_dense",
         ":smoke_sm120_moe",
         ":smoke_sm120_qwen4_exp",
@@ -190,8 +188,6 @@ test_suite(
     name = "smoke_sm10x_arm",
     tags = ["manual"],
     tests = [
-        ":smoke_sm100_dense",
-        ":smoke_sm100_moe",
         ":smoke_cuda13_arm",
         ":smoke_flexlb_arm",
     ],

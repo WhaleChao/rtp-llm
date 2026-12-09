@@ -77,6 +77,29 @@ py_test (
     target_compatible_with = CUDA13_X86_ONLY,
 )
 
+py_test(
+    name = "trtllm_gen_test_arm",
+    srcs = ["trtllm_gen_test.py"],
+    main = "trtllm_gen_test.py",
+    deps = [
+        ":atten_test_util",
+        "//rtp_llm:testlib",
+    ],
+    env = {"GPU_COUNT": "1"},
+    tags = [
+        "SM100_ARM_CU13",
+        "open_skip",
+    ],
+    exec_properties = {
+        "gpu": "SM100_ARM_CU13",
+        "gpu_count": "1",
+    },
+    target_compatible_with = select({
+        "@//:using_cuda13_arm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
 flashinfer_test_deps = py_test_deps + select({
     "@//:using_cuda13_x86": flashinfer_deps,
     "//conditions:default": [],

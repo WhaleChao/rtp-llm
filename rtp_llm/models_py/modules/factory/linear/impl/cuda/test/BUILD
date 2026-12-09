@@ -64,3 +64,17 @@ py_test(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
 )
+
+py_test(
+    name = "fp4_gemm_linear_test_arm",
+    srcs = ["fp4_gemm_linear_test.py"],
+    main = "fp4_gemm_linear_test.py",
+    deps = py_test_deps,
+    env = {"GPU_COUNT": "1"},
+    tags = ["SM100_ARM_CU13"],
+    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    target_compatible_with = select({
+        "@//:using_cuda13_arm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)

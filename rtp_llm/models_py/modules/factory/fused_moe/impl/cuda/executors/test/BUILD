@@ -196,6 +196,35 @@ py_test (
     }),
 )
 
+py_test(
+    name = "trtllm_fp4_executor_test_arm",
+    timeout = "long",
+    srcs = ["trtllm_fp4_executor_test.py"],
+    main = "trtllm_fp4_executor_test.py",
+    deps = [
+        "//rtp_llm:config",
+        "//rtp_llm:flashinfer-python",
+        "//rtp_llm:nvidia-cutlass-dsl",
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:modules",
+    ],
+    env = {
+        "GPU_COUNT": "1",
+    },
+    tags = [
+        "SM100_ARM_CU13",
+        "open_skip",
+    ],
+    exec_properties = {
+        "gpu": "SM100_ARM_CU13",
+        "gpu_count": "1",
+    },
+    target_compatible_with = select({
+        "@//:using_cuda13_arm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
 py_test (
     name = "cutedsl_fp4_executor_test",
     srcs = ["cutedsl_fp4_executor_test.py"],
@@ -220,6 +249,35 @@ py_test (
     },
     target_compatible_with = select({
         "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
+    name = "cutedsl_fp4_executor_test_arm",
+    srcs = ["cutedsl_fp4_executor_test.py"],
+    main = "cutedsl_fp4_executor_test.py",
+    deps = [
+        "//rtp_llm:config",
+        "//rtp_llm:flashinfer-python",
+        "//rtp_llm:nvidia-cutlass-dsl",
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:modules",
+    ],
+    env = {
+        "GPU_COUNT": "1",
+        "FLASHINFER_DISABLE_VERSION_CHECK": "1",
+    },
+    tags = [
+        "SM100_ARM_CU13",
+        "open_skip",
+    ],
+    exec_properties = {
+        "gpu": "SM100_ARM_CU13",
+        "gpu_count": "1",
+    },
+    target_compatible_with = select({
+        "@//:using_cuda13_arm": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
 )

@@ -58,6 +58,24 @@ py_test(
 )
 
 py_test(
+    name = "qwen_gdn_graph_replay_test_arm",
+    srcs = ["qwen_gdn_graph_replay_test.py"],
+    main = "qwen_gdn_graph_replay_test.py",
+    data = ["//rtp_llm/cpp/cuda_graph/tests:test_cuda_graph_runner"],
+    deps = py_test_deps,
+    env = {"GPU_COUNT": "1"},
+    exec_properties = {
+        "gpu": "SM100_ARM_CU13",
+        "gpu_count": "1",
+    },
+    tags = ["SM100_ARM_CU13"],
+    target_compatible_with = select({
+        "@//:using_cuda13_arm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
     name = "qwen3_next_moe_test",
     srcs = ["qwen3_next_moe_test.py"],
     deps = py_test_deps + [
@@ -71,6 +89,27 @@ py_test(
         "gpu_count": "1",
     },
     tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "qwen3_next_moe_test_arm",
+    srcs = ["qwen3_next_moe_test.py"],
+    main = "qwen3_next_moe_test.py",
+    deps = py_test_deps + [
+        "//rtp_llm:config",
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:models",
+    ],
+    env = {"GPU_COUNT": "1"},
+    exec_properties = {
+        "gpu": "SM100_ARM_CU13",
+        "gpu_count": "1",
+    },
+    tags = ["SM100_ARM_CU13"],
+    target_compatible_with = select({
+        "@//:using_cuda13_arm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test(

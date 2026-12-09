@@ -60,6 +60,32 @@ py_test(
 )
 
 py_test(
+    name = "test_gdn_block_prefill_arm",
+    srcs = [
+        "test_gdn_block_prefill.py",
+    ],
+    main = "test_gdn_block_prefill.py",
+    deps = [
+        "//rtp_llm/models_py/triton_kernels:fla",
+        "//rtp_llm/models_py/triton_kernels:causal_conv1d",
+    ] + [
+        ":einops",
+        ":numpy",
+        ":packaging",
+        ":torch",
+        ":triton",
+    ],
+    env = {"GPU_COUNT": "1"},
+    visibility = ["//visibility:public"],
+    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    tags = ["SM100_ARM_CU13"],
+    target_compatible_with = select({
+        "@//:using_cuda13_arm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+py_test(
     name = "test_gdn_decode",
     srcs = [
         "test_gdn_decode.py",
@@ -76,6 +102,31 @@ py_test(
     visibility = ["//visibility:public"],
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "test_gdn_decode_arm",
+    srcs = [
+        "test_gdn_decode.py",
+    ],
+    main = "test_gdn_decode.py",
+    deps = [
+        "//rtp_llm/models_py/triton_kernels:fla",
+    ] + [
+        ":einops",
+        ":numpy",
+        ":packaging",
+        ":torch",
+        ":triton",
+    ],
+    env = {"GPU_COUNT": "1"},
+    visibility = ["//visibility:public"],
+    exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+    tags = ["SM100_ARM_CU13"],
+    target_compatible_with = select({
+        "@//:using_cuda13_arm": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
 )
 
 py_test(
