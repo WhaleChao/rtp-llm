@@ -113,7 +113,9 @@ cc_library(
         "@havenask//aios/kmonitor:kmonitor_client_cpp",
     ] + select({
         "//:using_cuda": [
-            "//rtp_llm/models_py/bindings/cuda:cuda",
+            "//rtp_llm/models_py/bindings/cuda:cuda_host_utils",
+            "@local_config_cuda//cuda:cuda_headers",
+            "@local_config_cuda//cuda:cudart",
             "//rtp_llm/models_py/bindings/cuda/kernels:attention_input_metadata",
             "//rtp_llm/models_py/bindings/cuda/kernels:cuda_graph_prepare",
         ],

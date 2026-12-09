@@ -10,6 +10,10 @@ build --cxxopt="-std=c++17" --copt="-DGTEST_USE_OWN_TR1_TUPLE=0" --copt="-DEIGEN
 build -c opt
 build --copt -O2
 build --copt -g --strip=never
+# Compress linked DWARF debug sections with zlib (CI binutils 2.40 lacks zstd).
+# Link-time only: crosstool_wrapper_driver_{is_not_gcc,rocm}.tpl parse `-g` via
+# ArgumentParser prefix match, so `-gz=zlib` in copts/cxxopts drops `-g` on -x cuda/-x rocm.
+build --linkopt=-Wl,--compress-debug-sections=zlib
 build --copt -Wall
 build --copt -Werror
 build --copt -Wno-unknown-pragmas # omp

@@ -77,7 +77,6 @@ cc_library(
         "//rtp_llm/cpp/utils:core_utils",
         "@local_config_cuda//cuda:cuda_headers",
         "@local_config_cuda//cuda:cudart",
-        "//3rdparty/trt_beam_search:trt_beam_search_impl",
     ],
     copts = copts(),
     visibility = ["//visibility:public"],
