@@ -2,12 +2,16 @@ import concurrent.futures
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import signal
 import threading
 import time
 import traceback
+from pathlib import Path
+
+import requests
 
 try:
     import torch
@@ -100,6 +104,60 @@ def _iterate_modidfy_qr(origin: Dict[str, Any], new: Dict[str, Any]):
             _iterate_modidfy_qr(origin[key], new[key])
         else:
             origin[key] = new[key]
+
+
+def _enable_debug_log_level(server_manager: MagaServerManager) -> int:
+    """Switch engine logging to DEBUG and return current log byte offset."""
+    with requests.Session() as session:
+        session.trust_env = False
+        response = session.post(
+            f"http://127.0.0.1:{server_manager.port}/set_log_level",
+            json={"log_level": "DEBUG"},
+            timeout=10,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json() == {"status": "ok"}, response.text
+    log_path = (
+        Path(server_manager.log_file_path) if server_manager.log_file_path else None
+    )
+    if log_path is not None and log_path.exists():
+        return log_path.stat().st_size
+    return 0
+
+
+def _verify_decode_graph_batches(
+    server_manager: MagaServerManager,
+    log_offset: int,
+    expected_batches: List[int],
+) -> Optional[str]:
+    """Verify runtime decode CUDA graph replay covers all expected batch sizes."""
+    log_path = (
+        Path(server_manager.log_file_path) if server_manager.log_file_path else None
+    )
+    if log_path is None or not log_path.is_file():
+        return (
+            f"Server log file missing for decode graph check: "
+            f"{server_manager.log_file_path}"
+        )
+    with log_path.open("rb") as log_file:
+        log_file.seek(log_offset)
+        runtime = log_file.read().decode(errors="replace")
+    batches = re.findall(
+        r"\[PyWrappedModel\] using CUDA graph forward, is_target_verify=0, is_prefill=0, graph_bs=(\d+)",
+        runtime,
+    )
+    output_dir = Path(os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR", os.getcwd()))
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "decode_graph_coverage.json").write_text(
+        json.dumps({"runtime_decode_graph_batches": sorted(set(batches))})
+    )
+    expected_str = {str(b) for b in expected_batches}
+    if not expected_str.issubset(batches):
+        return (
+            f"Missing runtime decode graph replay: "
+            f"expected={sorted(expected_str)}, observed={sorted(set(batches))}"
+        )
+    return None
 
 
 class CaseRunner(object):
@@ -355,6 +413,10 @@ class CaseRunner(object):
         return None
 
     def curl_server(self, server_manager: MagaServerManager) -> TaskStates:
+        expected_batches = self.task_info.expected_decode_graph_batches
+        log_offset = 0
+        if expected_batches:
+            log_offset = _enable_debug_log_level(server_manager)
         if self.concurrency_test:
             task_states = TaskStates()
             # Override hardcoded 5-request concurrency via env (used by DSv4
@@ -376,28 +438,34 @@ class CaseRunner(object):
                 task_states = self._run_diverse_stress(
                     server_manager, n_requests, n_workers
                 )
-                return task_states
-
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=n_workers
-            ) as executor:
-                futures = [
-                    executor.submit(
-                        self._curl_server_impl, server_manager, self.task_info
-                    )
-                    for _ in range(n_requests)
-                ]
-                results = []
-                for future in concurrent.futures.as_completed(futures):
-                    results.append(future.result())
-                if results[0].ret == False:
-                    task_states = results[0]
-                else:
-                    for result in results:
-                        if str(result) != str(results[0]):
-                            task_states = result
+            else:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=n_workers
+                ) as executor:
+                    futures = [
+                        executor.submit(
+                            self._curl_server_impl, server_manager, self.task_info
+                        )
+                        for _ in range(n_requests)
+                    ]
+                    results = []
+                    for future in concurrent.futures.as_completed(futures):
+                        results.append(future.result())
+                    if results[0].ret == False:
+                        task_states = results[0]
+                    else:
+                        for result in results:
+                            if str(result) != str(results[0]):
+                                task_states = result
         else:
             task_states = self._curl_server_impl(server_manager, self.task_info)
+        if expected_batches and task_states.ret:
+            err = _verify_decode_graph_batches(
+                server_manager, log_offset, expected_batches
+            )
+            if err is not None:
+                task_states.ret = False
+                task_states.err_msg = err
         return task_states
 
     # Diverse-prompt stress mode for DSv4 cuda-graph + concurrent decode

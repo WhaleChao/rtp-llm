@@ -186,6 +186,7 @@ class MagaServerManager(object):
             for name, value in os.environ.items()
             if name not in self._inherited_env_exclude
         }
+        current_env.setdefault("PYTHONUNBUFFERED", "1")
         if model_path is None:
             model_path = current_env.get("CHECKPOINT_PATH")
         if model_type is None:

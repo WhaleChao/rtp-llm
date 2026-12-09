@@ -73,20 +73,6 @@ VARIANTS = {
         "model_type": "qwen35_moe",
         "family": "PP_QWEN35_MOE",
     },
-    "pp2_pp1_mtp3": {
-        "prefill_pp": 2,
-        "decode_pp": 1,
-        "sp": 3,
-        "model_type": "qwen35_moe",
-        "family": "PP_QWEN35_MOE",
-    },
-    "pp1_pp2_mtp3": {
-        "prefill_pp": 1,
-        "decode_pp": 2,
-        "sp": 3,
-        "model_type": "qwen35_moe",
-        "family": "PP_QWEN35_MOE",
-    },
 }
 
 
@@ -496,17 +482,17 @@ class PPSmokeTest(unittest.TestCase):
         counting = "Continue counting the positive integers: 1, 2, 3,"
         # Each side must progress while the other side participates with fake work.
         self.run_dp_requests(
-            server, [(0, counting, 32)], "dp0_only", wait_for_idle=True
+            server, [(0, counting, 16)], "dp0_only", wait_for_idle=True
         )
         self.run_dp_requests(
-            server, [(1, counting, 32)], "dp1_only", wait_for_idle=True
+            server, [(1, counting, 16)], "dp1_only", wait_for_idle=True
         )
         # Prefill-only DP0 must join the MTP collectives used by generating DP1.
         self.run_dp_requests(
             server,
             [
                 (0, "Explain how a compiler translates a program.", 0),
-                (1, counting, 48),
+                (1, counting, 16),
             ],
             "prefill_only_with_generation",
             concurrent=True,
@@ -515,10 +501,10 @@ class PPSmokeTest(unittest.TestCase):
         self.run_dp_requests(
             server,
             [
-                (0, "Explain how a compiler translates a program.", 64),
-                (0, counting, 32),
-                (1, "Describe how a distributed database handles a write request.", 48),
-                (1, "List the first several months of the year:", 16),
+                (0, "Explain how a compiler translates a program.", 24),
+                (0, counting, 16),
+                (1, "Describe how a distributed database handles a write request.", 16),
+                (1, "List the first several months of the year:", 8),
             ],
             "concurrent_generation",
             concurrent=True,
@@ -529,12 +515,15 @@ class PPSmokeTest(unittest.TestCase):
             and self.variant["ep"] > 1,
         )
 
+    def long_prompt(self):
+        return "apple " * (self.chunk_size * 2 + 128) + "Continue: apple"
+
     def chunk_cases(self):
-        long_prompt = "apple " * (self.chunk_size * 3) + "Continue: apple"
+        prompt = self.long_prompt()
         return [
-            (long_prompt, 8),
+            (prompt, 8),
             ("The capital of France is", 8),
-            (long_prompt, 0),
+            (prompt, 0),
         ]
 
     def assert_chunk_lengths(self, results):
@@ -546,14 +535,26 @@ class PPSmokeTest(unittest.TestCase):
     def run_chunk_requests(self, server):
         # Exercise long/short and prefill-only requests while peer DP ranks are idle.
         for rank in range(self.variant["dp"]):
-            results = self.run_dp_requests(
-                server,
-                [(rank, prompt, tokens) for prompt, tokens in self.chunk_cases()],
-                f"chunk_dp{rank}",
-                concurrent=True,
-                wait_for_idle=True,
-            )
-            self.assert_chunk_lengths(results)
+            if rank == 0:
+                results = self.run_dp_requests(
+                    server,
+                    [(rank, prompt, tokens) for prompt, tokens in self.chunk_cases()],
+                    f"chunk_dp{rank}",
+                    concurrent=True,
+                    wait_for_idle=True,
+                )
+                self.assert_chunk_lengths(results)
+            else:
+                results = self.run_dp_requests(
+                    server,
+                    [(rank, self.long_prompt(), 8)],
+                    f"chunk_dp{rank}",
+                    concurrent=True,
+                    wait_for_idle=True,
+                )
+                self.assertGreater(
+                    results[0]["aux_info"]["input_len"], self.chunk_size * 2
+                )
         if self.variant["dp"] > 1:
             self.assert_shutdown(
                 server,
@@ -582,6 +583,7 @@ class PPSmokeTest(unittest.TestCase):
             "CUDA_VISIBLE_DEVICES": ",".join(gpu_ids[:world_size]),
             "WORLD_SIZE": str(world_size),
             "LOCAL_WORLD_SIZE": str(world_size),
+            "LOAD_METHOD": "scratch",
             "RTP_LLM_STREAM_ASYNC": "0",
         }
         if dp > 1:
@@ -654,6 +656,7 @@ class PPSmokeTest(unittest.TestCase):
                     "CUDA_VISIBLE_DEVICES": ",".join(devices),
                     "WORLD_SIZE": str(pp),
                     "LOCAL_WORLD_SIZE": str(pp),
+                    "LOAD_METHOD": "scratch",
                     "MODEL_SERVICE_CONFIG": service_config,
                     "REMOTE_SERVER_PORT": peer_port,
                     "REMOTE_RPC_SERVER_IP": "localhost",

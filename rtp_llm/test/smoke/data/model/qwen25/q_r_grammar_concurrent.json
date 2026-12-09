@@ -1,8 +1,8 @@
 {
-    "model_type": "qwen35_moe",
-    "model_path": "/mnt/nas1/hf/Qwen3.5-35B-A3B-FP8",
+    "model_type": "qwen_2",
+    "model_path": "/mnt/nas1/hf/Qwen2.5-0.5B-Instruct",
     "grammar_constraint_only": true,
-    "_comment": "MTP + grammar (no reasoning). Concurrent smoke drives regex/json_schema under concurrency_limit; xgrammar must be active from the first output token because thinking is disabled (enable_thinking=false + server think_mode=0). Do not mix with q_r_mtp_grammar_reasoning.json — that case enables thinking and keeps grammar in passthrough until </think>. grammar_constraint_only=true: only verify each actual content satisfies the response_format constraint; the OpenaiComparer copies non-deterministic content/reasoning_content/timing fields from actual to expect when constraint passes.",
+    "_comment": "Concurrent xgrammar smoke (no thinking). Migrated from qwen35/q_r_mtp_grammar.json to 1G L20 Qwen2.5-0.5B-Instruct: runs regex (Q0, Q1), json_schema (Q2, Q3), and structural_tag (Q4) under concurrency_limit=8 with grammar_constraint_only=true.",
     "query_result": [
         {
             "endpoint": "/v1/chat/completions",
@@ -306,11 +306,22 @@
                                 },
                                 "severity": {
                                     "type": "string",
-                                    "enum": ["low", "medium", "high", "critical"]
+                                    "enum": [
+                                        "low",
+                                        "medium",
+                                        "high",
+                                        "critical"
+                                    ]
                                 },
                                 "product_area": {
                                     "type": "string",
-                                    "enum": ["checkout", "search", "auth", "media", "notifications"]
+                                    "enum": [
+                                        "checkout",
+                                        "search",
+                                        "auth",
+                                        "media",
+                                        "notifications"
+                                    ]
                                 },
                                 "customer": {
                                     "type": "object",
@@ -324,7 +335,10 @@
                                             "pattern": "^\\+[0-9]{1,3}-[0-9]{3}-[0-9]{3}-[0-9]{4}$"
                                         }
                                     },
-                                    "required": ["name", "phone"],
+                                    "required": [
+                                        "name",
+                                        "phone"
+                                    ],
                                     "additionalProperties": false
                                 },
                                 "actions": {
@@ -336,19 +350,34 @@
                                         "properties": {
                                             "owner": {
                                                 "type": "string",
-                                                "enum": ["mobile", "backend", "qa", "infra"]
+                                                "enum": [
+                                                    "mobile",
+                                                    "backend",
+                                                    "qa",
+                                                    "infra"
+                                                ]
                                             },
                                             "summary": {
                                                 "type": "string",
                                                 "maxLength": 80
                                             }
                                         },
-                                        "required": ["owner", "summary"],
+                                        "required": [
+                                            "owner",
+                                            "summary"
+                                        ],
                                         "additionalProperties": false
                                     }
                                 }
                             },
-                            "required": ["ticket_id", "reported_on", "severity", "product_area", "customer", "actions"],
+                            "required": [
+                                "ticket_id",
+                                "reported_on",
+                                "severity",
+                                "product_area",
+                                "customer",
+                                "actions"
+                            ],
                             "additionalProperties": false
                         }
                     }
@@ -404,7 +433,9 @@
                         "type": "structural_tag",
                         "format": {
                             "type": "triggered_tags",
-                            "triggers": ["<tool_call>"],
+                            "triggers": [
+                                "<tool_call>"
+                            ],
                             "tags": [
                                 {
                                     "type": "tag",
@@ -419,7 +450,9 @@
                                                     "description": "城市 杭州市、余杭区"
                                                 }
                                             },
-                                            "required": ["location"],
+                                            "required": [
+                                                "location"
+                                            ],
                                             "additionalProperties": false
                                         },
                                         "style": "glm_xml"
@@ -429,7 +462,10 @@
                             ],
                             "at_least_one": true,
                             "stop_after_first": true,
-                            "excludes": ["<think>", "</think>"]
+                            "excludes": [
+                                "<think>",
+                                "</think>"
+                            ]
                         }
                     }
                 },
