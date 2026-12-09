@@ -651,7 +651,34 @@ class MemfdPool:
     def get_block_digests(self, key):
         with self._lock:
             ent = _opt(self._entries, key)
-            return (DIGEST_BLOCK_BYTES, ent[2], int(ent[1])) if ent else None
+            if ent is None:
+                return None
+            if ent[2] is not None:
+                return (DIGEST_BLOCK_BYTES, ent[2], int(ent[1]))
+            ln, fk = int(ent[1]), str(ent[3])
+            try:
+                dup_fd = os.dup(ent[0])
+            except OSError:
+                return None
+        hp = (
+            _lazy_pool(self._lock, self._hp_ref, 4, "ckpt_hash")
+            if ln >= DIGEST_BLOCK_BYTES * 4
+            else None
+        )
+        digs = b""
+        try:
+            if ln > 0:
+                with mmap.mmap(
+                    dup_fd, ln, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ
+                ) as mm, memoryview(mm) as mv:
+                    digs = _hash_blocks(mv, ln, DIGEST_BLOCK_BYTES, fk, hp)
+        finally:
+            close_fds((dup_fd,))
+        with self._lock:
+            cur = _opt(self._entries, key)
+            if cur is ent and cur[2] is None:
+                cur[2] = digs
+            return (DIGEST_BLOCK_BYTES, cur[2] if cur is ent else digs, ln)
 
     def _retire_mr_locked(self, rec, garbage):
         if rec is None:
@@ -930,25 +957,12 @@ class MemfdPool:
                     reason = "host_mem_high_watermark"
             if ro_fd is not None:
                 fk = file_key or make_file_key(os.path.realpath(path), mt, sz)
-                hp = (
-                    _lazy_pool(self._lock, self._hp_ref, 4, "ckpt_hash")
-                    if ln >= DIGEST_BLOCK_BYTES * 4
-                    else None
-                )
-                digs = b""
-                if ln > 0:
-                    th0 = time.monotonic()
-                    with mmap.mmap(
-                        ro_fd, ln, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ
-                    ) as mm, memoryview(mm) as mv:
-                        digs = _hash_blocks(mv, ln, DIGEST_BLOCK_BYTES, fk, hp)
-                    t_hash = time.monotonic() - th0
                 with self._lock:
                     if self._evict_locked(self._used + ln - self._max_bytes, garbage):
                         old = self._entries.pop(key, None)
                         if old is not None:
                             self._drop_entry_locked(key, old, garbage)
-                        self._entries[key] = [ro_fd, ln, digs]
+                        self._entries[key] = [ro_fd, ln, b"" if ln == 0 else None, fk]
                         self._record_inv_locked("+", key)
                         self._used += ln
                         self._inflight_bytes = max(0, self._inflight_bytes - reserved)
@@ -1167,6 +1181,8 @@ class CkptCacheClient:
         auth_token="",
         unavailable_cooldown_s=UNAVAILABLE_COOLDOWN_S,
         peer_timeout_cooldown_s=PEER_TIMEOUT_COOLDOWN_S,
+        verify_rdma_digests=False,
+        preferred_numa=-1,
     ):
         self._socket_name = (socket_name or "").strip()
         self._timeout_s = max(0.2, float(timeout_s))
@@ -1175,6 +1191,8 @@ class CkptCacheClient:
         self._auth_token = auth_token.strip()
         self._unavail_cd = max(0.0, float(unavailable_cooldown_s))
         self._peer_cooldown_s = max(0.0, float(peer_timeout_cooldown_s))
+        self._verify_rdma_digests = bool(verify_rdma_digests)
+        self._preferred_numa = int(preferred_numa)
         self._unavail_lock = threading.Lock()
         self._rdma_lock = threading.Lock()
         self._unavail_until = 0.0
@@ -1192,6 +1210,16 @@ class CkptCacheClient:
         self._logged_bypass_reasons = set()
         self._cap_cache = None
         self._daemon_caps = None
+
+    verify_rdma_digests = property(lambda s: s._verify_rdma_digests)
+
+    def set_preferred_numa(self, numa_node):
+        n = int(numa_node)
+        if n < 0:
+            return
+        with self._rdma_lock:
+            if not self._rdma_init:
+                self._preferred_numa = n
 
     _hash_pool = property(lambda s: s._hp_ref[0])
     rdma_context_ptrs = lambda s: [p for p, _ in s._ensure_rdma()]
@@ -1269,7 +1297,13 @@ class CkptCacheClient:
         with self._rdma_lock:
             if not self._rdma_init:
                 self._rdma_init = True
-                self._rdma_ctxs = ckpt_rdma.open_ctxs(self._rdma_dev)
+                self._rdma_ctxs = (
+                    ckpt_rdma.open_ctxs(
+                        self._rdma_dev, preferred_numa=self._preferred_numa
+                    )
+                    if self._preferred_numa >= 0
+                    else ckpt_rdma.open_ctxs(self._rdma_dev)
+                )
             return list(self._rdma_ctxs)
 
     def _get_rdma_peer(self, host, port):
@@ -1283,20 +1317,37 @@ class CkptCacheClient:
                 or key in self._rdma_peers
             ):
                 return _opt(self._rdma_peers, key)
-        created, t0 = [], time.monotonic()
+        created, extra, t0 = [], [], time.monotonic()
+        qps_fn = (
+            ckpt_rdma.rail_qps_per_dev
+            if "rail_qps_per_dev" in ckpt_rdma.__dict__
+            else (lambda _inf: 1)
+        )
         for cp, inf in ctxs:
             cr = ckpt_rdma.qp_create(cp, inf)
             if cr is not None:
                 created.append((cp, cr[0], cr[1]))
+                n_extra = min(3, max(0, int(qps_fn(inf)) - 1))
+                for _ in range(n_extra):
+                    if len(created) + len(extra) >= 16:
+                        break
+                    ex = ckpt_rdma.qp_create(cp, inf)
+                    if ex is not None:
+                        extra.append((cp, ex[0], ex[1]))
         if not created:
+            _destroy_qps([x[1] for x in extra])
             return None
-        qps, hs, sock = [x[1] for x in created], [x[2] for x in created], None
+        qps, hs = [x[1] for x in created], [x[2] for x in created]
+        eqps, ehs = [x[1] for x in extra], [x[2] for x in extra]
+        all_qps, sock = qps + eqps, None
         try:
             req = {"op": "RDMA_CONNECT", **hs[0], "rails": hs}
+            if ehs:
+                req["extra_rails"] = ehs
             sock, rep, _ = self._rpc(host, port, req, True)
             if _opt(rep, "status") != "OK":
                 sock.close()
-                _destroy_qps(qps)
+                _destroy_qps(all_qps)
                 if _opt(rep, "status") == "FALLBACK_TCP":
                     rsn = str(_opt(rep, "reason", ""))
                     logging.warning(
@@ -1320,6 +1371,12 @@ class CkptCacheClient:
             [ckpt_rdma.qp_connect(qps[i], rrs[i]) for i in range(k)]
             _destroy_qps(qps[k:])
             rails = [(created[i][0], qps[i]) for i in range(k)]
+            errs = _opt(rep, "extra_rails")
+            errs = errs if type(errs) is list else []
+            ek = min(len(eqps), len(errs))
+            [ckpt_rdma.qp_connect(eqps[i], errs[i]) for i in range(ek)]
+            _destroy_qps(eqps[ek:])
+            rails.extend((extra[i][0], eqps[i]) for i in range(ek))
             peer = [sock, rails, threading.Lock(), {}, 0]
             with self._rdma_lock:
                 prev = _opt(self._rdma_peers, key)
@@ -1331,14 +1388,14 @@ class CkptCacheClient:
                 "ckpt_cache RDMA connected peer=%s:%d rails=%d elapsed=%.3fs",
                 host,
                 port,
-                k,
+                len(rails),
                 time.monotonic() - t0,
             )
             return peer
         except (OSError, CkptCacheError, EOFError, ValueError) as exc:
             logging.warning("RDMA peer connect err %s:%d: %s", host, port, exc)
             _qclose(sock)
-            _destroy_qps(qps)
+            _destroy_qps(all_qps)
             return None
 
     def _drop_rdma_peer(self, key, target, permanent=False, temp_s=0.0):
@@ -1614,6 +1671,8 @@ class CkptCacheClient:
         }
         if plan.hot_only:
             req["hot_only"] = True
+        if not self._verify_rdma_digests:
+            req["no_digest"] = True
         write_tcp_frame(sock, req, token=self._auth_token)
         rep, _ = read_tcp_frame(sock, token=self._auth_token)
         status = _opt(rep, "status")
@@ -1654,12 +1713,13 @@ class CkptCacheClient:
         r_raw = _opt(rep, "rkeys")
         ok_l = type(r_raw) is list and r_raw
         rks = [int(x) for x in r_raw] if ok_l else [int(rep["rkey"])]
-        digs = base64.b64decode(str(rep["block_digests"]))
+        dig_b64 = str(_opt(rep, "block_digests", "") or "")
+        digs = base64.b64decode(dig_b64) if dig_b64 else b""
         lease = (
             int(rep["raddr"]),
             rks,
             int(rep["length"]),
-            int(rep["digest_block_bytes"]),
+            int(_opt(rep, "digest_block_bytes", 0) or 0),
             digs,
             int(_opt(rep, "lease_id", 0)),
         )
@@ -1720,59 +1780,112 @@ class CkptCacheClient:
                         return False
                     phase = "read"
                     raddr, rkeys, rlen, blk, digs, _lid = lease
-                    al = _align_blocks(rel, ln, rlen, blk, digs)
-                    if al is None:
-                        self._set_tls(last_rdma_status="transport_err")
-                        self._drop_rdma_peer(key, peer)
-                        return False
+                    if self._verify_rdma_digests:
+                        al = _align_blocks(rel, ln, rlen, blk, digs)
+                        if al is None:
+                            self._set_tls(last_rdma_status="transport_err")
+                            self._drop_rdma_peer(key, peer)
+                            return False
 
-                    def rd_one(pos, a1):
-                        laddr, lks, mv = acq_mr()
-                        cap = len(mv)
-                        if cap < min(blk, a1 - pos):
-                            raise CkptCacheError(
-                                "RDMA bounce buffer smaller than block"
+                        def rd_one(pos, a1):
+                            laddr, lks, mv = acq_mr()
+                            cap = len(mv)
+                            if cap < min(blk, a1 - pos):
+                                raise CkptCacheError(
+                                    "RDMA bounce buffer smaller than block"
+                                )
+                            mcap = max(1, cap // blk) * blk
+                            end = a1 if (a1 - pos <= cap) else min(a1, pos + mcap)
+                            nb = (end - pos + blk - 1) // blk
+                            lkm = (
+                                {rails[0][0]: lks}
+                                if (type(lks) is int and rails)
+                                else lks
                             )
-                        mcap = max(1, cap // blk) * blk
-                        end = a1 if (a1 - pos <= cap) else min(a1, pos + mcap)
-                        nb = (end - pos + blk - 1) // blk
-                        lkm = (
-                            {rails[0][0]: lks} if (type(lks) is int and rails) else lks
-                        )
-                        act = [
-                            (qp, lkm[cp], rkeys[i])
-                            for i, (cp, qp) in enumerate(rails[: len(rkeys)])
-                            if type(lkm) is dict and cp in lkm
-                        ]
-                        if not act:
-                            raise CkptCacheError("no matching RDMA rail key")
-                        k = 1 if (len(act) == 1 or nb < 2) else min(len(act), nb)
-                        s = peer[4] % len(act)
-                        peer[4] = (s + 1) % len(act)
-                        q, r = divmod(nb, k)
-                        ops, bcur, bo = [], pos, 0
-                        for j in range(k):
-                            seg = min((q + (1 if j < r else 0)) * blk, end - bcur)
-                            qp, lk, rk = act[(s + j) % len(act)]
-                            ops.append((qp, laddr + bo, lk, raddr + bcur, rk, seg))
-                            bcur, bo = bcur + seg, bo + seg
-                        ckpt_rdma.qp_read_multi(ops, tmo_ms)
-                        return end, mv, True
+                            act = [
+                                (qp, lkm[cp], rkeys[i])
+                                for i, (cp, qp) in enumerate(rails[: len(rkeys)])
+                                if type(lkm) is dict and cp in lkm
+                            ]
+                            if not act:
+                                raise CkptCacheError("no matching RDMA rail key")
+                            k = 1 if (len(act) == 1 or nb < 2) else min(len(act), nb)
+                            s = peer[4] % len(act)
+                            peer[4] = (s + 1) % len(act)
+                            q, r = divmod(nb, k)
+                            ops, bcur, bo = [], pos, 0
+                            for j in range(k):
+                                seg = min((q + (1 if j < r else 0)) * blk, end - bcur)
+                                qp, lk, rk = act[(s + j) % len(act)]
+                                ops.append((qp, laddr + bo, lk, raddr + bcur, rk, seg))
+                                bcur, bo = bcur + seg, bo + seg
+                            ckpt_rdma.qp_read_multi(ops, tmo_ms)
+                            return end, mv, True
 
-                    a0, a1 = al
-                    sd = digs[(a0 // blk) * 16 : ((a1 + blk - 1) // blk) * 16]
-                    ok = self._emit_verified_blocks(
-                        rel,
-                        ln,
-                        a0,
-                        a1,
-                        blk,
-                        sd,
-                        plan.file_key,
-                        rd_one,
-                        lambda: b"",
-                        on_chunk,
-                    )
+                        a0, a1 = al
+                        sd = digs[(a0 // blk) * 16 : ((a1 + blk - 1) // blk) * 16]
+                        ok = self._emit_verified_blocks(
+                            rel,
+                            ln,
+                            a0,
+                            a1,
+                            blk,
+                            sd,
+                            plan.file_key,
+                            rd_one,
+                            lambda: b"",
+                            on_chunk,
+                        )
+                    else:
+                        if rel < 0 or ln < 0 or rel + ln > rlen:
+                            self._set_tls(last_rdma_status="transport_err")
+                            self._drop_rdma_peer(key, peer)
+                            return False
+                        ok = True
+                        pos, end_lim = rel, rel + ln
+                        while pos < end_lim:
+                            laddr, lks, mv = acq_mr()
+                            cap = len(mv)
+                            if cap <= 0:
+                                raise CkptCacheError("empty RDMA bounce buffer")
+                            end = min(end_lim, pos + cap)
+                            take = end - pos
+                            lkm = (
+                                {rails[0][0]: lks}
+                                if (type(lks) is int and rails)
+                                else lks
+                            )
+                            act = [
+                                (qp, lkm[cp], rkeys[i])
+                                for i, (cp, qp) in enumerate(rails[: len(rkeys)])
+                                if type(lkm) is dict and cp in lkm
+                            ]
+                            if not act:
+                                raise CkptCacheError("no matching RDMA rail key")
+                            seg_min = 256 << 10
+                            k = (
+                                1
+                                if (len(act) == 1 or take < seg_min * 2)
+                                else min(len(act), take // seg_min)
+                            )
+                            s = peer[4] % len(act)
+                            peer[4] = (s + 1) % len(act)
+                            base_seg = (
+                                ((take // k) // 4096) * 4096
+                                if (take // k) >= 4096
+                                else (take // k)
+                            )
+                            ops, bcur, bo = [], pos, 0
+                            for j in range(k):
+                                seg = (end - bcur) if j == k - 1 else base_seg
+                                if seg <= 0:
+                                    continue
+                                qp, lk, rk = act[(s + j) % len(act)]
+                                ops.append((qp, laddr + bo, lk, raddr + bcur, rk, seg))
+                                bcur, bo = bcur + seg, bo + seg
+                            ckpt_rdma.qp_read_multi(ops, tmo_ms)
+                            on_chunk(0, pos - rel, take)
+                            pos = end
                     if ok:
                         self._peer_clear_cooldown(key)
                         self._set_tls(last_rdma_status="ok")
@@ -2965,10 +3078,22 @@ class CkptCacheDaemon:
                         used.add(si)
                         break
         rem = iter(sc for si, sc in enumerate(self._rdma_ctxs) if si not in used)
-        return [
+        primary = [
             (pairs[i] if pairs[i] is not None else next(rem), c_rails[i])
             for i in range(len(c_rails))
         ]
+        eraw = _opt(init_req, "extra_rails")
+        esrc = eraw if type(eraw) is list else []
+        ecap = max(0, min(32, len(self._rdma_ctxs) * 4) - len(primary))
+        by_dev = {ckpt_rdma.rail_key(sc[1]): sc for sc in self._rdma_ctxs}
+        extra = []
+        for idx, rr in enumerate(esrc[:ecap]):
+            d = str(_opt(rr, "dev", "")) if type(rr) is dict else ""
+            sc = _opt(by_dev, d) if d else None
+            if sc is None:
+                sc = self._rdma_ctxs[idx % len(self._rdma_ctxs)]
+            extra.append((sc, rr))
+        return primary, extra
 
     def _rdma_lease_reply(self, conn, req, sess_ctxs, held):
         p, fk = str(_opt(req, "path", "")), str(_opt(req, "file_key", ""))
@@ -2978,6 +3103,7 @@ class CkptCacheDaemon:
             return
         real, mt, sz, fkey, ckey, off, ln = res
         hot_only = bool(_opt(req, "hot_only", False))
+        no_digest = bool(_opt(req, "no_digest", False))
         info = self.pool.acquire_rdma_lease(ckey, sess_ctxs)
         if (
             info is None
@@ -2985,11 +3111,8 @@ class CkptCacheDaemon:
             and self.pool.fill_from_file(ckey, real, mt, sz, off, ln, file_key=fkey)
         ):
             info = self.pool.acquire_rdma_lease(ckey, sess_ctxs)
-        bi = self.pool.get_block_digests(ckey)
-        if info is None or bi is None:
-            if info is not None:
-                self.pool.release_rdma_lease(ckey, info[3])
-            if bi is None:
+        if info is None:
+            if not self.pool.has_key(ckey):
                 rs = (
                     "cold_miss"
                     if hot_only
@@ -2999,8 +3122,18 @@ class CkptCacheDaemon:
             else:
                 self._reply_tcp(conn, "FALLBACK_TCP", reason="mr_reg_failed")
             return
+        bi = None if no_digest else self.pool.get_block_digests(ckey)
+        if not no_digest and bi is None:
+            self.pool.release_rdma_lease(ckey, info[3])
+            rs = (
+                "cold_miss"
+                if hot_only
+                else (self.pool.last_bypass_reason() or "memfd_unavailable")
+            )
+            self._reply_tcp(conn, "BYPASS", reason=rs)
+            return
         held.setdefault(ckey, []).append(info[3])
-        b64 = base64.b64encode(bi[1]).decode("ascii")
+        b64 = "" if no_digest else base64.b64encode(bi[1]).decode("ascii")
         kw = {
             "chunk_key": ckey,
             "raddr": info[0],
@@ -3009,7 +3142,11 @@ class CkptCacheDaemon:
             "lease_id": info[3],
         }
         kw.update(
-            {"length": info[2], "digest_block_bytes": bi[0], "block_digests": b64}
+            {
+                "length": info[2],
+                "digest_block_bytes": 0 if no_digest else bi[0],
+                "block_digests": b64,
+            }
         )
         self._reply_tcp(conn, "OK", **kw)
 
@@ -3020,20 +3157,32 @@ class CkptCacheDaemon:
         _enable_keepalive(conn)
         qps, srv_hs, sess_ctxs, held = [], [], [], {}
         try:
-            for (s_ptr, s_info), rr in self._match_rails(init_req):
+            primary_pairs, extra_pairs = self._match_rails(init_req)
+            extra_srv_hs = []
+            for is_extra, (s_ptr, s_info), rr in [
+                *((False, s, r) for s, r in primary_pairs),
+                *((True, s, r) for s, r in extra_pairs),
+            ]:
                 cr = ckpt_rdma.qp_create(s_ptr, s_info)
                 if cr is None:
+                    if is_extra:
+                        break
                     raise OSError("qp_create failed")
                 qps.append(cr[0])
                 ckpt_rdma.qp_connect(cr[0], rr)
-                srv_hs.append(cr[1])
+                (extra_srv_hs if is_extra else srv_hs).append(cr[1])
                 sess_ctxs.append(s_ptr)
+            if not srv_hs:
+                raise OSError("qp_create failed")
         except Exception:
             _destroy_qps(qps)
             self._reply_tcp(conn, "FALLBACK_TCP", reason="qp_connect_failed")
             return
         try:
-            self._reply_tcp(conn, "OK", **srv_hs[0], rails=srv_hs)
+            rep_kw = {"rails": srv_hs}
+            if extra_srv_hs:
+                rep_kw["extra_rails"] = extra_srv_hs
+            self._reply_tcp(conn, "OK", **srv_hs[0], **rep_kw)
             conn.settimeout(min(600.0, max(120.0, DEFAULT_RPC_TIMEOUT_S * 4)))
             while not self._stop_ev.is_set():
                 try:

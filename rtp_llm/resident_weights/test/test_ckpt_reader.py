@@ -921,6 +921,204 @@ class CkptCacheReaderTest(tu.CkptTestBase):
         finally:
             rdr_c.close_all()
 
+    def test_async_prefetch_pipelining_unaligned_direct_and_numa_bind(self):
+        # 1. Async prefetch double-buffering across multiple remote batches in _iter_shard,
+        #    early close join safety, and unaligned RDMA->TCP fallback offset handling.
+        ts = {
+            f"t{i}": torch.arange(i * 1024, (i + 1) * 1024, dtype=torch.float32)
+            for i in range(4)
+        }
+        p_pf = self.wb("prefetch.safetensors", b"")
+        safetensors.torch.save_file(ts, p_pf)
+        _fk, _ref, plan = tu.make_remote_plan(p_pf, "127.0.0.1", 61234)
+
+        cli = cs.CkptCacheClient(tu.unique_socket("pf"), 2.0, True, auth_token="tok")
+        rdr = CachedShardSource(cli)
+        seen_slots = []
+        closed_sp = []
+
+        class FakeStreamPool:
+            is_cuda = False
+            has_rdma = True
+            device = torch.device("cpu")
+
+            def __init__(self, _dev, _ptrs):
+                self.bufs = [torch.empty(65536, dtype=torch.uint8) for _ in range(3)]
+                self.mvs = [memoryview(b.numpy()) for b in self.bufs]
+                self.evs = [None, None, None]
+                self._idx = -1
+
+            def _next(self):
+                self._idx = (self._idx + 1) % 3
+                return self._idx
+
+            def sync_slot(self, _slot):
+                pass
+
+            def slot_mr(self, slot):
+                seen_slots.append(slot)
+                return self.bufs[slot].data_ptr(), {1: 10 + slot}, self.mvs[slot]
+
+            def slot_mv(self, slot):
+                return self.mvs[slot]
+
+            def mark_slot(self, _slot):
+                pass
+
+            def copy_from_slot(self, slot, dst, bo, n):
+                dst.copy_(self.bufs[slot][bo : bo + n])
+
+            def sync_all(self):
+                pass
+
+            def close(self):
+                [m.release() for m in self.mvs]
+                closed_sp.append(
+                    any(t.name == "ckpt_prefetch" for t in threading.enumerate())
+                )
+
+        def fake_rdma(c, _pl, rel, ln, acq_mr, on_chunk):
+            del c
+            _ptr, _lks, mv = acq_mr()
+            with open(p_pf, "rb") as rf:
+                rf.seek(rel)
+                mv[:ln] = rf.read(ln)
+            on_chunk(0, 0, ln)
+            return True
+
+        class SmallFakeSP(FakeStreamPool):
+            def __init__(self, _dev, _ptrs):
+                self.bufs = [torch.empty(4096, dtype=torch.uint8) for _ in range(3)]
+                self.mvs = [memoryview(b.numpy()) for b in self.bufs]
+                self.evs = [None, None, None]
+                self._idx = -1
+
+        try:
+            with patch.object(
+                cli, "cluster_capacity", return_value=(0, 0, 0, 0)
+            ), patch.object(cli, "rdma_context_ptrs", return_value=[10]), patch.object(
+                cli, "lookup_shard", return_value=plan
+            ), patch.object(
+                cli, "release_shard_leases", return_value=None
+            ), patch.object(
+                cli, "read_remote_range_rdma", side_effect=fake_rdma
+            ), patch(
+                "rtp_llm.resident_weights.ckpt_reader._StreamPool", SmallFakeSP
+            ), patch.object(
+                cr, "_gpu_numa_node", return_value=1
+            ), patch.object(
+                cli, "set_preferred_numa"
+            ) as numa_m, patch(
+                "rtp_llm.resident_weights.ckpt_reader.safe_open",
+                side_effect=AssertionError("safe_open must not run on RDMA prefetch"),
+            ), self.assertLogs(
+                level="INFO"
+            ) as pf_logs:
+                got = dict(rdr.iter_safetensors([p_pf], "cpu"))
+                self.assertEqual(set(got.keys()), set(ts.keys()))
+                for k, v in ts.items():
+                    self.assertTrue(torch.equal(got[k], v))
+                numa_m.assert_called_with(1)
+                self.assertGreaterEqual(len(set(seen_slots)), 2)
+                self.assertTrue(
+                    any("rdma=1" in l and "fallback=0" in l for l in pf_logs.output)
+                )
+
+                # Early close must join producer before sp.close()
+                it = rdr.iter_safetensors([p_pf], "cpu")
+                first_k, _ = next(it)
+                self.assertIn(first_k, ts)
+                it.close()
+                self.assertFalse(closed_sp[-1])
+
+            # 2. Unaligned RDMA fails -> TCP fallback aligns to block and copies exact tensor slice.
+            def fake_tcp(c, _pl, ta0, tlen, acq, on_chunk):
+                del c
+                mv = acq()
+                with open(p_pf, "rb") as rf:
+                    rf.seek(ta0)
+                    mv[:tlen] = rf.read(tlen)
+                on_chunk(0, 0, tlen)
+                return True
+
+            with patch.object(
+                cli, "cluster_capacity", return_value=(0, 0, 0, 0)
+            ), patch.object(cli, "rdma_context_ptrs", return_value=[10]), patch.object(
+                cli, "lookup_shard", return_value=plan
+            ), patch.object(
+                cli, "release_shard_leases", return_value=None
+            ), patch.object(
+                cli, "read_remote_range_rdma", return_value=False
+            ), patch.object(
+                cli, "stream_remote_range", side_effect=fake_tcp
+            ), patch(
+                "rtp_llm.resident_weights.ckpt_reader._StreamPool", FakeStreamPool
+            ), patch(
+                "rtp_llm.resident_weights.ckpt_reader.safe_open",
+                side_effect=AssertionError("safe_open must not run on TCP fallback"),
+            ), self.assertLogs(
+                level="INFO"
+            ) as tcp_logs:
+                got_tcp = dict(rdr.iter_safetensors([p_pf], "cpu"))
+                for k, v in ts.items():
+                    self.assertTrue(torch.equal(got_tcp[k], v))
+                self.assertTrue(
+                    any("tcp=1" in l and "fallback=0" in l for l in tcp_logs.output)
+                )
+        finally:
+            rdr.close_all()
+
+        # 3. _read_remote_cpu_direct_rdma works on unaligned offsets when verify_rdma_digests=False.
+        p_un = self.wb("unalign_dir.safetensors", b"")
+        big_u = torch.arange(1 << 16, dtype=torch.float32)
+        safetensors.torch.save_file({"big": big_u}, p_un)
+        _fk_u, _ref_u, plan_u = tu.make_remote_plan(p_un, "127.0.0.1", 61234)
+        cli_u = cs.CkptCacheClient(
+            tu.unique_socket("un_dir"),
+            2.0,
+            True,
+            auth_token="tok",
+            verify_rdma_digests=False,
+        )
+        cli_u._rdma_init = True
+        cli_u._rdma_ctxs = [(10, None)]
+        rdr_u = CachedShardSource(cli_u)
+        reg_ptrs = []
+
+        def fake_reg_u(cp, addr, length, lw=False, rr=False):
+            del rr
+            reg_ptrs.append((cp, addr, length, lw))
+            return 9001, 77, 88, 0
+
+        def fake_rdma_u(c, _pl, rel, ln, acq_mr, on_chunk):
+            del c
+            _ptr, _lks, mv = acq_mr()
+            with open(p_un, "rb") as rf:
+                rf.seek(rel)
+                mv[:ln] = rf.read(ln)
+            on_chunk(0, 0, ln)
+            return True
+
+        with patch.object(ckpt_rdma, "close_ctx", return_value=None):
+            try:
+                with patch.object(cr, "_DIRECT_RDMA_THRESHOLD", 1024), patch.object(
+                    cli_u, "lookup_shard", return_value=plan_u
+                ), patch.object(
+                    cli_u, "release_shard_leases", return_value=None
+                ), patch.object(
+                    ckpt_rdma, "reg_mr", side_effect=fake_reg_u
+                ), patch.object(
+                    ckpt_rdma, "dereg_mr", return_value=None
+                ), patch.object(
+                    cli_u, "read_remote_range_rdma", side_effect=fake_rdma_u
+                ):
+                    got_u = rdr_u.load_tensor(p_un, "big", None)
+                    self.assertTrue(torch.equal(got_u, big_u))
+                    self.assertEqual(len(reg_ptrs), 1)
+                    self.assertEqual(reg_ptrs[0][1], got_u.data_ptr())
+            finally:
+                rdr_u.close_all()
+
 
 if __name__ == "__main__":
     unittest.main()

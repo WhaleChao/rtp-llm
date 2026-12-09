@@ -70,26 +70,70 @@ def list_devs():
     return [d for d in raw.split(",") if d]
 
 
+def dev_name_numa_node(dev):
+    if not dev:
+        return -1
+    try:
+        with open(
+            f"/sys/class/infiniband/{dev}/device/numa_node", encoding="utf-8"
+        ) as f:
+            val = int(f.read().strip())
+        return val if val >= 0 else -1
+    except (OSError, ValueError):
+        return -1
+
+
+def dev_numa_node(info):
+    return dev_name_numa_node(info.device_name) if info is not None else -1
+
+
 def rail_key(info):
+    if info is None:
+        return ""
     dev = info.device_name
     p = f"/sys/class/infiniband/{dev}/ports/{int(info.port_num)}/gid_attrs/ndevs/{int(info.gid_index)}"
     try:
         with open(p, encoding="utf-8") as f:
             nd = f.read().strip()
-        if nd.startswith("eth"):
+        if nd.startswith("eth") or nd.startswith("bond"):
             return nd
     except OSError:
         pass
     return dev
 
 
-def open_ctxs(dev_spec="", max_nics=8):
+def rail_qps_per_dev(info):
+    if info is None:
+        return 1
+    dev = info.device_name
+    p = f"/sys/class/infiniband/{dev}/ports/{int(info.port_num)}/gid_attrs/ndevs/{int(info.gid_index)}"
+    try:
+        with open(p, encoding="utf-8") as f:
+            nd = f.read().strip()
+        if nd:
+            with open(f"/sys/class/net/{nd}/bonding/slaves", encoding="utf-8") as sf:
+                slaves = sf.read().split()
+            if slaves:
+                return min(2, max(1, len(slaves)))
+    except OSError:
+        pass
+    return 1
+
+
+def open_ctxs(dev_spec="", max_nics=8, preferred_numa=-1):
     if _LIB is None or max_nics <= 0:
         return []
     sp = dev_spec.strip()
-    devs = (
-        [d.strip() for d in sp.split(",") if d.strip()] if sp else (list_devs() or [""])
-    )
+    if sp:
+        devs = [d.strip() for d in sp.split(",") if d.strip()]
+    else:
+        devs = list_devs() or [""]
+        if preferred_numa >= 0:
+            numa_devs = [
+                d for d in devs if d and dev_name_numa_node(d) == preferred_numa
+            ]
+            if numa_devs:
+                devs = numa_devs
     out = []
     for d in devs[:max_nics]:
         info = RdmaInfo()

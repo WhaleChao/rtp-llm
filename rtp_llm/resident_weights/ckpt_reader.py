@@ -31,7 +31,9 @@ from rtp_llm.resident_weights.ckpt_store import (
 )
 from safetensors import safe_open
 
-_BOUNCE_COUNT = 4
+_BOUNCE_COUNT = 3
+_CUDA_BOUNCE_BYTES = 128 << 20
+_COALESCE_GAP_BYTES = 16 << 20
 _WIN_BYTES = 32 << 20
 _MAX_WIN_CACHE = 4
 _DIRECT_RDMA_THRESHOLD = 32 << 20
@@ -52,6 +54,21 @@ _DT = {
 }
 _u8 = lambda t: (t.reshape(1) if t.dim() == 0 else t).view(torch.uint8).reshape(-1)
 _noop = lambda *_a, **_kw: None
+
+
+def _gpu_numa_node(dev):
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return -1
+    try:
+        prop = torch.cuda.get_device_properties(dev)
+        bdf = (
+            f"{prop.pci_domain_id:04x}:{prop.pci_bus_id:02x}:{prop.pci_device_id:02x}.0"
+        )
+        with open(f"/sys/bus/pci/devices/{bdf}/numa_node", encoding="utf-8") as f:
+            val = int(f.read().strip())
+        return val if val >= 0 else -1
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        return -1
 
 
 def create_shard_reader(
@@ -297,7 +314,7 @@ class _StreamPool:
             if (type(ctx_ptrs) is int and ctx_ptrs)
             else [int(p) for p in (ctx_ptrs or ()) if p]
         )
-        b_bytes = (64 << 20) if self.is_cuda else (32 << 20)
+        b_bytes = _CUDA_BOUNCE_BYTES if self.is_cuda else (32 << 20)
         cnt = _BOUNCE_COUNT if self.is_cuda else 1
         self.bufs = [
             torch.empty(b_bytes, dtype=torch.uint8, pin_memory=self.is_cuda)
@@ -332,6 +349,10 @@ class _StreamPool:
             self.evs[self._idx].synchronize()
         return self._idx
 
+    def sync_slot(self, slot):
+        if self.evs[slot] is not None:
+            self.evs[slot].synchronize()
+
     def mark_slot(self, slot):
         if self.is_cuda:
             self._dirty = True
@@ -349,6 +370,42 @@ class _StreamPool:
         [ckpt_rdma.dereg_mr(mp) for mp in self._mr_ptrs]
         self._mr_ptrs.clear()
         [m.clear() for m in self._lkey_maps]
+
+
+class _SlotPipe:
+    def __init__(self, n_slots):
+        self._cond = threading.Condition()
+        self._free = collections.deque(range(n_slots))
+        self._ready = collections.deque()
+        self._closed = False
+
+    def acquire_free(self):
+        with self._cond:
+            while not self._free and not self._closed:
+                self._cond.wait()
+            return None if self._closed else self._free.popleft()
+
+    def release_free(self, slot):
+        with self._cond:
+            self._free.append(slot)
+            self._cond.notify_all()
+
+    def put_ready(self, item):
+        with self._cond:
+            if not self._closed:
+                self._ready.append(item)
+                self._cond.notify_all()
+
+    def get_ready(self):
+        with self._cond:
+            while not self._ready and not self._closed:
+                self._cond.wait()
+            return self._ready.popleft() if self._ready else None
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
 
 
 def _close_shard(entry, client=None):
@@ -386,6 +443,20 @@ class CachedShardSource(LocalFileSource):
         self._model_total_bytes = 0
 
     is_cache_backed = staticmethod(lambda: True)
+
+    def _need_digest(self):
+        try:
+            return bool(self._client.verify_rdma_digests)
+        except AttributeError:
+            return True
+
+    def _bind_gpu_numa(self, dev_obj):
+        n = _gpu_numa_node(dev_obj)
+        if n >= 0:
+            try:
+                self._client.set_preferred_numa(n)
+            except AttributeError:
+                pass
 
     def set_model_total_bytes(self, nbytes):
         self._model_total_bytes = max(0, int(nbytes or 0))
@@ -721,13 +792,19 @@ class CachedShardSource(LocalFileSource):
             return None
 
     def _read_remote_cpu_direct_rdma(self, c, plan, rel, take, seg_dst, rdma_ptrs):
+        need_align = self._need_digest()
         if (
             not rdma_ptrs
             or not self._client._auth_token
             or take < _DIRECT_RDMA_THRESHOLD
-            or rel % DIGEST_BLOCK_BYTES != 0
-            or (take % DIGEST_BLOCK_BYTES != 0 and rel + take != c.length)
             or not seg_dst.is_contiguous()
+            or (
+                need_align
+                and (
+                    rel % DIGEST_BLOCK_BYTES != 0
+                    or (take % DIGEST_BLOCK_BYTES != 0 and rel + take != c.length)
+                )
+            )
         ):
             return False
         ptr, mrs, lks = seg_dst.data_ptr(), [], {}
@@ -765,7 +842,9 @@ class CachedShardSource(LocalFileSource):
         if not spans or sum(sp_item[2] for sp_item in spans) != nbytes:
             return None
         dst = _u8(out)
-        is_cpu = torch.device(dev).type == "cpu"
+        dev_obj = torch.device(dev)
+        self._bind_gpu_numa(dev_obj)
+        is_cpu = dev_obj.type == "cpu"
         rdma_ptrs = self._client.rdma_context_ptrs()
         need_pool = sp is None and any(
             not c.is_local and not is_cpu for c, _rel, _take, _doff in spans
@@ -957,7 +1036,7 @@ class CachedShardSource(LocalFileSource):
     def _iter_shard(self, o, dev, sp, filt, stacked, metrics=None):
         tgs = _plan_shard_targets(o[2], o[1], filt, stacked)
         chunks = o[0].chunks
-        wcap, blk, idx = len(sp.bufs[0]), DIGEST_BLOCK_BYTES, 0
+        wcap, blk, need_align = len(sp.bufs[0]), DIGEST_BLOCK_BYTES, self._need_digest()
         srcs, shard_bytes, shard_tens, local_s, rdma_s, tcp_s = (
             set(),
             0,
@@ -966,74 +1045,172 @@ class CachedShardSource(LocalFileSource):
             0.0,
             0.0,
         )
-        try:
-            while idx < len(tgs):
-                off0, sz0 = tgs[idx][1], tgs[idx][2]
-                c = _containing_chunk(chunks, off0, sz0) if sz0 > 0 else None
-                if c is not None and not c.is_local and sz0 > 0:
-                    r0 = off0 - c.offset
-                    a0, a1 = (r0 // blk) * blk, min(
-                        c.length, ((r0 + sz0 + blk - 1) // blk) * blk
+        ops, idx = [], 0
+        while idx < len(tgs):
+            off0, sz0 = tgs[idx][1], tgs[idx][2]
+            c = _containing_chunk(chunks, off0, sz0) if sz0 > 0 else None
+            if c is not None and not c.is_local and sz0 > 0:
+                r0 = off0 - c.offset
+                if need_align:
+                    a0 = (r0 // blk) * blk
+                    a1 = min(c.length, ((r0 + sz0 + blk - 1) // blk) * blk)
+                else:
+                    a0, a1 = r0, r0 + sz0
+                if 0 <= r0 and a1 - a0 <= wcap:
+                    ce, ei = r0 + sz0, idx + 1
+                    while ei < len(tgs):
+                        no, ns = tgs[ei][1], tgs[ei][2]
+                        nr = no - c.offset
+                        na1 = (
+                            min(c.length, ((nr + ns + blk - 1) // blk) * blk)
+                            if need_align
+                            else (nr + ns)
+                        )
+                        if ns > 0 and (
+                            nr < a0
+                            or no + ns > c.offset + c.length
+                            or nr - ce > _COALESCE_GAP_BYTES
+                            or na1 - a0 > wcap
+                        ):
+                            break
+                        if ns > 0:
+                            a1, ce = max(a1, na1), max(ce, nr + ns)
+                        ei += 1
+                    ops.append(("batch", c, a0, a1, tgs[idx:ei]))
+                    idx = ei
+                    continue
+            ops.append(("single", tgs[idx]))
+            idx += 1
+
+        def _fetch_batch(c, a0, a1, slot):
+            rs, ts = 0.0, 0.0
+            if sp.has_rdma:
+                tr0 = time.monotonic()
+                ok = self._client.read_remote_range_rdma(
+                    c, o[0], a0, a1 - a0, lambda _s=slot: sp.slot_mr(_s), _noop
+                )
+                rs = time.monotonic() - tr0
+                if ok:
+                    return True, a0, "rdma", rs, 0.0, ""
+            if not self._rdma_skip_tcp():
+                ta0 = (a0 // blk) * blk
+                ta1 = min(c.length, ((a1 + blk - 1) // blk) * blk)
+                if ta1 - ta0 <= wcap:
+                    tt0 = time.monotonic()
+                    ok = self._client.stream_remote_range(
+                        c, o[0], ta0, ta1 - ta0, lambda _s=slot: sp.slot_mv(_s), _noop
                     )
-                    if 0 <= r0 and a1 - a0 <= wcap:
-                        ce, ei = r0 + sz0, idx + 1
-                        while ei < len(tgs):
-                            no, ns = tgs[ei][1], tgs[ei][2]
-                            nr = no - c.offset
-                            na1 = min(c.length, ((nr + ns + blk - 1) // blk) * blk)
-                            if ns > 0 and (
-                                nr < a0
-                                or no + ns > c.offset + c.length
-                                or nr - ce > (4 << 20)
-                                or na1 - a0 > wcap
-                            ):
-                                break
-                            if ns > 0:
-                                a1, ce = max(a1, na1), max(ce, nr + ns)
-                            ei += 1
-                        slot = sp._next()
-                        tr0 = time.monotonic()
-                        ok = sp.has_rdma and self._client.read_remote_range_rdma(
-                            c, o[0], a0, a1 - a0, lambda: sp.slot_mr(slot), _noop
-                        )
-                        if ok:
-                            rdma_s += time.monotonic() - tr0
-                            srcs.add("rdma")
-                        elif not self._rdma_skip_tcp():
-                            if sp.has_rdma:
-                                rdma_s += time.monotonic() - tr0
-                            tt0 = time.monotonic()
-                            ok = self._client.stream_remote_range(
-                                c, o[0], a0, a1 - a0, lambda: sp.slot_mv(slot), _noop
-                            )
-                            tcp_s += time.monotonic() - tt0
-                            if ok:
-                                srcs.add("tcp")
-                        else:
-                            rdma_s += time.monotonic() - tr0
-                        if ok:
-                            try:
-                                for nm, off, sz, dt, oshp in tgs[idx:ei]:
-                                    out = torch.empty(oshp, dtype=dt, device=dev)
-                                    if sz > 0:
-                                        sp.copy_from_slot(
-                                            slot, _u8(out), (off - c.offset) - a0, sz
-                                        )
-                                    shard_bytes += sz
-                                    shard_tens += 1
-                                    yield nm, out
-                            finally:
-                                sp.mark_slot(slot)
-                            idx = ei
-                            continue
-                        try:
-                            status = self._client.last_rdma_status()
-                        except AttributeError:
-                            status = ""
+                    ts = time.monotonic() - tt0
+                    if ok:
+                        return True, ta0, "tcp", rs, ts, ""
+            try:
+                st = self._client.last_rdma_status()
+            except AttributeError:
+                st = ""
+            return False, a0, "", rs, ts, st or "tcp_fail"
+
+        def _consume_run(run):
+            nonlocal rdma_s, tcp_s, shard_bytes, shard_tens
+            if not (sp.has_rdma and len(sp.bufs) >= 2 and len(run) >= 2):
+                for _tag, c, a0, a1, batch in run:
+                    slot = sp._next()
+                    ok, base_off, src_u, rs, ts, err = _fetch_batch(c, a0, a1, slot)
+                    rdma_s += rs
+                    tcp_s += ts
+                    if not ok:
+                        sp.mark_slot(slot)
                         raise RuntimeError(
-                            f"remote coalesced read failed ({status or 'tcp_fail'}) for {tgs[idx][0]}"
+                            f"remote coalesced read failed ({err}) for {batch[0][0]}"
                         )
-                nm, off, sz, dt, oshp = tgs[idx]
+                    srcs.add(src_u)
+                    try:
+                        for nm, off, sz, dt, oshp in batch:
+                            out = torch.empty(oshp, dtype=dt, device=dev)
+                            if sz > 0:
+                                sp.copy_from_slot(
+                                    slot, _u8(out), (off - c.offset) - base_off, sz
+                                )
+                            shard_bytes += sz
+                            shard_tens += 1
+                            yield nm, out
+                    finally:
+                        sp.mark_slot(slot)
+                return
+            pipe = _SlotPipe(len(sp.bufs))
+
+            def _produce():
+                try:
+                    if sp.is_cuda:
+                        torch.cuda.set_device(sp.device)
+                    for _tag, c, a0, a1, batch in run:
+                        slot = pipe.acquire_free()
+                        if slot is None:
+                            return
+                        try:
+                            if sp.is_cuda:
+                                sp.sync_slot(slot)
+                            ok, base_off, src_u, rs, ts, err = _fetch_batch(
+                                c, a0, a1, slot
+                            )
+                        except BaseException as exc:
+                            pipe.release_free(slot)
+                            pipe.put_ready(
+                                (False, -1, 0, 0, "", 0.0, 0.0, batch, str(exc))
+                            )
+                            return
+                        if not ok:
+                            pipe.release_free(slot)
+                            pipe.put_ready((False, -1, 0, 0, "", rs, ts, batch, err))
+                            return
+                        pipe.put_ready(
+                            (True, slot, c.offset, base_off, src_u, rs, ts, batch, "")
+                        )
+                finally:
+                    pipe.put_ready(None)
+
+            pf = threading.Thread(target=_produce, name="ckpt_prefetch", daemon=True)
+            pf.start()
+            try:
+                while True:
+                    item = pipe.get_ready()
+                    if item is None:
+                        break
+                    ok, slot, chunk_off, base_off, src_u, rs, ts, batch, err = item
+                    rdma_s += rs
+                    tcp_s += ts
+                    if not ok:
+                        raise RuntimeError(
+                            f"remote coalesced read failed ({err}) for {batch[0][0]}"
+                        )
+                    srcs.add(src_u)
+                    try:
+                        for nm, off, sz, dt, oshp in batch:
+                            out = torch.empty(oshp, dtype=dt, device=dev)
+                            if sz > 0:
+                                sp.copy_from_slot(
+                                    slot, _u8(out), (off - chunk_off) - base_off, sz
+                                )
+                            shard_bytes += sz
+                            shard_tens += 1
+                            yield nm, out
+                    finally:
+                        sp.mark_slot(slot)
+                        pipe.release_free(slot)
+            finally:
+                pipe.close()
+                pf.join()
+
+        try:
+            oi = 0
+            while oi < len(ops):
+                if ops[oi][0] == "batch":
+                    oe = oi + 1
+                    while oe < len(ops) and ops[oe][0] == "batch":
+                        oe += 1
+                    yield from _consume_run(ops[oi:oe])
+                    oi = oe
+                    continue
+                nm, off, sz, dt, oshp = ops[oi][1]
                 rm = {}
                 out = self._read_tensor(o, off, sz, oshp, dt, dev, sp, metrics=rm)
                 if out is None:
@@ -1050,7 +1227,7 @@ class CachedShardSource(LocalFileSource):
                 shard_bytes += sz
                 shard_tens += 1
                 yield nm, out
-                idx += 1
+                oi += 1
         finally:
             if metrics is not None:
                 metrics["srcs"] = srcs
@@ -1064,6 +1241,7 @@ class CachedShardSource(LocalFileSource):
     def load_file_tensors(self, path, device):
         dt0 = time.monotonic()
         try:
+            self._bind_gpu_numa(torch.device(device))
             o = self._open_shard(path)
             if o is None:
                 self._record_direct(
@@ -1101,6 +1279,7 @@ class CachedShardSource(LocalFileSource):
             local_copyout_filter,
             list(files),
         )
+        self._bind_gpu_numa(dev)
         stats = {
             "files_total": len(file_list),
             "local": 0,

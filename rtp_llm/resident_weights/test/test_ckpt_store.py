@@ -1702,6 +1702,240 @@ class DistributedClusterTest(tu.CkptTestBase):
                 pool.close()
         self.assertTrue(pending_ev.is_set())
 
+    def test_lazy_digests_multi_qp_lag_and_numa_affinity(self):
+        # 1. Cold fill skips synchronous hashing; no_digest RDMA avoids _hash_blocks completely;
+        #    verify_rdma_digests=True and TCP GET_RANGE compute & cache digests lazily on demand.
+        sz = 1 << 20
+        blob = bytes([(i * 13 + 7) & 0xFF for i in range(sz)])
+        fp = self.wb("lazy_dig.safetensors", blob)
+        tok = "tok-lazy"
+        real_hash = cs._hash_blocks
+        hash_calls = [0]
+
+        def tracked_hash(*a, **kw):
+            hash_calls[0] += 1
+            return real_hash(*a, **kw)
+
+        s_inf = ckpt_rdma.RdmaInfo(
+            dev_name=b"mlx5_bond_0",
+            port_num=1,
+            active_mtu=5,
+            link_layer=2,
+            gid_index=3,
+            max_rd_atomic=16,
+        )
+        c_inf = ckpt_rdma.RdmaInfo(
+            dev_name=b"mlx5_bond_0",
+            port_num=1,
+            active_mtu=5,
+            link_layer=2,
+            gid_index=3,
+            max_rd_atomic=16,
+        )
+        nop = lambda *_: None
+        rmem, src = bytearray(blob), bytearray(sz)
+        rb = ctypes.addressof((ctypes.c_char * sz).from_buffer(rmem))
+        la = ctypes.addressof((ctypes.c_char * sz).from_buffer(src))
+        qp_cnt = [0]
+        calls = []
+
+        def fake_qp_create(cp, inf):
+            qp_cnt[0] += 1
+            qid = 8000 + qp_cnt[0]
+            return qid, {
+                "qpn": qid,
+                "psn": 1,
+                "lid": 0,
+                "gid": inf.gid_hex,
+                "mtu": 5,
+                "dev": f"bond_{cp}",
+            }
+
+        def fake_mul(ops, _t):
+            calls.append(list(ops))
+            for _, d, _, r, _, n in ops:
+                ctypes.memmove(d, ctypes.c_void_p(r), n)
+
+        pm = dict(
+            close_ctx=nop,
+            mmap_ro=lambda *_: rb,
+            munmap=nop,
+            reg_mr=lambda c, *_a, **_k: (300 + c, 11, 700 + c, 0),
+            dereg_mr=nop,
+            rail_key=lambda inf: inf.device_name,
+            rail_qps_per_dev=lambda _inf: 2,
+            qp_create=fake_qp_create,
+            qp_connect=nop,
+            qp_destroy=nop,
+            qp_read_multi=fake_mul,
+        )
+        with patch.object(cs, "_hash_blocks", side_effect=tracked_hash), patch.multiple(
+            ckpt_rdma, **pm
+        ), patch.object(
+            ckpt_rdma,
+            "open_ctxs",
+            side_effect=[[(100, s_inf), (101, s_inf)], [(200, c_inf), (201, c_inf)]],
+        ):
+            srv = tu.make_daemon(
+                tu.unique_socket("lazy"),
+                auth_token=tok,
+                allowed_roots=(self.tmpdir,),
+                transport="rdma",
+            )
+            srv.start()
+            self.daemons.append(srv)
+            cli = cs.CkptCacheClient(tu.unique_socket("lc1"), 5.0, True, auth_token=tok)
+            self.assertFalse(cli.verify_rdma_digests)
+            fk, ref, pl = tu.make_remote_plan(fp, "127.0.0.1", srv.bound_port)
+            # Pre-fill server pool and confirm _entries[k][2] is None & hash_calls == 0
+            ident = cs.stat_file_identity(fp)
+            ckey = cs.make_chunk_key(cs.make_file_key(*ident), 0, 0, sz, sz)
+            self.assertTrue(srv.pool.fill_from_file(ckey, *ident, 0, sz, file_key=fk))
+            self.assertEqual(hash_calls[0], 0)
+            self.assertIsNone(srv.pool._entries[ckey][2])
+
+            mv = memoryview(src)
+            lks = {200: 50, 201: 51}
+            try:
+                # Default fast RDMA (no_digest=True): unaligned + full reads skip hashing on both sides
+                got = bytearray()
+                self.assertTrue(
+                    cli.read_remote_range_rdma(
+                        ref,
+                        pl,
+                        77,
+                        12345,
+                        lambda: (la, lks, mv),
+                        lambda bo, _d, n: got.extend(src[bo : bo + n]),
+                    )
+                )
+                self.assertEqual(bytes(got), blob[77 : 77 + 12345])
+                self.assertEqual(hash_calls[0], 0)
+                self.assertIsNone(srv.pool._entries[ckey][2])
+
+                calls.clear()
+                got_full = bytearray()
+                self.assertTrue(
+                    cli.read_remote_range_rdma(
+                        ref,
+                        pl,
+                        0,
+                        sz,
+                        lambda: (la, lks, mv),
+                        lambda bo, _d, n: got_full.extend(src[bo : bo + n]),
+                    )
+                )
+                self.assertEqual(bytes(got_full), blob)
+                self.assertEqual(hash_calls[0], 0)
+                # 2 NICs * 2 QPs/bond = 4 QPs active on 1 MiB transfer!
+                self.assertEqual(len(calls[0]), 4)
+                self.assertEqual(len({x[0] for x in calls[0]}), 4)
+
+                # Explicit verify_rdma_digests=True triggers lazy server digest once & verifies client
+                cli_v = cs.CkptCacheClient(
+                    tu.unique_socket("lc_v"),
+                    5.0,
+                    True,
+                    auth_token=tok,
+                    verify_rdma_digests=True,
+                )
+                cli_v._rdma_init = True
+                cli_v._rdma_ctxs = [(200, c_inf), (201, c_inf)]
+                got_v = bytearray()
+                self.assertTrue(
+                    cli_v.read_remote_range_rdma(
+                        ref,
+                        pl,
+                        0,
+                        sz,
+                        lambda: (la, lks, mv),
+                        lambda bo, _d, n: got_v.extend(src[bo : bo + n]),
+                    )
+                )
+                self.assertEqual(bytes(got_v), blob)
+                self.assertEqual(hash_calls[0], 2)
+                self.assertIsNotNone(srv.pool._entries[ckey][2])
+                cli_v.release_shard_leases(pl)
+                cli_v.close()
+
+                # TCP GET_RANGE also works with cached/lazy digest
+                cli_t = cs.CkptCacheClient(
+                    tu.unique_socket("lc_t"), 5.0, False, auth_token=tok
+                )
+                self.assertEqual(_read_plan(cli_t, pl), blob)
+                cli_t.close()
+            finally:
+                mv.release()
+                cli.release_shard_leases(pl)
+                cli.close()
+                pl.close()
+                srv.stop()
+                self.daemons.remove(srv)
+
+        # 2. Backward-compatible extra_rails fallback when talking to an old daemon without extra_rails in reply.
+        destroyed = []
+        with patch.multiple(
+            ckpt_rdma,
+            close_ctx=nop,
+            rail_key=lambda inf: inf.device_name,
+            rail_qps_per_dev=lambda _inf: 2,
+            qp_create=fake_qp_create,
+            qp_connect=nop,
+            qp_destroy=destroyed.append,
+        ):
+            cli_compat = cs.CkptCacheClient(
+                tu.unique_socket("old_srv"), 2.0, True, auth_token=tok
+            )
+            cli_compat._rdma_init = True
+            cli_compat._rdma_ctxs = [(200, c_inf)]
+            fake_sock = type(
+                "S", (), {"close": lambda self: None, "setsockopt": lambda *_: None}
+            )()
+            old_rep = {
+                "status": "OK",
+                "qpn": 1,
+                "psn": 1,
+                "lid": 0,
+                "gid": c_inf.gid_hex,
+                "mtu": 5,
+                "rails": [
+                    {"qpn": 1, "psn": 1, "lid": 0, "gid": c_inf.gid_hex, "mtu": 5}
+                ],
+            }
+            with patch.object(cli_compat, "_rpc", return_value=(fake_sock, old_rep, 0)):
+                peer = cli_compat._get_rdma_peer("127.0.0.4", 61234)
+            self.assertIsNotNone(peer)
+            self.assertEqual(len(peer[1]), 1)
+            self.assertEqual(len(destroyed), 1)
+            cli_compat.close()
+
+        # 3. preferred_numa filters devices to matching NUMA node and falls back if none match.
+        opened = []
+
+        def fake_open_c(dev_b, _ref):
+            opened.append(dev_b.decode())
+            return 100 + len(opened)
+
+        dummy_lib = types.SimpleNamespace(ckpt_rdma_open=fake_open_c)
+        with patch.object(ckpt_rdma, "_LIB", dummy_lib), patch.object(
+            ckpt_rdma, "close_ctx", nop
+        ), patch.object(
+            ckpt_rdma, "list_devs", return_value=["mlx5_bond_0", "mlx5_bond_4"]
+        ), patch.object(
+            ckpt_rdma,
+            "dev_name_numa_node",
+            side_effect=lambda d: {"mlx5_bond_0": 0, "mlx5_bond_4": 1}[d],
+        ), patch.object(
+            ckpt_rdma, "rail_key", lambda inf: inf.device_name
+        ):
+            ctxs1 = ckpt_rdma.open_ctxs(preferred_numa=1)
+            self.assertEqual(opened, ["mlx5_bond_4"])
+            self.assertEqual(len(ctxs1), 1)
+            opened.clear()
+            ctxs_fb = ckpt_rdma.open_ctxs(preferred_numa=3)
+            self.assertEqual(opened, ["mlx5_bond_0", "mlx5_bond_4"])
+            self.assertEqual(len(ctxs_fb), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
