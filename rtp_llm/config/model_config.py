@@ -1355,9 +1355,10 @@ def build_model_config(
             model_config.attn_config.size_per_head * model_config.attn_config.head_num
         )
 
-    # Apply hack_layer_num if needed
+    # Apply hack_layer_num to the target model only; speculative draft models
+    # (is_mtp=True, typically 1 layer) must retain their own draft layer count.
     hack_layer_num = profiling_debug_logging_config.hack_layer_num
-    if hack_layer_num:
+    if hack_layer_num and not model_config.is_mtp:
         logging.info(f"hack layernum to {hack_layer_num}")
         apply_layer_num_override(model_config, hack_layer_num)
 

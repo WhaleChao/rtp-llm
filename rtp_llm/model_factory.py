@@ -554,12 +554,20 @@ class ModelFactory:
         if sp_config.type == SpeculativeType.DSPARK:
             propose_model_config.eplb_config = model_config.eplb_config
 
-        # Build propose model config (no finalize_scheduler_config for propose model)
+        # Build propose model config (no finalize_scheduler_config for propose model).
+        # --hack_layer_num scales the TARGET's layer count; the draft keeps its
+        # own (usually smaller) checkpoint-defined layer count, so applying the
+        # target's hack here would make apply_layer_num_override reject
+        # hack > draft_layers (e.g. hy_v4_flash_dfly: 5 draft layers vs an
+        # 8-layer hacked target). build_model_config reads ONLY hack_layer_num
+        # from the profiling config, so a fresh default (hack=0) object is
+        # equivalent for the draft build.
+        propose_profiling_config = ProfilingDebugLoggingConfig()
         build_model_config(
             model_config=propose_model_config,
             model_args=propose_model_args,
             kv_cache_config=engine_config.kv_cache_config,
-            profiling_debug_logging_config=engine_config.profiling_debug_logging_config,
+            profiling_debug_logging_config=propose_profiling_config,
             embedding_config=None,  # Propose model doesn't need embedding_config
         )
         propose_model_config.gen_num_per_cycle = sp_config.gen_num_per_cycle
