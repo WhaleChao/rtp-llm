@@ -1,5 +1,6 @@
 load("@arch_config//:arch_select.bzl", "requirement")
 load("@pip_gpu_rocm_torch//:requirements.bzl", requirement_gpu_rocm = "requirement")
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test")
 
 requirement([
     "triton",
@@ -39,25 +40,37 @@ py_test(
     exec_properties = {"gpu": "MI308X-ROCM7"},
 )
 
-py_test(
-    name = "test_gdn_block_prefill",
+models_py_merged_test(
+    name = "fla_triton_l20_test",
     srcs = [
         "test_gdn_block_prefill.py",
+        "test_l2norm.py",
+        "test_aiter_flydsl_gdn_decode.py",
     ],
+    gpu = "L20_CU13",
+    testlib = "//rtp_llm/models_py/triton_kernels:fla",
     deps = [
-        "//rtp_llm/models_py/triton_kernels:fla",
         "//rtp_llm/models_py/triton_kernels:causal_conv1d",
-    ] + [
         ":einops",
         ":numpy",
         ":packaging",
         ":torch",
         ":triton",
     ],
-    visibility = ["//visibility:public"],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
+
+[
+    test_suite(
+        name = alias,
+        tags = ["manual"],
+        tests = [":fla_triton_l20_test"],
+    )
+    for alias in [
+        "test_gdn_block_prefill",
+        "test_l2norm",
+        "test_aiter_flydsl_gdn_decode",
+    ]
+]
 
 py_test(
     name = "test_gdn_block_prefill_arm",
@@ -211,24 +224,6 @@ py_test(
     exec_properties = {"gpu": "MI308X-ROCM7"},
 )
 
-py_test(
-    name = "test_l2norm",
-    srcs = [
-        "test_l2norm.py",
-    ],
-    deps = [
-        "//rtp_llm/models_py/triton_kernels:fla",
-    ] + [
-        ":einops",
-        ":numpy",
-        ":packaging",
-        ":torch",
-        ":triton",
-    ],
-    visibility = ["//visibility:public"],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
-)
 
 py_test(
     name = "test_l2norm_rocm",
@@ -311,23 +306,6 @@ py_test(
     exec_properties = {"gpu": "MI308X-ROCM7"},
 )
 
-py_test(
-    name = "test_aiter_flydsl_gdn_decode",
-    srcs = [
-        "test_aiter_flydsl_gdn_decode.py",
-    ],
-    deps = [
-        "//rtp_llm/models_py/triton_kernels:fla",
-    ] + [
-        ":einops",
-        ":packaging",
-        ":torch",
-        ":triton",
-    ],
-    visibility = ["//visibility:public"],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
-)
 
 py_test(
     name = "test_aiter_flydsl_gdn_decode_rocm",

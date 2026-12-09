@@ -1,4 +1,5 @@
 import copy
+import functools
 import os
 import re
 from types import SimpleNamespace
@@ -34,6 +35,16 @@ from rtp_llm.openai.openai_endpoint import OpenaiEndpoint
 from rtp_llm.openai.renderers.custom_renderer import CustomChatRenderer
 from rtp_llm.ops import SpecialTokens
 from rtp_llm.pipeline.pipeline import Pipeline
+
+
+@functools.lru_cache(maxsize=8)
+def _cached_qwen_tokenizer(tokenizer_path: str) -> QWenTokenizer:
+    return QWenTokenizer(tokenizer_path)
+
+
+@functools.lru_cache(maxsize=8)
+def _cached_base_tokenizer(tokenizer_path: str) -> BaseTokenizer:
+    return BaseTokenizer(tokenizer_path)
 
 
 class GenerateConfigTest(TestCase):
@@ -151,7 +162,7 @@ class GenerateConfigTest(TestCase):
         special_tokens = SpecialTokens()
         special_tokens.stop_words_id_list = [[1233, 19912]]
         special_tokens.stop_words_str_list = ["gg"]
-        tokenizer = QWenTokenizer(
+        tokenizer = _cached_qwen_tokenizer(
             f"{self.test_data_path}/model_test/fake_test/testdata/qwen_7b/tokenizer/qwen.tiktoken"
         )
         generate_config = Pipeline.create_generate_config(
@@ -218,7 +229,7 @@ class GenerateConfigTest(TestCase):
         generate_env_config.think_mode = 1
         generate_env_config.think_end_token_id = 102
         special_tokens = SpecialTokens()
-        tokenizer = QWenTokenizer(
+        tokenizer = _cached_qwen_tokenizer(
             f"{self.test_data_path}/model_test/fake_test/testdata/qwen_7b/tokenizer/qwen.tiktoken"
         )
         generate_config_dict = self._create_generate_config()
@@ -241,7 +252,7 @@ class GenerateConfigTest(TestCase):
         generate_env_config.think_end_tag = "</think>"
         special_tokens = SpecialTokens()
         tokenizer_path = f"{self.test_data_path}/model_test/fake_test/testdata/deepseek_r1_qwen_14b_tokenizer"
-        tokenizer = BaseTokenizer(tokenizer_path)
+        tokenizer = _cached_base_tokenizer(tokenizer_path)
         generate_config_dict = self._create_generate_config()
         generate_config_dict.update({"max_thinking_tokens": 20})
         generate_config = Pipeline.create_generate_config(
@@ -262,7 +273,7 @@ class GenerateConfigTest(TestCase):
         generate_env_config.think_end_tag = "</think>\\n\\n"
         special_tokens = SpecialTokens()
         tokenizer_path = f"{self.test_data_path}/model_test/fake_test/testdata/deepseek_r1_qwen_14b_tokenizer"
-        tokenizer = BaseTokenizer(tokenizer_path)
+        tokenizer = _cached_base_tokenizer(tokenizer_path)
         generate_config_dict = self._create_generate_config()
         generate_config_dict.update({"max_thinking_tokens": 20})
         generate_config = Pipeline.create_generate_config(
@@ -361,10 +372,8 @@ class OpenaiGenerateConfigTest(TestCase):
         self.test_data_path = os.path.join(
             os.getcwd(), "rtp_llm/test/model_test/fake_test/testdata"
         )
-        self.tokenizer = QWenTokenizer(
-            os.path.join(self.test_data_path, "qwen_7b/tokenizer/qwen.tiktoken"),
-            *args,
-            **kwargs,
+        self.tokenizer = _cached_qwen_tokenizer(
+            os.path.join(self.test_data_path, "qwen_7b/tokenizer/qwen.tiktoken")
         )
 
     def _extract_openai_generation_config(
@@ -1965,7 +1974,7 @@ class ResponseFormatProjectionTest(TestCase):
         )
 
     def test_openai_endpoint_resolves_single_token_think_end_to_token_format(self):
-        tokenizer = BaseTokenizer(
+        tokenizer = _cached_base_tokenizer(
             os.path.join(
                 os.getcwd(),
                 "rtp_llm/test/model_test/fake_test/testdata",

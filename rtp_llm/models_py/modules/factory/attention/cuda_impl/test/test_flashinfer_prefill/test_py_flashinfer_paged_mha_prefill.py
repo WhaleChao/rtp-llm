@@ -311,39 +311,29 @@ class _PagedPrefillTestBase(BaseAttentionTest):
         print("Computing reference output (simplified approach)...")
         print("=" * 70)
 
-        # 简化方法：构造完整的 Q（前面用0填充），然后只取最后几个输出
-        # 这样可以直接用标准的 single_prefill_with_kv_cache
-
-        from flashinfer.prefill import single_prefill_with_kv_cache
-
-        # 构造完整长度的 Q（和 K/V 一样长）
-        # 前 prefix_len 个位置填0，后 input_len 个位置是真实的 Q
+        # Compute reference directly for the input_len query tokens via PyTorch SDPA (zero JIT).
         prefix_len = prefix_lengths[0]
         input_len = input_lengths[0]
         seq_len = prefix_len + input_len
 
-        # Q_full: [seq_len, num_heads, head_dim]
-        q_full = torch.zeros(
-            seq_len,
-            config.head_num,
-            config.size_per_head,
-            dtype=torch.float16,
-            device=self.device,
+        q_ref = q.to(attn_op.q_dtype).float()
+        k_ref = k.to(q.dtype).float()
+        v_ref = v.to(q.dtype).float()
+        q_pos = prefix_len + torch.arange(input_len, device=self.device)[:, None]
+        k_pos = torch.arange(seq_len, device=self.device)[None, :]
+        attn_mask = k_pos <= q_pos
+        ref_output = (
+            torch.nn.functional.scaled_dot_product_attention(
+                q_ref.transpose(0, 1).unsqueeze(0),
+                k_ref.transpose(0, 1).unsqueeze(0),
+                v_ref.transpose(0, 1).unsqueeze(0),
+                attn_mask=attn_mask,
+                enable_gqa=(config.head_num != config.head_num_kv),
+            )
+            .squeeze(0)
+            .transpose(0, 1)
+            .to(q.dtype)
         )
-        # with round-trip
-        q_full[prefix_len:] = q.to(attn_op.q_dtype).to(q.dtype)  # 把真实的 Q 放在后面
-
-        print(f"  Q_full shape: {q_full.shape} (padded)")
-        print(f"  K shape: {k.shape}")
-        print(f"  Prefix: {prefix_len}, Input: {input_len}")
-
-        # 用 FlashInfer 计算完整的 attention
-        ref_output_full = single_prefill_with_kv_cache(
-            q_full, k.to(q.dtype), v.to(q.dtype), causal=True, kv_layout="NHD"
-        )
-
-        # 只取最后 input_len 个输出（对应真实的 Q）
-        ref_output = ref_output_full[prefix_len:]
 
         print(f"\n[Reference Output]")
         print(f"  Shape: {ref_output.shape}")

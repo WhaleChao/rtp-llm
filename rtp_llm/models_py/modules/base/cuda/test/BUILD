@@ -1,22 +1,17 @@
 load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test")
-load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
+load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test_group")
 
 py_test_deps = [
     "//rtp_llm/models_py/standalone:py_standalone_testlib",
 ]
 
-cuda13_sm100_py_test(
-    name = "glm5_fused_quant_test",
-    srcs = ["glm5_fused_quant_test.py"],
+cuda13_sm100_py_test_group(
+    name = "base_cuda_sm103_group_0",
+    srcs = [
+        "glm5_fused_quant_test.py",
+        "glm5_indexer_fusion_test.py",
+    ],
     deps = py_test_deps,
-    only_x86 = True,
-)
-
-cuda13_sm100_py_test(
-    name = "glm5_indexer_fusion_test",
-    srcs = ["glm5_indexer_fusion_test.py"],
-    deps = py_test_deps,
-    only_x86 = True,
 )
 
 models_py_merged_test(
@@ -52,6 +47,7 @@ py_test (
         "//rtp_llm/test/utils:test_util",
     ],
     env = {
+        "GPU_COUNT": "4",
         "TP_SIZE": "4",
         "WORLD_SIZE": "4",
     },
@@ -62,7 +58,10 @@ py_test (
         "H20_CU13",
         "open_skip",
     ],
-    exec_properties = {"gpu": "H20_CU13"},
+    exec_properties = {
+        "gpu": "H20_CU13",
+        "gpu_count": "4",
+    },
 )
 
 py_test (

@@ -5,9 +5,7 @@ from unittest import SkipTest, TestCase, main, mock, skipIf
 
 import torch
 
-device = torch.device("cuda")
-
-import deep_gemm
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def check_cuda_version() -> bool:
@@ -33,6 +31,8 @@ from rtp_llm.utils.model_weight import W
 
 # Only import these modules if CUDA version is >= 12.9
 if CUDA_VERSION_OK:
+    import deep_gemm
+
     from rtp_llm.models_py.modules.hybrid.indexer import Indexer
     from rtp_llm.models_py.modules.hybrid.test.indexer_ref import (
         IndexerRef,
@@ -82,7 +82,9 @@ class PagedMqaContextLensCompatibilityTest(TestCase):
     def _run_compat(self):
         context_lens = torch.tensor([7, 11], dtype=torch.int32)
         return indexer_op_module._fp8_paged_mqa_logits_compat(
-            q=torch.empty((context_lens.numel(), 1, 32, 128), dtype=torch.float8_e4m3fn),
+            q=torch.empty(
+                (context_lens.numel(), 1, 32, 128), dtype=torch.float8_e4m3fn
+            ),
             kv_cache=torch.empty(0),
             weights=torch.empty(0),
             context_lens=context_lens,

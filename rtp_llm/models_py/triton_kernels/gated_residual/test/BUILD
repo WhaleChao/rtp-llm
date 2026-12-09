@@ -1,9 +1,8 @@
-load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test")
-
 package(default_visibility = ["//visibility:public"])
 
-models_py_merged_test(
-    name = "gated_residual_sm120_test",
+py_library(
+    name = "gated_residual_sm120_test_lib",
+    testonly = True,
     srcs = [
         "residual_up_mix_test.py",
         "residual_norm_fp8_test.py",
@@ -14,6 +13,13 @@ models_py_merged_test(
         "residual_prefill_up_mix_test.py",
         "epilogue_mix_test.py",
     ],
-    gpu = "RTX_5000_PRO_CU13",
-    deps = ["//rtp_llm/models_py/modules/hybrid/test:residual_fixtures"],
+    deps = [
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py/modules/hybrid/test:residual_fixtures",
+    ],
+)
+
+test_suite(
+    name = "gated_residual_sm120_test",
+    tests = ["//rtp_llm/models_py/modules/qwen4_exp/test:qwen4_qsa_gdn_moe_sm120_test"],
 )

@@ -61,16 +61,21 @@ def _compare(label: str, ref, cand, k_topk: int, q_pos=None, ratio: int = 1):
     smax = rf.abs().amax().item()
     assert smax == 0 or (rf - cf).abs().mean().item() < 0.10 * smax, label
     S, k_eff, bad, cnt = ref.shape[1], min(k_topk, ref.shape[2]), 0, 0
-    for s in range(S):
-        fin = torch.isfinite(ref[0, s]) & (ref[0, s] > float("-inf"))
-        kr = min(k_eff, max(int(fin.sum().item()), 0))
-        if kr < 16:
-            continue
-        cnt += 1
-        ov = len(
-            set(ref[0, s].topk(kr)[1].tolist()) & set(cand[0, s].topk(kr)[1].tolist())
-        )
-        bad += ov < int(kr * 0.95)
+    ref2d = ref[0]
+    cand2d = cand[0]
+    fin_counts = (torch.isfinite(ref2d) & (ref2d > float("-inf"))).sum(dim=-1)
+    k_rows = fin_counts.clamp(min=0, max=k_eff)
+    valid_rows = torch.nonzero(k_rows >= 16, as_tuple=False).squeeze(-1)
+    if valid_rows.numel():
+        ref_top = ref2d.index_select(0, valid_rows).topk(k_eff, dim=-1).indices.cpu()
+        cand_top = cand2d.index_select(0, valid_rows).topk(k_eff, dim=-1).indices.cpu()
+        k_list = k_rows.index_select(0, valid_rows).tolist()
+        ref_rows = ref_top.tolist()
+        cand_rows = cand_top.tolist()
+        cnt = len(k_list)
+        for kr, r_idx, c_idx in zip(k_list, ref_rows, cand_rows):
+            ov = len(set(r_idx[:kr]) & set(c_idx[:kr]))
+            bad += ov < int(kr * 0.95)
     assert bad <= max(1, cnt // 10), f"{label}: {bad}/{cnt}"
 
 

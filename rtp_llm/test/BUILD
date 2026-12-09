@@ -3,11 +3,10 @@ py_test(
     srcs = [
         "kv_cache_specs_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -19,11 +18,10 @@ py_test(
         "//rtp_llm:sdk",
         "//rtp_llm/test/model_test/fake_test/testdata",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -35,11 +33,10 @@ py_test(
         "//rtp_llm/test/model_test/fake_test/testdata:testdata",
         "//rtp_llm:sdk",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -51,13 +48,12 @@ py_test(
         "//rtp_llm:sdk",
         "//rtp_llm/test/model_test/fake_test/testdata",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
         "//rtp_llm/test/model_test/test_util",
     ],
     imports = ["aios/kmonitor/python_client"],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -66,6 +62,7 @@ py_test(
         "stop_words_test.py",
     ],
     data = [],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
         "//rtp_llm/test/model_test/test_util",
@@ -79,12 +76,11 @@ py_test(
         "renderer_stop_words_test.py",
     ],
     data = [],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
     imports = [],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -93,12 +89,11 @@ py_test(
         "reasoning_tool_parsing_test.py",
     ],
     data = [],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
     imports = [],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -107,11 +102,10 @@ py_test(
         "deepseekv4_renderer_test.py",
     ],
     data = [],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -120,13 +114,12 @@ py_test(
         "stop_words_pipeline_test.py",
     ],
     data = [],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
         "//rtp_llm/test/model_test/test_util",
     ],
     imports = [],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -134,6 +127,7 @@ py_test(
     srcs = [
         "openai_response_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:sdk",
         "//rtp_llm:testlib",
@@ -142,8 +136,6 @@ py_test(
         "//rtp_llm/test/model_test/fake_test/testdata",
         "//rtp_llm/test/tokenizer_test:testdata",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -171,16 +163,16 @@ py_test(
     srcs = [
         "start_server_failure_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
     name = "start_frontend_rank_test",
     srcs = ["start_frontend_rank_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
 )
 
@@ -249,8 +241,7 @@ py_test(
         "//rtp_llm/test/model_test/fake_test/testdata",
         "//rtp_llm/test/tokenizer_test:testdata",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -258,12 +249,11 @@ py_test(
     srcs = [
         "pipeline_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:sdk",
         "//rtp_llm:testlib",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -271,11 +261,10 @@ py_test(
     srcs = [
         "prefill_capture_seq_lens_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 
@@ -284,12 +273,11 @@ py_test(
     srcs = [
         "auto_configure_deepep_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:sdk",
         "//rtp_llm:testlib",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -298,6 +286,7 @@ py_test(
         "glm4_moe_detector_test.py",
     ],
     data = [],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
@@ -310,6 +299,7 @@ py_test(
         "glm47_moe_detector_test.py",
     ],
     data=[],
+    env = {"GPU_COUNT": "0"},
     deps=["//rtp_llm:testlib"],
     imports=[],
 )
@@ -320,6 +310,7 @@ py_test(
         "qwen3_coder_detector_test.py",
     ],
     data=[],
+    env = {"GPU_COUNT": "0"},
     deps=["//rtp_llm:testlib"],
     imports=[],
 )
@@ -330,6 +321,7 @@ py_test(
         "mtp_streaming_tool_parsing_test.py",
     ],
     data = [],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
@@ -342,6 +334,7 @@ py_test(
         "token_normalizer_test.py",
     ],
     data=[],
+    env = {"GPU_COUNT": "0"},
     deps=["//rtp_llm:testlib"],
     imports=[],
 )
@@ -352,6 +345,7 @@ py_test(
         "mtp_tool_call_segmentation_test.py",
     ],
     data=[],
+    env = {"GPU_COUNT": "0"},
     deps=["//rtp_llm:testlib"],
     imports=[],
 )
@@ -362,10 +356,9 @@ py_test(
         "frontend_streaming_utf8_replay_test.py",
     ],
     data=[],
+    env = {"GPU_COUNT": "0"},
     deps=["//rtp_llm:testlib"],
     imports=[],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -374,10 +367,9 @@ py_test(
         "format_convert_helper_test.py",
     ],
     data=[],
+    env = {"GPU_COUNT": "0"},
     deps=["//rtp_llm:testlib"],
     imports=[],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -388,10 +380,9 @@ py_test(
     data = [
         "//rtp_llm/test/model_test/fake_test/testdata",
     ],
+    env = {"GPU_COUNT": "0"},
     deps=["//rtp_llm:testlib"],
     imports=[],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -400,6 +391,7 @@ py_test(
         "unknown_tool_name_test.py",
     ],
     data=[],
+    env = {"GPU_COUNT": "0"},
     deps=["//rtp_llm:testlib"],
     imports=[],
 )
@@ -410,10 +402,9 @@ py_test(
         "empty_args_tool_call_test.py",
     ],
     data=[],
+    env = {"GPU_COUNT": "0"},
     deps=["//rtp_llm:testlib"],
     imports=[],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -422,10 +413,9 @@ py_test(
         "kimi_k25_mm_test.py",
     ],
     data=[],
+    env = {"GPU_COUNT": "0"},
     deps=["//rtp_llm:testlib"],
     imports=[],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
@@ -437,30 +427,26 @@ py_test(
         "//rtp_llm:sdk",
         "//rtp_llm/test/smoke:smoke_model_configs",
     ],
+    env = {"GPU_COUNT": "0"},
     deps=["//rtp_llm:testlib"],
     imports=[],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
-# NOTE: 纯配置校验测试，但 generate_config.py 导入链拉起 rtp_llm.ops (CUDA .so)，import 阶段需 CUDA worker 在场。
-# 不需要 H20：任一通用 CUDA 13 worker 即可；本用例固定 L20_CU13。
-# TODO(panyang): 拆分 rtp_llm.ops lazy-import 后移除 GPU 约束。
 py_test(
     name = "test_generate_config_validators",
     srcs = [
         "test_generate_config_validators.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:testlib",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
     name = "deepseekv41_renderer_test",
     srcs = ["deepseekv41_renderer_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
     tags = ["open_skip"],
     target_compatible_with = select({
@@ -472,6 +458,7 @@ py_test(
 py_test(
     name = "deepseek_v41_image_renderer_test",
     srcs = ["deepseek_v41_image_renderer_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
     tags = ["open_skip"],
     target_compatible_with = select({
@@ -483,6 +470,7 @@ py_test(
 py_test(
     name = "v41_recipe_endpoint_test",
     srcs = ["v41_recipe_endpoint_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
     tags = ["open_skip"],
     target_compatible_with = select({
@@ -494,6 +482,7 @@ py_test(
 py_test(
     name = "v41_recipe_protocol_test",
     srcs = ["v41_recipe_protocol_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
     tags = ["open_skip"],
     target_compatible_with = select({
@@ -520,23 +509,24 @@ py_test(
 py_test(
     name = "draft_model_loading_test",
     srcs = ["draft_model_loading_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:sdk",
         "//rtp_llm:testlib",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(
     name = "kmonitor_metric_reporter_test",
     srcs = ["kmonitor_metric_reporter_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
 )
 
 py_test(
     name = "compact_logprobs_renderer_test",
     srcs = ["compact_logprobs_renderer_test.py"],
+    env = {"GPU_COUNT": "0"},
     deps = ["//rtp_llm:testlib"],
 )
 
@@ -545,12 +535,11 @@ py_test(
     srcs = [
         "start_server_warmup_test.py",
     ],
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm:sdk",
         "//rtp_llm:testlib",
     ],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
 py_test(

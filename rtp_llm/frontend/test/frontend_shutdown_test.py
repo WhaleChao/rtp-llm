@@ -1079,6 +1079,7 @@ class FrontendShutdownManagerTest(unittest.TestCase):
 
         kmonitor.init()
         py_env_configs = PyEnvConfigs()
+        py_env_configs.misc_config.disable_access_log = True
         py_env_configs.server_config.start_port = 0
         py_env_configs.server_config.rank_id = 0
         set_global_controller(init_controller(py_env_configs.concurrency_config))

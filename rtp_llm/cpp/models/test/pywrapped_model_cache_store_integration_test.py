@@ -6197,29 +6197,45 @@ class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
         }
         child_case = os.environ.get(child_case_env)
         if child_case is None:
+            cmd = [
+                sys.executable,
+                os.path.abspath(__file__),
+                f"{type(self).__name__}.test_capture_publisher_layout",
+            ]
+            pythonpath = os.pathsep.join(sys.path)
+            procs = []
             for name in cases:
-                with self.subTest(layout=name):
-                    env = os.environ.copy()
-                    env[child_case_env] = name
-                    # Preserve the Bazel launcher's runfiles import paths.
-                    env["PYTHONPATH"] = os.pathsep.join(sys.path)
-                    child = subprocess.run(
-                        [
-                            sys.executable,
-                            os.path.abspath(__file__),
-                            f"{type(self).__name__}.test_capture_publisher_layout",
-                        ],
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
+                env = os.environ.copy()
+                env[child_case_env] = name
+                # Preserve the Bazel launcher's runfiles import paths.
+                env["PYTHONPATH"] = pythonpath
+                procs.append(
+                    (
+                        name,
+                        subprocess.Popen(
+                            cmd,
+                            env=env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                        ),
                     )
-                    self.assertEqual(
-                        child.returncode,
-                        0,
-                        f"layout={name}, exit={child.returncode} (negative means signal)\n"
-                        f"stdout:\n{child.stdout}\nstderr:\n{child.stderr}",
-                    )
+                )
+            try:
+                for name, proc in procs:
+                    with self.subTest(layout=name):
+                        stdout, stderr = proc.communicate(timeout=30)
+                        self.assertEqual(
+                            proc.returncode,
+                            0,
+                            f"layout={name}, exit={proc.returncode} (negative means signal)\n"
+                            f"stdout:\n{stdout}\nstderr:\n{stderr}",
+                        )
+            finally:
+                for _, proc in procs:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
             return
 
         # A regression may abort this child, but must not write a large core file.

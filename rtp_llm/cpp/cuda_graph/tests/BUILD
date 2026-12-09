@@ -1,11 +1,13 @@
 load("@arch_config//:arch_select.bzl", "cuda13_x86_test_gpu", "torch_deps")
 load("//:def.bzl", "copts")
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test")
 load("@rules_cc//cc:defs.bzl", cuda13_cc_test = "cc_test")
 
 cc_test(
     name = "dspark_cuda_graph_budget_test",
     srcs = ["dspark_cuda_graph_budget_test.cc"],
     copts = copts(),
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm/cpp/cuda_graph:dspark_cuda_graph_budget",
         "@com_google_googletest//:gtest_main",
@@ -82,6 +84,7 @@ cc_test(
     name = "prepared_attention_inputs_guard_test",
     srcs = ["prepared_attention_inputs_guard_test.cc"],
     copts = copts(),
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm/cpp/cuda_graph:prepared_attention_inputs_guard",
         "@com_google_googletest//:gtest_main",
@@ -92,6 +95,7 @@ cc_test(
     name = "generation_prefill_cuda_graph_replay_metadata_test",
     srcs = ["generation_prefill_cuda_graph_replay_metadata_test.cc"],
     copts = copts(),
+    env = {"GPU_COUNT": "0"},
     deps = [
         "//rtp_llm/cpp/cuda_graph:generation_prefill_cuda_graph_replay_metadata",
         "@com_google_googletest//:gtest_main",
@@ -207,26 +211,41 @@ py_test(
     exec_properties = {"gpu": "H20_CU13"},
 )
 
-py_test(
-    name = "cuda_graph_tagged_cache_test",
-    srcs = ["cuda_graph_tagged_cache_test.py"],
+models_py_merged_test(
+    name = "cuda_graph_tagged_and_mtp_l20_test",
+    srcs = [
+        "cuda_graph_tagged_cache_test.py",
+        "cuda_graph_mtp_capacity_test.py",
+    ],
+    gpu = "L20_CU13",
     data = [
         ":test_cuda_graph_runner",
         "//:th_transformer",
     ],
+    testlib = "//rtp_llm/test/model_test/test_util",
     deps = [
         ":cuda_graph_test_utils",
         "//rtp_llm/models_py:modules",
-        "//rtp_llm/test/model_test/test_util",
     ],
     env = {
         "ENABLE_CUDA_GRAPH_DEBUG_MODE": "1",
+        "LOAD_METHOD": "scratch",
         "NOT_USE_DEFAULT_STREAM": "1",
         "TEST_USING_DEVICE": "CUDA",
     },
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
+
+[
+    test_suite(
+        name = alias,
+        tags = ["manual"],
+        tests = [":cuda_graph_tagged_and_mtp_l20_test"],
+    )
+    for alias in [
+        "cuda_graph_tagged_cache_test",
+        "cuda_graph_mtp_capacity_test",
+    ]
+]
 
 py_test(
     name = "cuda_graph_tagged_cache_test_rocm",
@@ -337,15 +356,6 @@ py_test(
     exec_properties = {"gpu": "RTX_5000_PRO_CU13"},
 )
 
-py_test(
-    name = "cuda_graph_mtp_capacity_test",
-    srcs = ["cuda_graph_mtp_capacity_test.py", "cuda_graph_tagged_cache_test.py"],
-    data = [":test_cuda_graph_runner", "//:th_transformer"],
-    deps = [":cuda_graph_test_utils", "//rtp_llm/models_py:modules", "//rtp_llm/test/model_test/test_util:test_util"],
-    env = {"TEST_USING_DEVICE": "CUDA", "LOAD_METHOD": "scratch"},
-    tags = ["L20_CU13"],
-    exec_properties = {"gpu": "L20_CU13"},
-)
 
 py_test(
     name = "cuda_graph_decode_replay_audit_test",

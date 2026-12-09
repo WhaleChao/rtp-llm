@@ -146,10 +146,30 @@ class CudaGraphDecodeReplayAuditTest(unittest.TestCase):
             __file__,
             "CudaGraphDecodeReplayAuditTest.test_audit_modes",
         ]
-        for mode in ("0", "1"):
-            env = {**os.environ, "_CG_AUDIT_CHILD": "1", "_CG_ASYNC": mode}
-            res = subprocess.run(cmd, env=env, text=True, capture_output=True)
-            self.assertEqual(res.returncode, 0, msg=res.stderr or res.stdout)
+        procs = [
+            (
+                mode,
+                subprocess.Popen(
+                    cmd,
+                    env={**os.environ, "_CG_AUDIT_CHILD": "1", "_CG_ASYNC": mode},
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                ),
+            )
+            for mode in ("0", "1")
+        ]
+        try:
+            for mode, proc in procs:
+                stdout, stderr = proc.communicate()
+                self.assertEqual(
+                    proc.returncode, 0, msg=f"mode={mode}: {stderr or stdout}"
+                )
+        finally:
+            for _, proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
 
     def test_register_pre_capture_hook_dedup_order_and_stream(self) -> None:
         ev: list[tuple[str, int, bool]] = []

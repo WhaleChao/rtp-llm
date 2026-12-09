@@ -90,7 +90,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
-    env = {},
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -102,6 +102,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -168,7 +169,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ] + torch_deps(),
-    env = {},
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -183,7 +184,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ] + torch_deps(),
-    env = {},
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -198,7 +199,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
-    env = {},
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -213,7 +214,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
-    env = {},
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_library(
@@ -516,7 +517,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
-    env = {},
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -554,4 +555,5 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
+    env = {"GPU_COUNT": "0"},
 )

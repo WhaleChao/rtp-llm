@@ -461,6 +461,7 @@ _CUTLASS_DSL_DISTS = (
     "nvidia-cutlass-dsl-libs-cu13",
     "nvidia-cutlass-dsl-libs-cu12",
 )
+_TILELANG_DISTS = ("tilelang",)
 
 
 def _inject_bazel_wrapper_pythonpath():
@@ -835,6 +836,18 @@ def _configure_ut_jit_cache_envs(base: Path, copied_keys: dict[str, str]) -> Non
         cuda_ver,
         cxx_hash,
     )
+    tilelang_scope = _make_component_scope(
+        _probe_dist_fingerprints(_TILELANG_DISTS),
+        py_abi,
+        cuda_ver,
+        cxx_hash,
+    )
+    pytorch_kernel_scope = _make_component_scope(
+        [_probe_package_cache_key("torch", copied_keys)],
+        py_abi,
+        cuda_ver,
+        cxx_hash,
+    )
 
     scoped_specs = (
         ("FLASHINFER_WORKSPACE_BASE", base / "flashinfer", fi_scope, "flashinfer"),
@@ -847,6 +860,13 @@ def _configure_ut_jit_cache_envs(base: Path, copied_keys: dict[str, str]) -> Non
         ),
         ("TVM_FFI_CACHE_DIR", base / "tvm_ffi", abi_cuda, "tvm_ffi"),
         ("CUTE_DSL_CACHE_DIR", base / "cute_dsl", cutlass_dsl_scope, "cute_dsl"),
+        ("TILELANG_CACHE_DIR", base / "tilelang", tilelang_scope, "tilelang"),
+        (
+            "PYTORCH_KERNEL_CACHE_PATH",
+            base / "pytorch_kernel_cache",
+            pytorch_kernel_scope,
+            "pytorch_kernel_cache",
+        ),
         (
             "TORCH_EXTENSIONS_DIR",
             base / "torch_extensions",

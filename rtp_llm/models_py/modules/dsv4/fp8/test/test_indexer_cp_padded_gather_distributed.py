@@ -81,7 +81,9 @@ def _rank_cache_payload(
     return pool, bt, tuple(act_lens)
 
 
-def _worker(rank: int, world_size: int, init_file: str, owner_bs: int) -> None:
+def _worker(
+    rank: int, world_size: int, init_file: str, owner_block_sizes: tuple[int, ...]
+) -> None:
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     try:
@@ -100,72 +102,78 @@ def _worker(rank: int, world_size: int, init_file: str, owner_bs: int) -> None:
         collective_torch._initialized = True
 
         exp_k, exp_s = _expected_payload()
-        pool_cpu, bt_cpu, exp_act = _rank_cache_payload(rank, owner_bs, exp_k, exp_s)
-        plan = build_indexer_cp_chunk_plan(
-            cp_ctx=SimpleNamespace(cp_size=world_size, cp_rank=rank),
-            per_req_total_kv_lens=torch.tensor(
-                _REQ_LENS, dtype=torch.int64, device=device
-            ),
-            block_size=_KERNEL_BS,
-            owner_block_size=owner_bs,
-            total_kv_len=sum(_REQ_LENS),
-            device=device,
-        )
-        assert tuple(plan.per_req_actual_local_kv_lens.cpu().tolist()) == exp_act
-        pool_src, pool, bt = (
-            pool_cpu.to(device),
-            torch.empty_like(pool_cpu, device=device),
-            bt_cpu.to(device),
-        )
-        lq, ls = torch.empty(
-            (plan.total_local_T, INDEXER_HEAD_DIM),
-            dtype=torch.float8_e4m3fn,
-            device=device,
-        ), torch.empty((plan.total_local_T, 4), dtype=torch.uint8, device=device)
-        tot = sum(_REQ_LENS)
-        oq, os_ = torch.empty(
-            (tot, INDEXER_HEAD_DIM), dtype=torch.float8_e4m3fn, device=device
-        ), torch.empty((tot, 4), dtype=torch.uint8, device=device)
-        oq.view(torch.uint8).fill_(0xA5)
-        os_.fill_(0xA5)
+        for owner_bs in owner_block_sizes:
+            pool_cpu, bt_cpu, exp_act = _rank_cache_payload(
+                rank, owner_bs, exp_k, exp_s
+            )
+            plan = build_indexer_cp_chunk_plan(
+                cp_ctx=SimpleNamespace(cp_size=world_size, cp_rank=rank),
+                per_req_total_kv_lens=torch.tensor(
+                    _REQ_LENS, dtype=torch.int64, device=device
+                ),
+                block_size=_KERNEL_BS,
+                owner_block_size=owner_bs,
+                total_kv_len=sum(_REQ_LENS),
+                device=device,
+            )
+            assert tuple(plan.per_req_actual_local_kv_lens.cpu().tolist()) == exp_act
+            pool_src, pool, bt = (
+                pool_cpu.to(device),
+                torch.empty_like(pool_cpu, device=device),
+                bt_cpu.to(device),
+            )
+            lq, ls = torch.empty(
+                (plan.total_local_T, INDEXER_HEAD_DIM),
+                dtype=torch.float8_e4m3fn,
+                device=device,
+            ), torch.empty((plan.total_local_T, 4), dtype=torch.uint8, device=device)
+            tot = sum(_REQ_LENS)
+            oq, os_ = torch.empty(
+                (tot, INDEXER_HEAD_DIM), dtype=torch.float8_e4m3fn, device=device
+            ), torch.empty((tot, 4), dtype=torch.uint8, device=device)
+            oq.view(torch.uint8).fill_(0xA5)
+            os_.fill_(0xA5)
 
-        prod_s, gath_s, post_s = (torch.cuda.Stream(device=device) for _ in range(3))
-        prod_s.wait_stream(torch.cuda.current_stream(device))
-        with torch.cuda.stream(prod_s):
-            pool.copy_(pool_src)
-            assert try_gather_indexer_k_to_padded(
-                pool,
-                bt,
-                plan.per_req_local_kv_lens,
-                plan.per_req_actual_local_kv_lens,
-                lq,
-                ls,
-                total_actual_tokens=plan.total_actual_local_T,
+            prod_s, gath_s, post_s = (
+                torch.cuda.Stream(device=device) for _ in range(3)
             )
-            handle = start_assemble_indexer_k_async(
-                plan=plan,
-                local_k_quant=lq,
-                local_k_scale=ls,
-                out_k_quant=oq,
-                out_k_scale=os_,
-                stream=gath_s,
+            prod_s.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(prod_s):
+                pool.copy_(pool_src)
+                assert try_gather_indexer_k_to_padded(
+                    pool,
+                    bt,
+                    plan.per_req_local_kv_lens,
+                    plan.per_req_actual_local_kv_lens,
+                    lq,
+                    ls,
+                    total_actual_tokens=plan.total_actual_local_T,
+                )
+                handle = start_assemble_indexer_k_async(
+                    plan=plan,
+                    local_k_quant=lq,
+                    local_k_scale=ls,
+                    out_k_quant=oq,
+                    out_k_scale=os_,
+                    stream=gath_s,
+                )
+            assert handle is not None
+            prepare_assemble_indexer_k_async(handle, stream=post_s)
+            wait_assemble_indexer_k_async(handle)
+            torch.cuda.synchronize(device)
+            assert torch.equal(oq.view(torch.uint8).cpu(), exp_k) and torch.equal(
+                os_.cpu(), exp_s
             )
-        assert handle is not None
-        prepare_assemble_indexer_k_async(handle, stream=post_s)
-        wait_assemble_indexer_k_async(handle)
-        torch.cuda.synchronize(device)
-        assert torch.equal(oq.view(torch.uint8).cpu(), exp_k) and torch.equal(
-            os_.cpu(), exp_s
-        )
-        pad_lens = tuple(plan.per_req_local_kv_lens.cpu().tolist())
-        assert any(p > a for p, a in zip(pad_lens, exp_act))
-        lqb, lsb, p0 = lq.view(torch.uint8).cpu(), ls.cpu(), 0
-        for p, a in zip(pad_lens, exp_act):
-            assert (
-                int(lqb[p0 + a : p0 + p].count_nonzero()) == 0
-                and int(lsb[p0 + a : p0 + p].count_nonzero()) == 0
-            )
-            p0 += p
+            pad_lens = tuple(plan.per_req_local_kv_lens.cpu().tolist())
+            assert any(p > a for p, a in zip(pad_lens, exp_act))
+            lqb, lsb, p0 = lq.view(torch.uint8).cpu(), ls.cpu(), 0
+            for p, a in zip(pad_lens, exp_act):
+                assert (
+                    int(lqb[p0 + a : p0 + p].count_nonzero()) == 0
+                    and int(lsb[p0 + a : p0 + p].count_nonzero()) == 0
+                )
+                p0 += p
+            dist.barrier()
     finally:
         if torch.cuda.is_available():
             try:
@@ -188,16 +196,17 @@ class IndexerCPPaddedGatherDistributedTest(unittest.TestCase):
             or not dist.is_nccl_available()
         ):
             self.skipTest("two CUDA devices and NCCL required")
-        for owner_bs in (_KERNEL_BS, 2 * _KERNEL_BS):
-            with self.subTest(owner_block_size=owner_bs), tempfile.TemporaryDirectory(
-                prefix="dsv4_indexer_cp_dist_"
-            ) as td:
-                mp.spawn(
-                    _worker,
-                    args=(_WORLD_SIZE, os.path.join(td, "nccl_file_store"), owner_bs),
-                    nprocs=_WORLD_SIZE,
-                    join=True,
-                )
+        with tempfile.TemporaryDirectory(prefix="dsv4_indexer_cp_dist_") as td:
+            mp.spawn(
+                _worker,
+                args=(
+                    _WORLD_SIZE,
+                    os.path.join(td, "nccl_file_store"),
+                    (_KERNEL_BS, 2 * _KERNEL_BS),
+                ),
+                nprocs=_WORLD_SIZE,
+                join=True,
+            )
 
 
 if __name__ == "__main__":

@@ -1,20 +1,15 @@
-load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
+load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test_group")
 
-cuda13_sm100_py_test(
-    name = "fast_launch_test",
-    srcs = ["fast_launch_test.py"],
+cuda13_sm100_py_test_group(
+    name = "triton_kernels_sm103_group_0",
+    srcs = [
+        "fast_launch_test.py",
+        "legacy_fp8_indexer_score_test.py",
+    ],
     deps = [
         "//rtp_llm/models_py/triton_kernels:fast_launch",
         "//rtp_llm:testlib",
     ],
-    only_x86 = True,
-)
-
-cuda13_sm100_py_test(
-    name = "legacy_fp8_indexer_score_test",
-    srcs = ["legacy_fp8_indexer_score_test.py"],
-    deps = ["//rtp_llm:testlib"],
-    only_x86 = True,
 )
 
 py_test(

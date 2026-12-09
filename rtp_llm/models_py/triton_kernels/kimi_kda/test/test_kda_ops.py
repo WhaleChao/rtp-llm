@@ -20,6 +20,35 @@ from rtp_llm.models_py.triton_kernels.kimi_kda import (
     fused_kda_gate,
     fused_recurrent_kda,
 )
+from rtp_llm.models_py.triton_kernels.kimi_kda.chunk_delta_h import (
+    chunk_gated_delta_rule_fwd_kernel_h_blockdim64,
+)
+from rtp_llm.models_py.triton_kernels.kimi_kda.chunk_intra import (
+    chunk_kda_fwd_kernel_inter_solve_fused,
+    chunk_kda_fwd_kernel_intra_sub_chunk,
+)
+from rtp_llm.models_py.triton_kernels.kimi_kda.chunk_intra_token_parallel import (
+    chunk_kda_fwd_kernel_intra_token_parallel,
+)
+from rtp_llm.models_py.triton_kernels.kimi_kda.chunk_o import chunk_gla_fwd_kernel_o
+from rtp_llm.models_py.triton_kernels.kimi_kda.gate import (
+    kda_gate_chunk_cumsum_vector_kernel,
+    kda_gate_fwd_kernel,
+)
+from rtp_llm.models_py.triton_kernels.kimi_kda.wy_fast import (
+    recompute_w_u_fwd_kda_kernel,
+)
+
+_AUTOTUNED_KERNELS = (
+    kda_gate_fwd_kernel,
+    kda_gate_chunk_cumsum_vector_kernel,
+    chunk_kda_fwd_kernel_inter_solve_fused,
+    chunk_kda_fwd_kernel_intra_sub_chunk,
+    chunk_kda_fwd_kernel_intra_token_parallel,
+    recompute_w_u_fwd_kda_kernel,
+    chunk_gla_fwd_kernel_o,
+    chunk_gated_delta_rule_fwd_kernel_h_blockdim64,
+)
 
 logging.basicConfig(
     level="INFO",
@@ -99,13 +128,7 @@ def naive_recurrent_kda(q, k, v, g, beta, scale, initial_state, A_log, dt_bias):
     # Compute per-dim gate
     g_flat = g.float().reshape(B * T, Hd, Kd)
     dt_bias_reshaped = dt_bias.float().reshape(Hd, Kd) if dt_bias is not None else None
-    gate_list = []
-    for t in range(B * T):
-        gi = g_flat[t]  # [H, K]
-        if dt_bias_reshaped is not None:
-            gi = gi + dt_bias_reshaped
-        gate_list.append(-torch.exp(A_log.float()).unsqueeze(-1) * F.softplus(gi))
-    gk = torch.stack(gate_list).reshape(B, T, Hd, Kd)  # [B, T, H, K]
+    gk = naive_kda_gate(g_flat, A_log, dt_bias_reshaped).reshape(B, T, Hd, Kd)
 
     state = initial_state.clone().float()
     outputs = []
@@ -133,6 +156,20 @@ def naive_recurrent_kda(q, k, v, g, beta, scale, initial_state, A_log, dt_bias):
 
 
 class TestKdaOps(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._saved_configs = []
+        if torch.cuda.is_available():
+            for kernel in _AUTOTUNED_KERNELS:
+                autotuner = kernel.fn
+                cls._saved_configs.append((autotuner, autotuner.configs))
+                autotuner.configs = autotuner.configs[:1]
+
+    @classmethod
+    def tearDownClass(cls):
+        for autotuner, configs in cls._saved_configs:
+            autotuner.configs = configs
+        cls._saved_configs.clear()
 
     def test_gate_vs_naive(self):
         _, _, _, g_raw, _, A_log, dt_bias, _ = make_kda_inputs(1, 8)

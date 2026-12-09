@@ -81,10 +81,14 @@ class AttentionRawQMergeWorkspaceTest(unittest.TestCase):
             torch.zeros(q.shape[:2], dtype=torch.float32),
         )
         with ExitStack() as st:
+            fake_flash_mla = SimpleNamespace(flash_mla_sparse_fwd=fake_fwd)
             st.enter_context(
                 patch.dict(
                     sys.modules,
-                    {"flash_mla": SimpleNamespace(flash_mla_sparse_fwd=fake_fwd)},
+                    {
+                        "flash_mla_legacy": fake_flash_mla,
+                        "flash_mla": fake_flash_mla,
+                    },
                 )
             )
             st.enter_context(

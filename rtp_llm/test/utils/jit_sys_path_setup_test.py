@@ -165,6 +165,8 @@ class UtJitCachePersistenceTest(unittest.TestCase):
         "TRTLLM_DG_CACHE_DIR",
         "TVM_FFI_CACHE_DIR",
         "CUTE_DSL_CACHE_DIR",
+        "TILELANG_CACHE_DIR",
+        "PYTORCH_KERNEL_CACHE_PATH",
         "TORCH_EXTENSIONS_DIR",
         "HIPPO_APP_WORKDIR",
         "REMOTE_JIT_DIR",
@@ -209,6 +211,8 @@ class UtJitCachePersistenceTest(unittest.TestCase):
         dg_dir = Path(os.environ["DG_JIT_CACHE_DIR"])
         tvm_dir = Path(os.environ["TVM_FFI_CACHE_DIR"])
         cute_dir = Path(os.environ["CUTE_DSL_CACHE_DIR"])
+        tilelang_dir = Path(os.environ["TILELANG_CACHE_DIR"])
+        pytorch_kernel_dir = Path(os.environ["PYTORCH_KERNEL_CACHE_PATH"])
         torch_ext_dir = Path(os.environ["TORCH_EXTENSIONS_DIR"])
         triton_dir = Path(os.environ["TRITON_CACHE_DIR"])
 
@@ -218,6 +222,8 @@ class UtJitCachePersistenceTest(unittest.TestCase):
             dg_dir,
             tvm_dir,
             cute_dir,
+            tilelang_dir,
+            pytorch_kernel_dir,
             torch_ext_dir,
             triton_dir,
         ):
@@ -233,6 +239,10 @@ class UtJitCachePersistenceTest(unittest.TestCase):
             torch_ext_dir, expected_base / "torch_extensions" / f"{py_abi}_cu13.2.1"
         )
         self.assertEqual(cute_dir.parent, expected_base / "cute_dsl")
+        self.assertEqual(tilelang_dir.parent, expected_base / "tilelang")
+        self.assertEqual(
+            pytorch_kernel_dir.parent, expected_base / "pytorch_kernel_cache"
+        )
         self.assertEqual(triton_dir, expected_base / "triton_disk" / py_abi)
 
     def test_default_root_falls_back_to_home_when_hippo_unset_or_unwritable(self):
@@ -327,6 +337,8 @@ class UtJitCachePersistenceTest(unittest.TestCase):
                 os.environ["DG_JIT_CACHE_DIR"],
                 os.environ["TVM_FFI_CACHE_DIR"],
                 os.environ["TORCH_EXTENSIONS_DIR"],
+                os.environ["TILELANG_CACHE_DIR"],
+                os.environ["PYTORCH_KERNEL_CACHE_PATH"],
             )
 
         a = run_with_toolchain("13.2.1", "aaaaaaaa")
@@ -336,7 +348,9 @@ class UtJitCachePersistenceTest(unittest.TestCase):
         self.assertNotEqual(a[1], b[1])
         self.assertEqual(a[2], b[2])
         self.assertEqual(a[3], b[3])
-        for idx in range(4):
+        self.assertNotEqual(a[4], b[4])
+        self.assertNotEqual(a[5], b[5])
+        for idx in range(6):
             self.assertNotEqual(a[idx], c[idx])
 
     def test_lru_pruning_keeps_three_newest_and_preserves_active_and_legacy_dirs(self):

@@ -1,3 +1,4 @@
+load("@pip_dsv4_test//:requirements.bzl", test_requirement = "requirement")
 load("//rtp_llm/models_py/modules/dsv4/test:defs.bzl", "dsv4_py_test", "dsv4_py_test_group", "dsv4_sm100_py_test")
 load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
 
@@ -73,21 +74,36 @@ _CONTRACT_TESTS = [
 ]
 
 _INDIVIDUAL_TESTS = [
-    "test_dsv4_persistent_topk",
-    "test_flash_mla_decode_kernel_layout",
-    "test_fused_compressor_meta_triton",
-    "test_fused_decode_meta_comprehensive",
-    "test_indexer_cp_padded_gather_triton",
-    "test_indexer_fp8_score",
     "test_no_recompile",
-    "test_prefill_common_metadata_cuda",
-    "test_swa_cp_packed_gather_triton",
     "test_swa_dequant_large_stride",
-    "test_swa_fp8_kv_roundtrip",
     "test_topk_v3",
 ]
-_GROUP_TESTS = [name for name in _GPU_TESTS + _CONTRACT_TESTS if name not in _INDIVIDUAL_TESTS]
-_GROUP_NAMES = ["dsv4_fp8_group_" + str(index) for index in range((len(_GROUP_TESTS) + 6) // 7)]
+_CROSS_ARCH_GROUP_0 = [
+    "test_prefill_common_metadata_cuda",
+    "test_swa_fp8_kv_roundtrip",
+    "test_flash_mla_decode_kernel_layout",
+    "test_dsv4_persistent_topk",
+    "test_indexer_cp_padded_gather_triton",
+]
+_CROSS_ARCH_GROUP_1 = [
+    "test_fused_decode_meta_comprehensive",
+    "test_fused_compressor_meta_triton",
+    "test_indexer_fp8_score",
+    "test_swa_cp_packed_gather_triton",
+]
+_BASE_GROUP_TESTS = [
+    name
+    for name in _GPU_TESTS
+    if name not in _INDIVIDUAL_TESTS + _CROSS_ARCH_GROUP_0 + _CROSS_ARCH_GROUP_1
+]
+_GROUP_SPECS = [
+    ("dsv4_fp8_group_0", _BASE_GROUP_TESTS[:7] + _CONTRACT_TESTS),
+    ("dsv4_fp8_group_1", _BASE_GROUP_TESTS[7:14]),
+    ("dsv4_fp8_group_2", _BASE_GROUP_TESTS[14:]),
+    ("dsv4_fp8_group_3", _CROSS_ARCH_GROUP_0),
+    ("dsv4_fp8_group_4", _CROSS_ARCH_GROUP_1),
+]
+_GROUP_NAMES = [group_name for group_name, _ in _GROUP_SPECS]
 
 [
     dsv4_py_test(
@@ -108,10 +124,10 @@ _GROUP_NAMES = ["dsv4_fp8_group_" + str(index) for index in range((len(_GROUP_TE
 [
     dsv4_py_test_group(
         name = group_name,
-        sources = _GROUP_TESTS[index * 7:(index + 1) * 7],
+        sources = sources,
         deps = _DSV4_FP8_DEPS,
     )
-    for index, group_name in enumerate(_GROUP_NAMES)
+    for group_name, sources in _GROUP_SPECS
 ]
 
 dsv4_py_test(
@@ -169,8 +185,7 @@ test_suite(
     name = "dsv4_fp8_cuda13_unit",
     tests = [":" + name for name in _INDIVIDUAL_TESTS + _GROUP_NAMES] + [
         ":test_indexer_cp_padded_gather_distributed",
-        ":test_mega_csa_rtp_eager",
-        ":test_mega_hca_rtp_eager",
+        ":test_mega_rtp_eager_group",
         ":test_mega_csa_adapter",
         ":test_mega_hca_adapter",
         ":test_cp_pool_swa_parity",
@@ -182,37 +197,54 @@ test_suite(
 test_suite(
     name = "dsv4_fp8_cuda13_cross_arch",
     tests = [
-        ":test_flash_mla_decode_kernel_layout",
-        ":test_fused_compressor_meta_triton",
-        ":test_fused_decode_meta_comprehensive",
+        ":dsv4_fp8_group_3",
+        ":dsv4_fp8_group_4",
         ":test_indexer_cp_padded_gather_distributed",
-        ":test_indexer_cp_padded_gather_triton",
-        ":test_indexer_fp8_score",
         ":test_no_recompile",
-        ":test_prefill_common_metadata_cuda",
-        ":test_swa_cp_packed_gather_triton",
-        ":test_swa_fp8_kv_roundtrip",
     ],
 )
 
-[
-    dsv4_sm100_py_test(
-        name = name,
-        deps = _DSV4_FP8_MEGA_DEPS,
-        timeout = "long",
-        only_x86 = True,
-    )
-    for name in ["test_mega_csa_rtp_eager", "test_mega_hca_rtp_eager"]
-]
+cuda13_sm100_py_test(
+    name = "test_mega_rtp_eager_group",
+    srcs = [
+        "test_mega_csa_rtp_eager.py",
+        "test_mega_hca_rtp_eager.py",
+        "//rtp_llm/test/pytest:pytest_main.py",
+    ],
+    main = "//rtp_llm/test/pytest:pytest_main.py",
+    args = [
+        "--cuda-devices",
+        "1",
+        "$(location :test_mega_csa_rtp_eager.py)",
+        "$(location :test_mega_hca_rtp_eager.py)",
+    ],
+    deps = _DSV4_FP8_MEGA_DEPS + [
+        "//rtp_llm:jit_cache_env",
+        test_requirement("pytest"),
+    ],
+    tags = ["dsv4_cuda13"],
+    timeout = "long",
+    legacy_create_init = 0,
+    only_x86 = True,
+)
 
-[
-    dsv4_sm100_py_test(
-        name = name,
-        deps = _DSV4_FP8_DEPS + [":mega_attention_test_utils"],
-        only_x86 = True,
-    )
-    for name in ["test_mega_csa_adapter", "test_mega_hca_adapter"]
-]
+# Pure-CPU contract tests (all device/deep_gemm queries mocked; zero CUDA kernels).
+# test_mega_csa_adapter imports rtp_kernel so it stays on SM103 host with gpu_count=0;
+# test_mega_hca_adapter has zero native CUDA/NVML imports and runs on the CPU pool.
+dsv4_sm100_py_test(
+    name = "test_mega_csa_adapter",
+    gpu_count = 0,
+    deps = _DSV4_FP8_DEPS + [":mega_attention_test_utils"],
+    only_x86 = True,
+)
+
+dsv4_sm100_py_test(
+    name = "test_mega_hca_adapter",
+    gpu_count = 0,
+    cpu_pool = True,
+    deps = _DSV4_FP8_DEPS + [":mega_attention_test_utils"],
+    only_x86 = True,
+)
 
 dsv4_sm100_py_test(
     name = "test_decode_graph_memset_audit",

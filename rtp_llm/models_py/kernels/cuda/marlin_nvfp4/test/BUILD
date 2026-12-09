@@ -2,14 +2,9 @@ load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test", "models_py_te
 
 package(default_visibility = ["//visibility:public"])
 
-models_py_merged_test(
+test_suite(
     name = "marlin_nvfp4_standalone_sm120_test",
-    srcs = [
-        "marlin_large_decode_test.py",
-        "marlin_prefill_test.py",
-    ],
-    gpu = "RTX_5000_PRO_CU13",
-    testlib = "//rtp_llm/models_py/standalone:auto_model",
+    tests = [":marlin_nvfp4_test"],
 )
 
 exports_files([
@@ -25,9 +20,13 @@ py_library(
     deps = ["//rtp_llm:testlib"],
 )
 
-models_py_test(
+models_py_merged_test(
     name = "marlin_nvfp4_test",
-    src = "marlin_nvfp4_test.py",
+    srcs = [
+        "marlin_nvfp4_test.py",
+        "marlin_large_decode_test.py",
+        "marlin_prefill_test.py",
+    ],
     gpu = "RTX_5000_PRO_CU13",
     deps = [":marlin_test_support"],
 )

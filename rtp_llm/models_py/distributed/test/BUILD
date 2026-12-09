@@ -8,6 +8,7 @@ py_test(
         "//rtp_llm/models_py/distributed:deepep_wrapper",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test (
@@ -83,6 +84,7 @@ py_test(
         "//rtp_llm/models_py/distributed:rank_layout",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 # PP-aware process group topology: CPU-only gloo, no GPU.
@@ -94,6 +96,7 @@ py_test(
         "//rtp_llm/models_py/distributed:collective_torch",
     ],
     timeout = 'moderate',
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -104,6 +107,7 @@ py_test(
         "//rtp_llm/models_py/distributed:collective_torch",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -114,6 +118,7 @@ py_test(
         "//rtp_llm/models_py/distributed:collective_torch",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 # Kept on H20: this one needs 4 devices that can address each other, not just 4
@@ -137,6 +142,7 @@ py_test(
         "//rtp_llm/models_py/distributed:collective_torch",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -147,6 +153,7 @@ py_test(
         "//rtp_llm/models_py/distributed:collective_torch",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -157,6 +164,7 @@ py_test(
         "//rtp_llm/models_py/distributed:collective_torch",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -254,12 +262,14 @@ py_test(
         "//rtp_llm/models_py/distributed:collective_torch",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
     name = "pynccl_cp_unit_test",
     srcs = ["pynccl_cp_unit_test.py"],
     deps = ["//rtp_llm:testlib", "//rtp_llm/models_py/distributed:collective_torch"],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(

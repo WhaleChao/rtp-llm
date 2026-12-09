@@ -1,7 +1,6 @@
-load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test", "models_py_test")
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test")
 
-load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
-load("//rtp_llm/models_py/modules/dsv4/test:defs.bzl", "dsv4_sm100_py_test")
+load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test", "cuda13_sm100_py_test_group")
 load("@arch_config//:arch_select.bzl", "requirement")
 
 requirement([
@@ -38,112 +37,69 @@ py_test(
     exec_properties = {'gpu': 'MI308X-ROCM7', 'gpu_count': '1'},
 )
 
-py_test(
-    name = "test_ep_kernels",
-    srcs = ["test_ep_kernels.py"],
+models_py_merged_test(
+    name = "triton_moe_l20_test",
+    srcs = [
+        "test_ep_kernels.py",
+        "test_ep_scatter.py",
+        "test_mega_moe_gate_pack.py",
+        "qwen4_topk_test.py",
+    ],
+    gpu = "L20_CU13",
     deps = [
+        "//rtp_llm/models_py:modules",
         "//rtp_llm/models_py/triton_kernels:moe",
-    ] + [
         ":numpy",
         ":torch",
         ":triton",
     ],
-    visibility = ["//visibility:public"],
-    exec_properties = {"gpu": "L20_CU13"},
-    tags = ["L20_CU13"],
 )
 
-py_test(
+test_suite(
+    name = "test_ep_kernels",
+    tests = [":triton_moe_l20_test"],
+    visibility = ["//visibility:public"],
+)
+
+test_suite(
     name = "test_ep_scatter",
-    srcs = ["test_ep_scatter.py"],
-    deps = [
-        "//rtp_llm/models_py/triton_kernels:moe",
-    ] + [
-        ":torch",
-        ":triton",
-    ],
+    tests = [":triton_moe_l20_test"],
     visibility = ["//visibility:public"],
-    tags = ["L20_CU13"],
-    # The crash source is gone: test_old_kernel_reads_poison is now opt-in behind
-    # RTP_LLM_EP_SCATTER_POISON_DIAG. It asserted nothing and only printed a
-    # mismatch count, yet drove a knowingly racy kernel 100 times, and when that
-    # raised an illegal memory access the poisoned CUDA context took every sibling
-    # test down with it -- which is what made this target order-dependent (2 of 3
-    # sm86 runs failed, passing when run alone). test_new_kernel_immune_to_poison
-    # is the real gate and still runs by default.
-    #
-    # Still pinned to H20, where it passes today, because the first test to fail on
-    # sm86 was never isolated -- it could have been the 200-round stress case in
-    # TestEpScatter1Correctness rather than the poison class. Candidate for A10 once
-    # someone confirms a clean sm86 run with the diagnostic gated.
-    exec_properties = {"gpu": "L20_CU13"},
 )
 
-py_test(
+test_suite(
     name = "test_mega_moe_gate_pack",
-    srcs = ["test_mega_moe_gate_pack.py"],
-    deps = [
-        "//rtp_llm:testlib",
-        "//rtp_llm/models_py:modules",
-        "//rtp_llm/models_py/triton_kernels:moe",
-    ] + [
-        ":torch",
-        ":triton",
-    ],
+    tests = [":triton_moe_l20_test"],
     visibility = ["//visibility:public"],
-    tags = ["L20_CU13"],
-    exec_properties = {"gpu": "L20_CU13"},
 )
 
-cuda13_sm100_py_test(
-    name = "test_gate_fused",
-    srcs = ["test_gate_fused.py"],
+cuda13_sm100_py_test_group(
+    name = "triton_moe_sm103_group_0",
+    srcs = [
+        "test_gate_fused.py",
+        "test_silu_mul_split.py",
+        "test_silu_mul_fp8_quant.py",
+        "test_mega_moe_se_input_pack.py",
+        "test_mega_moe_gate_pack.py",
+    ],
+    tags = ["dsv4_cuda13"],
+    visibility = ["//visibility:public"],
     deps = [
         "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
     ],
-    only_x86 = True,
 )
 
-cuda13_sm100_py_test(
-    name = "test_silu_mul_split",
-    srcs = ["test_silu_mul_split.py"],
-    deps = [
-        "//rtp_llm:testlib",
-        "//rtp_llm/models_py:modules",
-    ],
-    only_x86 = True,
-)
-
-cuda13_sm100_py_test(
-    name = "test_silu_mul_fp8_quant",
-    srcs = ["test_silu_mul_fp8_quant.py"],
-    deps = [
-        "//rtp_llm:testlib",
-        "//rtp_llm/models_py:modules",
-    ],
-    only_x86 = True,
-)
-
-dsv4_sm100_py_test(
+test_suite(
     name = "test_mega_moe_se_input_pack",
-    deps = [
-        "//rtp_llm:testlib",
-        "//rtp_llm/models_py:modules",
-    ],
+    tests = [":triton_moe_sm103_group_0"],
     visibility = ["//visibility:public"],
-    only_x86 = True,
 )
 
-dsv4_sm100_py_test(
+test_suite(
     name = "test_mega_moe_gate_pack_cuda13",
-    src = "test_mega_moe_gate_pack.py",
-    deps = [
-        "//rtp_llm:testlib",
-        "//rtp_llm/models_py:modules",
-    ],
+    tests = [":triton_moe_sm103_group_0"],
     visibility = ["//visibility:public"],
-    only_x86 = True,
 )
 
 cuda13_sm100_py_test(
@@ -152,10 +108,10 @@ cuda13_sm100_py_test(
     deps = ["//rtp_llm/models_py/triton_kernels:moe"],
 )
 
-models_py_test(
+test_suite(
     name = "qwen4_topk_test",
-    src = "qwen4_topk_test.py",
-    gpu = "L20_CU13",
+    tests = [":triton_moe_l20_test"],
+    visibility = ["//visibility:public"],
 )
 
 py_library(
@@ -166,14 +122,22 @@ py_library(
     deps = ["//rtp_llm:testlib"],
 )
 
-models_py_merged_test(
-    name = "triton_moe_sm120_test",
+py_library(
+    name = "triton_moe_sm120_test_lib",
+    testonly = True,
     srcs = [
         "decode_alignment_test.py",
         "small_moe_gemv_test.py",
     ],
-    gpu = "RTX_5000_PRO_CU13",
+    visibility = ["//visibility:public"],
     deps = [
         ":small_moe_test_support",
+        "//rtp_llm:testlib",
     ],
+)
+
+test_suite(
+    name = "triton_moe_sm120_test",
+    tests = ["//rtp_llm/models_py/modules/qwen4_exp/test:qwen4_components_sm120_test"],
+    visibility = ["//visibility:public"],
 )

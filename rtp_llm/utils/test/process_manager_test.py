@@ -40,8 +40,9 @@ def _watchdog(seconds: float, msg: str = "test exceeded watchdog"):
 
 def dummy_worker(duration=1, should_crash=False):
     """Dummy worker function for testing"""
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     if should_crash:
-        time.sleep(0.5)
+        time.sleep(0.1)
         raise RuntimeError("Simulated crash")
     time.sleep(duration)
 
@@ -51,7 +52,7 @@ def forever_worker(queue):
     queue.put("ready")
 
     while True:
-        time.sleep(0.1)
+        time.sleep(0.02)
 
 
 def signal_handler_worker(queue):
@@ -65,14 +66,15 @@ def signal_handler_worker(queue):
 
     signal.signal(signal.SIGTERM, handler)
     while running:
-        time.sleep(0.1)
+        time.sleep(0.02)
 
 
 class TestProcessManager(unittest.TestCase):
 
     def setUp(self):
         """Set up test fixtures"""
-        self.manager = ProcessManager(shutdown_timeout=50, monitor_interval=1)
+        self.manager = ProcessManager(shutdown_timeout=50, monitor_interval=0.05)
+        self.manager.POST_KILL_REAP_WINDOW = 0.2
         logging.basicConfig(level=logging.INFO)
 
     def tearDown(self):
@@ -256,7 +258,7 @@ class TestProcessManager(unittest.TestCase):
         self.manager.add_process(proc)
 
         # Ensure process is running
-        time.sleep(0.5)
+        time.sleep(0.15)
         self.assertTrue(proc.is_alive())
 
         # Terminate
@@ -265,7 +267,7 @@ class TestProcessManager(unittest.TestCase):
         # Wait for process to handle SIGTERM and die
         timeout = time.time() + 3
         while proc.is_alive() and time.time() < timeout:
-            time.sleep(0.1)
+            time.sleep(0.02)
 
         # If still alive, force join
         if proc.is_alive():
@@ -392,7 +394,7 @@ class TestProcessManager(unittest.TestCase):
     def test_monitor_normal_completion(self):
         """Test monitoring processes that complete normally"""
         procs = [
-            multiprocessing.Process(target=dummy_worker, args=(0.5,)) for _ in range(2)
+            multiprocessing.Process(target=dummy_worker, args=(0.15,)) for _ in range(2)
         ]
         self.manager.add_processes(procs)
 
@@ -414,7 +416,7 @@ class TestProcessManager(unittest.TestCase):
         # One normal, one crashes
         procs = [
             multiprocessing.Process(target=dummy_worker, args=(2,)),
-            multiprocessing.Process(target=dummy_worker, args=(0.5, True)),
+            multiprocessing.Process(target=dummy_worker, args=(0.1, True)),
         ]
         self.manager.add_processes(procs)
 
@@ -452,14 +454,14 @@ class TestProcessManager(unittest.TestCase):
         # Send shutdown signal after a short delay (mirrors what the SIGTERM
         # handler does in production — sets shutdown_requested directly,
         # leaves failure_detected=False).
-        time.sleep(0.5)
+        time.sleep(0.1)
         self.manager.shutdown_requested = True
 
         # Wait for monitoring to complete
         monitor_thread.join(timeout=5)
 
         # Wait a bit more for process to fully terminate
-        time.sleep(0.5)
+        time.sleep(0.1)
 
         # Process should be terminated
         self.assertFalse(proc.is_alive())
@@ -504,7 +506,7 @@ class TestProcessManager(unittest.TestCase):
         for proc in procs:
             proc.start()
 
-        time.sleep(0.5)
+        time.sleep(0.2)
 
         # Join should succeed
         with patch("logging.info") as mock_info:
@@ -538,7 +540,7 @@ class TestProcessManager(unittest.TestCase):
         proc2.start()
         self.manager.add_process(proc2)
 
-        self.manager.shutdown_timeout = 2
+        self.manager.shutdown_timeout = 0.2
         # Wait for process to be ready
         self.assertEqual(queue.get(timeout=5), "ready")
 
@@ -555,7 +557,7 @@ class TestProcessManager(unittest.TestCase):
         monitor_thread.start()
 
         # Give it a moment
-        time.sleep(0.1)
+        time.sleep(0.05)
 
         # Request shutdown (mirrors SIGTERM handler — flag-only, not failure)
         self.manager.shutdown_requested = True
@@ -573,7 +575,7 @@ class TestProcessManagerHealthCheck(unittest.TestCase):
 
     def setUp(self):
         """Set up test fixtures"""
-        self.manager = ProcessManager(shutdown_timeout=50, monitor_interval=1)
+        self.manager = ProcessManager(shutdown_timeout=50, monitor_interval=0.05)
         logging.basicConfig(level=logging.INFO)
 
     def tearDown(self):
@@ -709,11 +711,13 @@ class TestProcessManagerHealthCheck(unittest.TestCase):
             processes=backend_procs,
             process_name="backend_server",
             check_ready_fn=backend_check_fn,
+            retry_interval_seconds=0.1,
         )
         self.manager.register_health_check(
             processes=frontend_procs,
             process_name="frontend_server",
             check_ready_fn=frontend_check_fn,
+            retry_interval_seconds=0.1,
         )
 
         # Start parallel checks
@@ -811,7 +815,7 @@ class TestProcessManagerHealthCheck(unittest.TestCase):
         self.manager.start_parallel_health_checks()
 
         # Wait with short timeout
-        result = self.manager.wait_for_health_checks(timeout=0.5)
+        result = self.manager.wait_for_health_checks(timeout=0.15)
 
         # Should fail because check didn't complete
         self.assertFalse(result)
@@ -915,7 +919,7 @@ class TestProcessManagerHealthCheck(unittest.TestCase):
             processes=mock_procs,
             process_name="flaky_service",
             check_ready_fn=check_fn_with_exception,
-            retry_interval_seconds=0.1,
+            retry_interval_seconds=0.02,
         )
 
         # Run health checks - should eventually succeed after retry
@@ -945,7 +949,7 @@ class TestProcessManagerHealthCheck(unittest.TestCase):
             processes=mock_procs,
             process_name="custom_service",
             check_ready_fn=custom_check,
-            retry_interval_seconds=0.05,
+            retry_interval_seconds=0.02,
         )
 
         # Run health checks
@@ -1010,8 +1014,8 @@ class TestFailureShutdownPaths(unittest.TestCase):
 
     def setUp(self):
         # Use a short graceful drain so monitor-driven tests finish fast.
-        self.manager = ProcessManager(shutdown_timeout=1, monitor_interval=0.01)
-        self.manager.POST_KILL_REAP_WINDOW = 0.1
+        self.manager = ProcessManager(shutdown_timeout=0.35, monitor_interval=0.01)
+        self.manager.POST_KILL_REAP_WINDOW = 0.05
 
     # --- request_failure_shutdown invariants -------------------------------
 
@@ -1675,8 +1679,8 @@ class TestFailureShutdownPaths(unittest.TestCase):
         """Backend rank managers have no frontend group but still need
         headroom beyond the C++ stop timeout for grpc/http cleanup."""
         t0 = time.time()
-        backend = _FakeProc("rank-0", dies_after=t0 + 1.2)
-        self.manager.shutdown_timeout = 1
+        backend = _FakeProc("rank-0", dies_after=t0 + 0.35)
+        self.manager.shutdown_timeout = 0.2
         self.manager.monitor_interval = 0.01
         self.manager.POST_KILL_REAP_WINDOW = 0.02
         self.manager.add_process(backend, shutdown_group="backend")
@@ -1686,7 +1690,7 @@ class TestFailureShutdownPaths(unittest.TestCase):
         with (
             patch.dict(
                 os.environ,
-                {DEFERRED_GROUP_SHUTDOWN_HEADROOM_SECONDS_ENV: "1"},
+                {DEFERRED_GROUP_SHUTDOWN_HEADROOM_SECONDS_ENV: "0.3"},
             ),
             patch("os.kill", side_effect=lambda pid, sig: kills.append((pid, sig))),
             _watchdog(3, "backend-only deferred headroom regressed"),
@@ -1694,7 +1698,7 @@ class TestFailureShutdownPaths(unittest.TestCase):
             self.manager._monitor_processes_health()
 
         self.assertEqual(kills, [])
-        self.assertGreaterEqual(time.time() - t0, 1.1)
+        self.assertGreaterEqual(time.time() - t0, 0.3)
         self.assertFalse(self.manager.failure_detected)
 
     def test_failure_path_skips_drain_even_with_long_timeout(self):

@@ -29,6 +29,7 @@ py_test(
         "//rtp_llm:protobuf",
         "//rtp_llm/cpp/model_rpc/proto:model_rpc_service_py_proto",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test (
@@ -90,12 +91,14 @@ cc_test(
         "@com_google_protobuf//:protobuf",
         "@com_google_googletest//:gtest_main",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
     name = "replay_request_test",
     srcs = ["replay_request_test.py"],
     deps = ["//rtp_llm/cpp/model_rpc:replay_request_lib"],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -183,6 +186,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -224,6 +228,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -323,6 +328,7 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -358,4 +364,5 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
     timeout = "short",
+    env = {"GPU_COUNT": "0"},
 )

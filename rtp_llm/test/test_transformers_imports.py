@@ -86,7 +86,10 @@ def _scan_transformers_imports(directory, exclude_prefixes=None, exclude_dirs=No
             filepath = os.path.join(dirpath, f)
             try:
                 with open(filepath, "r", errors="ignore") as fh:
-                    tree = ast.parse(fh.read(), filename=filepath)
+                    source = fh.read()
+                if "transformers" not in source:
+                    continue
+                tree = ast.parse(source, filename=filepath)
             except (OSError, SyntaxError):
                 continue
             for node in ast.walk(tree):

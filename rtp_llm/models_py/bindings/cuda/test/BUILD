@@ -218,6 +218,7 @@ py_test(
         "staged_memcpy_profile_stats_test.py",
     ],
     main = "staged_memcpy_profile_stats_test.py",
+    env = {"GPU_COUNT": "0"},
 )
 
 py_test(
@@ -242,6 +243,7 @@ py_test(
         "crc_copy_benchmark_stats_test.py",
     ],
     main = "crc_copy_benchmark_stats_test.py",
+    env = {"GPU_COUNT": "0"},
 )
 
 cc_test(
@@ -289,4 +291,5 @@ py_test(
         "tile_copy_thread_profile_stats_test.py",
     ],
     main = "tile_copy_thread_profile_stats_test.py",
+    env = {"GPU_COUNT": "0"},
 )

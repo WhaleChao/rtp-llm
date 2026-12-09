@@ -1001,10 +1001,16 @@ class ScopeTest(JitCacheTestBase):
             "TRTLLM_DG_CACHE_DIR",
             "TVM_FFI_CACHE_DIR",
             "CUTE_DSL_CACHE_DIR",
+            "TILELANG_CACHE_DIR",
+            "PYTORCH_KERNEL_CACHE_PATH",
             "TORCH_EXTENSIONS_DIR",
             "TRITON_CACHE_DIR",
         )
-        rocm_managed = {"TRITON_CACHE_DIR", "TORCH_EXTENSIONS_DIR"}
+        rocm_managed = {
+            "TRITON_CACHE_DIR",
+            "TORCH_EXTENSIONS_DIR",
+            "PYTORCH_KERNEL_CACHE_PATH",
+        }
         for scenario in ("automatic", "explicit", "disabled", "rocm"):
             with self.subTest(scenario=scenario), mock.patch.dict(os.environ):
                 for name in (

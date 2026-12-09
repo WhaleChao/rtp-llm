@@ -1,4 +1,4 @@
-load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test", "models_py_test")
+load("//rtp_llm/models_py/test:defs.bzl", "models_py_merged_test")
 
 load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
 
@@ -25,10 +25,17 @@ models_py_merged_test(
         "cutlass_fp8_grouped_gemm_test.py",
         "cutlass_w4a8_group_gemm_test.py",
         "pack_ue8m0_kernel_test.py",
+        "test_xqa_batch_decode.py",
     ],
     gpu = "H20_CU13",
     tags = ["open_skip"],
     testlib = "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    deps = select({
+        "@//:using_cuda12_9_x86": ["//rtp_llm:flashinfer-python"],
+        "@//:using_cuda13_x86": ["//rtp_llm:flashinfer-python"],
+        "@//:cuda_pre_12_9": ["//rtp_llm:flashinfer-python"],
+        "//conditions:default": [],
+    }),
 )
 
 py_test (
@@ -47,20 +54,10 @@ py_test (
     tags = ["manual"],
 )
 
-py_test(
+test_suite(
     name = "test_xqa_batch_decode",
-    srcs = ["test_xqa_batch_decode.py"],
-    deps = py_test_deps + select({
-        "@//:using_cuda12_9_x86": ["//rtp_llm:flashinfer-python"],
-        "@//:using_cuda13_x86": ["//rtp_llm:flashinfer-python"],
-        "@//:cuda_pre_12_9": ["//rtp_llm:flashinfer-python"],
-        "//conditions:default": [],
-    }),
-    tags = [
-        "H20_CU13",
-        "open_skip",
-    ],
-    exec_properties = {"gpu": "H20_CU13"},
+    tests = [":kernels_cuda_h20_test"],
+    visibility = ["//visibility:public"],
 )
 
 cuda13_sm100_py_test(
@@ -70,10 +67,18 @@ cuda13_sm100_py_test(
     only_x86 = True,
 )
 
-models_py_test(
+py_library(
+    name = "qwen4_mtp_norm_test_lib",
+    testonly = True,
+    srcs = ["qwen4_mtp_norm_test.py"],
+    visibility = ["//visibility:public"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+test_suite(
     name = "qwen4_mtp_norm_test",
-    src = "qwen4_mtp_norm_test.py",
-    gpu = "RTX_5000_PRO_CU13",
+    tests = ["//rtp_llm/models_py/modules/qwen4_exp/test:qwen4_components_sm120_test"],
+    visibility = ["//visibility:public"],
 )
 
 py_test(

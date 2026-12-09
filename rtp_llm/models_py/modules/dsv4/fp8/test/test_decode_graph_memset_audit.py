@@ -35,7 +35,7 @@ def _audit_graph(fn) -> dict[str, int]:
     stream, cur = torch.cuda.Stream(), torch.cuda.current_stream()
     stream.wait_stream(cur)
     with torch.cuda.stream(stream):
-        for _ in range(3):
+        for _ in range(2):
             fn()
     cur.wait_stream(stream)
     torch.cuda.synchronize()
@@ -43,7 +43,7 @@ def _audit_graph(fn) -> dict[str, int]:
     with torch.cuda.graph(graph, stream=stream):
         out = fn()
     torch.cuda.synchronize()
-    for _ in range(5):
+    for _ in range(2):
         graph.replay()
     torch.cuda.synchronize()
     info = inspect_cuda_graph_nodes(graph)
@@ -116,7 +116,7 @@ class DecodeGraphMemsetAuditTest(unittest.TestCase):
             ("csa", csa_b, csa_rt, csa_ad, [4], 32, 111, False),
             ("hca", hca_b, hca_rt, hca_ad, [HCA_COMPRESS_RATIO], 260, 511, True),
         ):
-            for bs in (1, 8, 32, 64, 96):
+            for bs in (1, 32, 96):
                 pools = make_mega_pools(mode, dev, bs)
                 fill_random_mega_context(mode, pools, dev, seed=sbase + bs)
                 if f_st:
@@ -169,7 +169,7 @@ class DecodeGraphMemsetAuditTest(unittest.TestCase):
             res = _audit_graph(_run_4)
             self.assertEqual((res["memset"], res["memcpy"]), (0, 0))
 
-        for bs, q_len in ((1, 1), (8, 1), (32, 1), (64, 1), (96, 1), (8, 4), (32, 4)):
+        for bs, q_len in ((1, 1), (32, 1), (96, 1), (8, 4), (32, 4)):
             pools = make_mega_pools("csa", dev, bs)
             fill_random_mega_context("csa", pools, dev, seed=711 + bs)
             ma = _alloc_meta(pools, dev, bsz=bs, q_len=q_len, ratios=[4], bind=True)

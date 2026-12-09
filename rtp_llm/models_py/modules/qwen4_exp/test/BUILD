@@ -24,9 +24,13 @@ models_py_merged_test(
         "gdn/gdn_composition_test.py",
         "gdn/gdn_prefill_norm_test.py",
         "moe/moe_topk_triton_test.py",
+        "moe/factory_isolation_test.py",
+        "parity/gdn_upstream_parity_test.py",
     ],
     gpu = "L20_CU13",
-    deps = _REFERENCE_DEPS,
+    deps = _REFERENCE_DEPS + [
+        ":upstream_fixture",
+    ],
 )
 
 # Keep the standalone grouped-FP8 kernel test free of the native-engine testlib.
@@ -73,15 +77,9 @@ models_py_test(
     ],
 )
 
-models_py_test(
+test_suite(
     name = "gdn_upstream_parity_test",
-    src = "parity/gdn_upstream_parity_test.py",
-    gpu = "L20_CU13",
-    deps = [
-        ":math_references",
-        ":test_support",
-        ":upstream_fixture",
-    ],
+    tests = [":qwen4_ple_gdn_moe_l20_test"],
 )
 
 models_py_test(
@@ -104,9 +102,13 @@ models_py_merged_test(
         "qsa/decode_rope_stride_test.py",
         "qsa/draft_qsa_fused_test.py",
         "qsa/indexer_cuda_contract_test.py",
+        "qsa/prefill_preflight_test.py",
+        "qsa/rope_cache_policy_test.py",
     ],
     gpu = "L20_CU13",
-    deps = _REFERENCE_DEPS,
+    deps = _REFERENCE_DEPS + [
+        "//rtp_llm/models_py/standalone:auto_model",
+    ],
 )
 
 models_py_test(
@@ -143,7 +145,7 @@ models_py_test(
     deps = _REFERENCE_DEPS + ["//rtp_llm/models_py/kernels/cuda/marlin_nvfp4/test:marlin_test_support"],
 )
 
-# Merged RTX_5000_PRO_CU13 QSA/GDN/MoE component tests (single GPU process).
+# Merged RTX_5000_PRO_CU13 QSA/GDN/MoE/PLE/gated-residual component tests (single GPU process).
 models_py_merged_test(
     name = "qwen4_qsa_gdn_moe_sm120_test",
     srcs = [
@@ -158,33 +160,80 @@ models_py_merged_test(
         "qsa/decode_snapshot_test.py",
         "qsa/qsa_main_metadata_test.py",
         "qsa/main_qk_norm_rope_test.py",
+        "qsa/main_qk_cache_test.py",
         "gdn/gdn_norm_quant_test.py",
         "moe/shared_expert_overlap_test.py",
-    ],
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS + [
-        "//rtp_llm/models_py/model_desc/test/qwen4_exp:qsa_fixtures",
-        "//rtp_llm/models_py/kernels/cuda/qsa/test:fp8_kv_test_support",
-    ],
-)
-
-models_py_merged_test(
-    name = "qwen4_parity_sm120_test",
-    srcs = [
         "parity/gated_residual_bf16_test.py",
         "parity/hc_prefill_mix_test.py",
     ],
+    extra_modules = [
+        "rtp_llm.models_py.kernels.cuda.qwen4_ple.test.ple_outer_residual_test",
+        "rtp_llm.models_py.kernels.cuda.qwen4_ple.test.ple_hash_triton_test",
+        "rtp_llm.models_py.kernels.cuda.qwen4_ple.test.gate_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.residual_up_mix_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.residual_norm_fp8_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.residual_medium_up_mix_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.residual_prefill_inject_norm_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.residual_inject_projection_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.residual_splitk_inject_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.residual_prefill_up_mix_test",
+        "rtp_llm.models_py.triton_kernels.gated_residual.test.epilogue_mix_test",
+    ],
     gpu = "RTX_5000_PRO_CU13",
-    testlib = "//rtp_llm/models_py/standalone:auto_model",
+    deps = _REFERENCE_DEPS + [
+        "//rtp_llm/models_py/kernels/cuda/qsa/test:fp8_kv_test_support",
+        "//rtp_llm/models_py/kernels/cuda/qwen4_ple/test:qwen4_ple_sm120_test_lib",
+        "//rtp_llm/models_py/model_desc/test/qwen4_exp:qsa_fixtures",
+        "//rtp_llm/models_py/triton_kernels/gated_residual/test:gated_residual_sm120_test_lib",
+    ],
+)
+
+test_suite(
+    name = "qwen4_parity_sm120_test",
+    tests = [":qwen4_qsa_gdn_moe_sm120_test"],
+)
+
+# Merged RTX_5000_PRO_CU13 Triton common/MoE + base common + hybrid residual + MTP norm component tests (single GPU process).
+models_py_merged_test(
+    name = "qwen4_components_sm120_test",
+    srcs = [],
+    extra_modules = [
+        "rtp_llm.models_py.triton_kernels.common.test.fp8_small_quant_test",
+        "rtp_llm.models_py.triton_kernels.common.test.silu_fp8_quant_test",
+        "rtp_llm.models_py.triton_kernels.common.test.vocab_byte_gather_test",
+        "rtp_llm.models_py.triton_kernels.common.test.zero_centered_compile_test",
+        "rtp_llm.models_py.triton_kernels.common.test.grouped_qk_norm_test",
+        "rtp_llm.models_py.triton_kernels.moe.test.decode_alignment_test",
+        "rtp_llm.models_py.triton_kernels.moe.test.small_moe_gemv_test",
+        "rtp_llm.models_py.modules.base.common.test.vocab_embedding_test",
+        "rtp_llm.models_py.modules.base.common.test.grouped_qk_norm_test",
+        "rtp_llm.models_py.modules.base.common.test.vocab_byte_gather_test",
+        "rtp_llm.models_py.modules.base.common.test.fp8_quantization_contract_test",
+        "rtp_llm.models_py.modules.base.common.test.fp8_dense_gemv_test",
+        "rtp_llm.models_py.modules.hybrid.test.gated_residual_test",
+        "rtp_llm.models_py.modules.hybrid.test.residual_pending_test",
+        "rtp_llm.models_py.modules.hybrid.test.residual_up_mix_test",
+        "rtp_llm.models_py.modules.hybrid.test.residual_norm_fp8_test",
+        "rtp_llm.models_py.modules.hybrid.test.residual_prefill_up_mix_test",
+        "rtp_llm.models_py.modules.hybrid.test.residual_prefill_inject_norm_test",
+        "rtp_llm.models_py.modules.hybrid.test.residual_splitk_inject_test",
+        "rtp_llm.models_py.kernels.cuda.test.qwen4_mtp_norm_test",
+    ],
+    gpu = "RTX_5000_PRO_CU13",
+    deps = [
+        "//rtp_llm/models_py/kernels/cuda/test:qwen4_mtp_norm_test_lib",
+        "//rtp_llm/models_py/modules/base/common/test:base_common_sm120_test_lib",
+        "//rtp_llm/models_py/modules/hybrid/test:hybrid_residual_sm120_test_lib",
+        "//rtp_llm/models_py/triton_kernels/common/test:triton_common_sm120_test_lib",
+        "//rtp_llm/models_py/triton_kernels/moe/test:triton_moe_sm120_test_lib",
+    ],
 )
 
 # Merged into qwen4_qsa_l20_test above.
 
-models_py_test(
+test_suite(
     name = "prefill_preflight_test",
-    src = "qsa/prefill_preflight_test.py",
-    gpu = "L20_CU13",
-    testlib = "//rtp_llm/models_py/standalone:auto_model",
+    tests = [":qwen4_qsa_l20_test"],
 )
 
 models_py_test(
@@ -229,20 +278,16 @@ models_py_test(
 
 # prefetch_order_test merged into qwen4_qsa_l20_test above.
 
-models_py_test(
+test_suite(
     name = "main_qk_cache_test",
-    src = "qsa/main_qk_cache_test.py",
-    gpu = "RTX_5000_PRO_CU13",
-    deps = _REFERENCE_DEPS,
+    tests = [":qwen4_qsa_gdn_moe_sm120_test"],
 )
 
 # decode_rope_stride_test merged into qwen4_qsa_l20_test above.
 
-models_py_test(
+test_suite(
     name = "rope_cache_policy_test",
-    src = "qsa/rope_cache_policy_test.py",
-    gpu = "L20_CU13",
-    deps = _REFERENCE_DEPS,
+    tests = [":qwen4_qsa_l20_test"],
 )
 
 # draft_qsa_fused_test merged into qwen4_qsa_l20_test above.
@@ -355,8 +400,7 @@ test_suite(
     ],
 )
 
-models_py_test(
+test_suite(
     name = "factory_isolation_test",
-    src = "moe/factory_isolation_test.py",
-    gpu = "L20_CU13",
+    tests = [":qwen4_ple_gdn_moe_l20_test"],
 )

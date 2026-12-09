@@ -1,4 +1,4 @@
-load(":defs.bzl", "dsv4_py_test", "dsv4_py_test_group", "dsv4_sm100_py_test")
+load(":defs.bzl", "dsv4_py_test", "dsv4_py_test_group")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -38,14 +38,10 @@ _MODEL_CONTRACT_TESTS = [
 # test_prefill_workspace and test_mtp_hidden_buffer hung silently in CI for
 # 1.5-2h+ while holding four cards each, starving the pool; their normal
 # runtimes are 11.5s and 16.6s. They stay in the lists above so the test_suites
-# keep covering them, but are generated outside the loops below so they can
-# carry an explicit "moderate" (300s) bound. The gpu_lock wrapper's runtime
+# keep covering them, and are generated outside the grouped targets below so
+# they carry an explicit "moderate" (300s) bound. The gpu_lock wrapper's runtime
 # watchdog is the independent enforcement, and it also reports the node and
 # cards and exits with a distinctive code.
-_KNOWN_HANG_TESTS = [
-    "test_prefill_workspace",
-    "test_mtp_hidden_buffer",
-]
 
 _GPU_TESTS = [
     "test_cp_metadata_triton",
@@ -58,13 +54,56 @@ _GPU_TESTS = [
 
 _CP_INDIVIDUAL_TESTS = ["test_prefill_workspace"]
 _CP_GROUP_TESTS = [name for name in _CP_HELPER_TESTS if name not in _CP_INDIVIDUAL_TESTS]
-_CP_GROUP_NAMES = ["dsv4_cp_group_0"]
 _MODEL_INDIVIDUAL_TESTS = [
     "test_mtp_hidden_buffer",
     "test_hc_impl",
     "test_layer_profiler_ranges",
 ]
 _MODEL_GROUP_TESTS = [name for name in _MODEL_CONTRACT_TESTS if name not in _MODEL_INDIVIDUAL_TESTS]
+
+_DSV4_GROUP_SPECS = [
+    (
+        "dsv4_cp_group_0",
+        _CP_GROUP_TESTS,
+        [],
+        _DSV4_TEST_DEPS,
+    ),
+    (
+        "dsv4_gpu_group_0",
+        _GPU_TESTS,
+        [],
+        _MODEL_TEST_DEPS,
+    ),
+    (
+        "dsv4_gpu_group_1",
+        [
+            "test_mega_inv_rope_fp8_quant",
+            "test_layer_profiler_ranges",
+            "test_prefill_fast_path_cuda",
+            "test_dsv4_mhc_post",
+        ] + _MODEL_GROUP_TESTS,
+        ["//rtp_llm/models_py:ppu_sources"],
+        _DSV4_TEST_DEPS + [
+            "//rtp_llm/models_py:modules",
+            "//rtp_llm/models_py:models",
+            "//rtp_llm/models_py:tile_kernels_mhc",
+        ],
+    ),
+    (
+        "dsv4_gpu_group_2",
+        [
+            "test_dsv4_mega_mhc",
+            "test_dsv4_block_mega_mhc",
+            "test_hc_impl",
+        ],
+        [],
+        _MODEL_TEST_DEPS + [
+            "//rtp_llm/models_py:models",
+            "//rtp_llm/models_py:tile_kernels_mhc",
+        ],
+    ),
+]
+_DSV4_GROUP_NAMES = [name for name, _, _, _ in _DSV4_GROUP_SPECS]
 
 [
     dsv4_py_test(name = name, deps = _DSV4_TEST_DEPS)
@@ -75,10 +114,11 @@ _MODEL_GROUP_TESTS = [name for name in _MODEL_CONTRACT_TESTS if name not in _MOD
 [
     dsv4_py_test_group(
         name = group_name,
-        sources = _CP_GROUP_TESTS,
-        deps = _DSV4_TEST_DEPS,
+        sources = sources,
+        data = data,
+        deps = deps,
     )
-    for index, group_name in enumerate(_CP_GROUP_NAMES)
+    for group_name, sources, data, deps in _DSV4_GROUP_SPECS
 ]
 
 dsv4_py_test(
@@ -88,24 +128,6 @@ dsv4_py_test(
     env = {"RTP_TEST_WATCHDOG_SECONDS": "300"},
 )
 
-[
-    dsv4_py_test(
-        name = name,
-        deps = _MODEL_TEST_DEPS + ([
-            "//rtp_llm/models_py:tile_kernels_mhc",
-        ] if name == "test_hc_impl" else []),
-    )
-    for name in _MODEL_INDIVIDUAL_TESTS + _GPU_TESTS
-    if name not in _KNOWN_HANG_TESTS
-]
-
-dsv4_py_test_group(
-    name = "dsv4_model_contract_group",
-    sources = _MODEL_GROUP_TESTS,
-    data = ["//rtp_llm/models_py:ppu_sources"],
-    deps = _MODEL_TEST_DEPS + ["//rtp_llm/models_py:models"],
-)
-
 dsv4_py_test(
     name = "test_mtp_hidden_buffer",
     deps = _MODEL_TEST_DEPS,
@@ -113,31 +135,10 @@ dsv4_py_test(
     env = {"RTP_TEST_WATCHDOG_SECONDS": "300"},
 )
 
-dsv4_sm100_py_test(
-    name = "test_prefill_fast_path_cuda",
-    deps = _MODEL_TEST_DEPS + ["//rtp_llm/models_py:models"],
-    only_x86 = True,
-)
-
 dsv4_py_test(
     name = "test_moe_warmup",
     gpu_count = 0,
     deps = _MODEL_TEST_DEPS + ["//rtp_llm/models_py:models"],
-)
-
-dsv4_sm100_py_test(
-    name = "test_dsv4_mega_mhc",
-    deps = _MODEL_TEST_DEPS + ["//rtp_llm/models_py:tile_kernels_mhc"],
-    only_x86 = True,
-)
-
-dsv4_sm100_py_test(
-    name = "test_dsv4_block_mega_mhc",
-    deps = _MODEL_TEST_DEPS + [
-        "//rtp_llm/models_py:models",
-        "//rtp_llm/models_py:tile_kernels_mhc",
-    ],
-    only_x86 = True,
 )
 
 [
@@ -176,12 +177,7 @@ _MOVED_CONTRACT_TESTS = [
 ]
 
 _PAIRED_GPU_TESTS = [
-    ":test_prefill_fast_path_cuda",
-    ":test_dsv4_mega_mhc",
-    ":test_dsv4_block_mega_mhc",
-    ":test_dsv4_mhc_post",
-    "//rtp_llm/models_py/modules/factory/fused_moe/utils/test:test_shared_expert_executor",
-    "//rtp_llm/models_py/modules/factory/fused_moe/utils/test:test_mega_moe_input_packer",
+    "//rtp_llm/models_py/modules/factory/fused_moe/utils/test:test_fused_moe_utils_gpu_group",
     "//rtp_llm/models_py/modules/factory/fused_moe/impl/cuda/executors/test:test_grouped_fp4_strategy_cuda_graph",
     "//rtp_llm/models_py/triton_kernels/moe/test:test_mega_moe_se_input_pack",
     "//rtp_llm/models_py/triton_kernels/moe/test:test_mega_moe_gate_pack_cuda13",
@@ -189,25 +185,24 @@ _PAIRED_GPU_TESTS = [
 
 test_suite(
     name = "dsv4_cuda13_unit",
-    tests = [":" + name for name in _CP_INDIVIDUAL_TESTS + _CP_GROUP_NAMES + _MODEL_INDIVIDUAL_TESTS + _GPU_TESTS] + [":test_moe_warmup", ":dsv4_model_contract_group", ":test_mega_inv_rope_fp8_quant", ":test_cp_coalesce_distributed"] + _MOVED_CONTRACT_TESTS + _PAIRED_GPU_TESTS,
+    tests = [":" + name for name in _CP_INDIVIDUAL_TESTS + _DSV4_GROUP_NAMES] + [
+        ":test_mtp_hidden_buffer",
+        ":test_moe_warmup",
+        ":test_cp_coalesce_distributed",
+    ] + _MOVED_CONTRACT_TESTS + _PAIRED_GPU_TESTS,
 )
 
 # Keep the smaller historical selection for callers that request it explicitly;
 # dsv4_cuda13_unit now covers the complete x86 CUDA13 suite.
 test_suite(
     name = "dsv4_cuda13_cross_arch",
-    tests = [":" + name for name in _GPU_TESTS] + [
+    tests = [
+        ":dsv4_gpu_group_0",
+        ":dsv4_gpu_group_1",
+        ":dsv4_gpu_group_2",
         ":test_cp_coalesce_distributed",
-        ":test_hc_impl",
         ":test_moe_warmup",
-        ":test_layer_profiler_ranges",
     ] + _PAIRED_GPU_TESTS,
-)
-
-dsv4_sm100_py_test(
-    name = "test_mega_inv_rope_fp8_quant",
-    deps = _DSV4_TEST_DEPS,
-    only_x86 = True,
 )
 
 dsv4_py_test(
@@ -216,12 +211,4 @@ dsv4_py_test(
     gpu_count = 2,
     tags = ["multi_device"],
     deps = _MODEL_TEST_DEPS,
-)
-
-dsv4_sm100_py_test(
-    name = "test_dsv4_mhc_post",
-    deps = _MODEL_TEST_DEPS + [
-        "//rtp_llm/models_py:tile_kernels_mhc",
-    ],
-    only_x86 = True,
 )

@@ -55,6 +55,8 @@ py_test(
 
 dsv4_py_test(
     name = "test_strategy_select",
+    gpu_count = 0,
+    cpu_pool = True,
     deps = [
         "//rtp_llm:testlib",
         "//rtp_llm/models_py:modules",
