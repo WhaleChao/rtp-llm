@@ -425,6 +425,18 @@ cc_library(
 )
 
 cc_library(
+    name = "ernie55_mhc_kernels",
+    srcs = ["ernie55_mhc_kernels.cu"],
+    hdrs = ["ernie55_mhc_kernels.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "mtp_target_verify_prepare",
     srcs = ["mtp_target_verify_prepare.cu"],
     hdrs = ["mtp_target_verify_prepare.h"],
@@ -462,6 +474,21 @@ cc_library(
         ":cuda_utils_common",
     ] + torch_deps(),
     copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "ernie55_vha_ops",
+    srcs = ["ernie55_vha_ops.cu"],
+    hdrs = ["ernie55_vha_ops.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ],
+    copts = cuda_copts() + [
+        "-O3",
+        "-nvcc_options=ftz=false",
+    ],
     visibility = ["//visibility:public"],
 )
 

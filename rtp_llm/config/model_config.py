@@ -180,6 +180,7 @@ class ModelConfig(CppModelConfig):
         "is_mtp",
         "is_deepseek_v41",
         "deepseek_v41_config",
+        "ernie55_config",
         "dspark_noise_token_id",
         "dspark_target_layer_ids",
         "dspark_markov_rank",
@@ -795,6 +796,7 @@ class ModelConfig(CppModelConfig):
         self.is_mtp: bool = False
         self.is_deepseek_v41: bool = False
         self.deepseek_v41_config = None
+        self.ernie55_config = None
         # DSpARK draft checkpoint metadata. Runtime proposal width comes only
         # from sp_config.gen_num_per_cycle.
         self.dspark_noise_token_id: Optional[int] = None

@@ -215,6 +215,11 @@ def _register_builtin_lazy_models() -> None:
         "deepseek_v4_dspark", "rtp_llm.models.deepseek_v4", ["DSparkDraftModel"]
     )
     register_lazy_model(
+        "ernie5_5", "rtp_llm.models.ernie55", ["Ernie5_5_MoeForCausalLM"]
+    )
+    register_lazy_model("ernie5_5_moe", "rtp_llm.models.ernie55")
+    register_lazy_model("ernie5_5_mtp", "rtp_llm.models.ernie55")
+    register_lazy_model(
         "deepseek_vl_v2",
         "rtp_llm.models.deepseek_vl2.deepseek_vl2",
         ["DeepseekVL2ForCausalLM"],

@@ -7,6 +7,9 @@ cc_library(
     name = "cuda_host_utils",
     srcs = [
         "cuda_host_utils.cc",
+        "ernie55_moe_op.cc",
+        "ernie55_vha_op.cc",
+        "cp_row_gather_op.cc",
     ],
     hdrs = [
         "cuda_host_utils.h",
@@ -58,6 +61,9 @@ cc_library(
     name = "trt_utils",
     hdrs = [
         "trt_utils.h",
+        "ernie55_moe_op.h",
+        "ernie55_vha_op.h",
+        "cp_row_gather_op.h",
     ],
     deps = [
         ":cuda_host_utils",
@@ -129,6 +135,45 @@ cc_library(
 )
 
 cc_library(
+    name = "ernie55_moe_op",
+    srcs = ["ernie55_moe_op.cc"],
+    hdrs = ["ernie55_moe_op.h"],
+    copts = copts(),
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+        "//rtp_llm/models_py/bindings/cuda/kernels/ernie55:ernie55_moe_kernels",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "ernie55_vha_op",
+    srcs = ["ernie55_vha_op.cc"],
+    hdrs = ["ernie55_vha_op.h"],
+    copts = copts(),
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+        "//rtp_llm/models_py/bindings/cuda/kernels:ernie55_vha_ops",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "cp_row_gather_op",
+    srcs = ["cp_row_gather_op.cc"],
+    hdrs = ["cp_row_gather_op.h"],
+    copts = copts(),
+    deps = torch_deps() + [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+        "//rtp_llm/models_py/bindings/cuda/kernels/ernie55:cp_row_gather",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "cuda_bindings",
     srcs = glob([
         "*.cc",
@@ -165,6 +210,7 @@ cc_library(
         "//rtp_llm/models_py/bindings/cuda/kernels:deepselect_bf16",
         "//rtp_llm/models_py/bindings/cuda/kernels:deepselect_fp32",
         "//rtp_llm/models_py/bindings/cuda/kernels:dsv4_top_k_per_row_prefill",
+        "//rtp_llm/models_py/bindings/cuda/kernels:ernie55_mhc_kernels",
         "//rtp_llm/models_py/bindings/cuda/kernels:mha_paged_attn_plan",
         "//rtp_llm/models_py/bindings/cuda/kernels:mla_quant_kernel",
         "//rtp_llm/models_py/bindings:op_defs",
@@ -177,6 +223,9 @@ cc_library(
         # which the PPU toolkit lacks; python indexer.py degrades via hasattr.
         "@//:using_ppu": [],
         "//conditions:default": [
+            ":cp_row_gather_op",
+            ":ernie55_moe_op",
+            ":ernie55_vha_op",
             "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3",
             "//rtp_llm/models_py/bindings/cuda/kernels:dsv41_grouped_score_bounds",
             "//rtp_llm/models_py/bindings/cuda/kernels:topk_v3_tie_break",
@@ -196,6 +245,7 @@ cc_library(
     name = "cuda_bindings_base",
     hdrs = [
         "RegisterBaseBindings.hpp",
+        "RegisterCommunityModelBindings.hpp",
         "RegisterNvlinkCommBindings.hpp",
     ],
     copts = copts(),
