@@ -200,7 +200,13 @@ def copy_package_with_lock(package_name, cache_dir):
 
             # Also copy .libs directory if it exists (for torch, flashinfer, etc.)
             source_parent = Path(source_path).parent
-            libs_dirs = [f"{package_name}.libs", f"{package_name}_libs"]
+            # deep_gemm_sm120 ships next to deep_gemm and its JIT resolves SM120
+            # device headers via library_root.parent_path() / "deep_gemm_sm120".
+            libs_dirs = [
+                f"{package_name}.libs",
+                f"{package_name}_libs",
+                f"{package_name}_sm120",
+            ]
             for libs_dir_name in libs_dirs:
                 libs_source = source_parent / libs_dir_name
                 if libs_source.exists() and libs_source.is_dir():

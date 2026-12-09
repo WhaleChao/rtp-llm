@@ -56,7 +56,7 @@ py_library(
 )
 
 # flashinfer-python ships in the cuda12 and cuda13 locks
-flashinfer = ["flashinfer-python"]
+flashinfer = ["flashinfer-python", "ninja"]
 deep = ["deep_gemm", "deep_ep"]
 flashmla = ["fast-hadamard-transform", "flash-mla", "tilelang"]
 rtp_kernel = ["rtp-kernel"]
