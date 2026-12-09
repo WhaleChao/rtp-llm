@@ -202,6 +202,17 @@ def _register_builtin_lazy_models() -> None:
     register_lazy_model("glm_5", "rtp_llm.models.glm5", ["GlmMoeDsaForCausalLM"])
     register_lazy_model("glm_5_mtp", "rtp_llm.models.glm5", ["GlmMoeDsaMtpForCausalLM"])
     register_lazy_model(
+        "longcat_2_5",
+        "rtp_llm.models.longcat.longcat",
+        ["LongcatCausalLM"],
+        ["meituan-longcat/LongCat-2.5"],
+    )
+    register_lazy_model(
+        "longcat_2_5_mtp",
+        "rtp_llm.models.longcat.longcat",
+        ["LongcatCausalLMNextN"],
+    )
+    register_lazy_model(
         "deepseek_v41", "rtp_llm.models.deepseek_v41", ["DeepseekV41ForCausalLM"]
     )
     register_lazy_model("deepseek_v41_dspark", "rtp_llm.models.deepseek_v41")

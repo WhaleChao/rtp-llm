@@ -88,6 +88,33 @@ def community_smoke_suites():
     )
     _suite("smoke_community_ernie55", [":ernie55_flash_dp4_ep4_mtp_sm103", ":ernie55_flash_preview_dp4_ep4_dspark_sm103"])
 
+    # LongCat-2.5 (full 56 layers, colocated DP8+EP8+FP8_PER_BLOCK+MTP=3)
+    smoke_test(
+        name = "longcat_2_5_dp8_ep8_mtp_sm103",
+        task_info = "data/model/longcat/q_r_longcat_2_5_dp8_ep8_mtp_sm103.json",
+        smoke_args = (
+            "--act_type BF16 --quantization FP8_PER_BLOCK --fp8_kv_cache 1 "
+            + "--load_method fastsafetensors --tp_size 1 --dp_size 8 --ep_size 8 --world_size 8 "
+            + "--use_all_gather 1 --use_deepep_moe 0 --use_deepep_low_latency 0 "
+            + "--moe_strategy fp8_per_block_pure_dp --max_seq_len 24576 --seq_size_per_block 256 "
+            + "--kernel_seq_size_per_block 128 --reserver_runtime_mem_mb 16384 --kv_cache_mem_mb 6144 "
+            + "--reuse_cache 1 --enable_device_cache 1 --enable_memory_cache 0 "
+            + "--frontend_server_count 1 --concurrency_limit 8 --max_context_batch_size 4 "
+            + "--enable_cuda_graph 1 --decode_capture_config 1,2,4 --warm_up 0 "
+            + "--startup_health_check_timeout 5400 "
+            + "--sp_type mtp --sp_model_type longcat_2_5_mtp "
+            + "--sp_checkpoint_path "
+            + _LONGCAT_CKPT
+            + " --sp_act_type BF16 --gen_num_per_cycle 3"
+        ),
+        envs = ["DG_JIT_CPP_STANDARD=20"] + _COMMON_ENVS,
+        test_envs = _test_envs(6600, fastsafetensors = _LONGCAT_FASTSAFETENSORS_CONFIG_JSON),
+        sleep_time_qr = 0,
+        gpu_type = ["SM103_CU13"],
+        tags = ["community", "longcat", "model_contract"],
+    )
+    _suite("smoke_community_longcat", [":longcat_2_5_dp8_ep8_mtp_sm103"])
+
     # Hy4-Flash (DP4+EP4 + DFly + VL)
     smoke_test(
         name = "hy4flash_dp4_ep4_dfly_sm103",
@@ -142,4 +169,7 @@ def community_smoke_suites():
     )
     _suite("smoke_community_inkling2", [":inkling2_mini_dp4_ep4_dspark_sm103"])
 
-    _suite("smoke_community", [":smoke_community_ernie55", ":smoke_community_hy4flash", ":smoke_community_inkling2"])
+    _suite(
+        "smoke_community",
+        [":smoke_community_ernie55", ":smoke_community_longcat", ":smoke_community_hy4flash", ":smoke_community_inkling2"],
+    )

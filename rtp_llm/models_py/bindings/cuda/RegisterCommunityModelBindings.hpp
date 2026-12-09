@@ -3,6 +3,7 @@
 #include <torch/extension.h>
 
 #include "rtp_llm/models_py/bindings/cuda/kernels/ernie55_mhc_kernels.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/routing_flash.h"
 #ifndef USE_PPU
 #include "rtp_llm/models_py/bindings/cuda/cp_row_gather_op.h"
 #include "rtp_llm/models_py/bindings/cuda/ernie55_moe_op.h"
@@ -13,8 +14,20 @@
 
 namespace torch_ext {
 
+// Model-specific (ERNIE-5.5 / Hy4 / LongCat) op registrations kept out of RegisterBaseBindings.hpp.
 inline void registerCommunityModelBindings(py::module& rtp_ops_m) {
     using namespace rtp_llm;
+    // Fused LongCat-2.5 router (vendored meituan flashinfer routing_flash.cuh,
+    // single-warp variant): softmax over all experts + correction-bias top-k +
+    // identity zero-expert semantics with zero_scale output. E=896 only;
+    // returns false for unsupported inputs so the caller falls back to Triton.
+    rtp_ops_m.def("longcat_routing_flash",
+                  &torch_ext::longcat_routing_flash,
+                  "Fused LongCat router (softmax+bias+topk+zero_scale); "
+                  "returns false if inputs are outside the E=896 specialization",
+                  py::arg("input"), py::arg("correction_bias"), py::arg("topk_indices"), py::arg("topk_weights"),
+                  py::arg("zero_scale"), py::arg("num_experts_real"), py::arg("routed_scaling_factor"));
+
     rtp_ops_m.def("ernie55_mhc_decode_epi",
                   &ernie55_mhc_decode_epi,
                   "ERNIE-5.5 mHC Stage-2 RMSNorm + Sinkhorn + FP8 epilogue",

@@ -182,6 +182,7 @@ class ModelConfig(CppModelConfig):
         "deepseek_v41_config",
         "hy4_config",
         "ernie55_config",
+        "longcat_extra_config",
         "inkling2_config",
         "inkling2_mtp_config",
         "dspark_noise_token_id",
@@ -801,6 +802,7 @@ class ModelConfig(CppModelConfig):
         self.deepseek_v41_config = None
         self.hy4_config = None
         self.ernie55_config = None
+        self.longcat_extra_config = None
         self.inkling2_config = None
         self.inkling2_mtp_config = None
         # DSpARK draft checkpoint metadata. Runtime proposal width comes only

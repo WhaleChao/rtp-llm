@@ -12,6 +12,7 @@ from .hy4flash.hy4flash_mixin import Hy4FlashMixin
 from .inkling2.mixin import Inkling2MultimodalMixin
 from .kimi_k25.kimi_k25_mixin import KimiK25Mixin
 from .llava.llava_mixin import LlavaMixin
+from .longcat_vl.longcat_vl_mixin import LongCatVLMixin
 from .qwen2_5_vl.qwen2_5_vl_mixin import Qwen2_5_VLMixin
 from .qwen2_audio.qwen2_audio_mixin import Qwen2_AudioMixin
 from .qwen2_vl.qwen2_vl_mixin import Qwen2_VLMixin

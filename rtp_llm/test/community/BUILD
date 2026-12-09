@@ -171,6 +171,56 @@ test_suite(
 )
 
 # ----------------------------------------------------------------------------
+# LongCat-2.5 & VL
+# ----------------------------------------------------------------------------
+
+community_py_test(
+    name = "longcat_config_weight_test",
+    srcs = ["longcat/longcat_config_weight_test.py"],
+    env = {"GPU_COUNT": "0"},
+    deps = ["//rtp_llm:testlib"],
+)
+community_py_test(
+    name = "longcat_renderer_test",
+    srcs = ["longcat/longcat_renderer_test.py"],
+    deps = ["//rtp_llm:testlib"],
+)
+community_py_test(
+    name = "longcat_triton_kernels_test",
+    runner = "sm100",
+    timeout = "moderate",
+    srcs = ["longcat/longcat_triton_kernels_test.py"],
+    deps = _MOD_DEPS,
+)
+community_py_test(
+    name = "longcat_fp8_quant_test",
+    runner = "sm100",
+    timeout = "moderate",
+    srcs = ["longcat/longcat_fp8_quant_test.py"],
+    deps = _MOD_DEPS,
+)
+community_py_test(
+    name = "longcat_dp_ep_cudagraph_test",
+    runner = "sm100",
+    timeout = "long",
+    gpu_count = 2,
+    srcs = ["longcat/longcat_dp_ep_cudagraph_test.py"],
+    deps = _MOD_DEPS + ["//rtp_llm:config", "//rtp_llm:models"],
+)
+
+test_suite(
+    name = "longcat_ut_suite",
+    tags = ["manual", "community"],
+    tests = [
+        ":longcat_config_weight_test",
+        ":longcat_dp_ep_cudagraph_test_x86",
+        ":longcat_fp8_quant_test_x86",
+        ":longcat_renderer_test",
+        ":longcat_triton_kernels_test_x86",
+    ],
+)
+
+# ----------------------------------------------------------------------------
 # Hy4-Flash & Hy4-FP8 (with DFly & Engram)
 # ----------------------------------------------------------------------------
 
@@ -402,8 +452,23 @@ test_suite(
     ],
 )
 
+# ----------------------------------------------------------------------------
+# Top-level opt-in community aggregates
+# ----------------------------------------------------------------------------
+
 test_suite(
     name = "community_ut_suite",
     tags = ["manual", "community"],
-    tests = [":ernie55_ut_suite", ":hy4flash_ut_suite", ":inkling2_ut_suite"],
+    tests = [
+        ":ernie55_ut_suite",
+        ":hy4flash_ut_suite",
+        ":inkling2_ut_suite",
+        ":longcat_ut_suite",
+    ],
+)
+
+test_suite(
+    name = "community_smoke_suite",
+    tags = ["manual", "community"],
+    tests = ["//rtp_llm/test/smoke:smoke_community"],
 )

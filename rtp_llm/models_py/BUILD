@@ -207,7 +207,9 @@ py_library(
     srcs = glob([
         "modules/*.py",
         "modules/**/*.py",
-    ], exclude = _DSV4_PPU_MODULES + ["modules/qwen4_exp/test/**"]) + select({
+    ], exclude = _DSV4_PPU_MODULES + [
+        "modules/qwen4_exp/test/**",
+    ]) + select({
         "@//:using_ppu": glob(_DSV4_PPU_MODULES),
         "//conditions:default": [],
     }),
@@ -408,6 +410,7 @@ py_library(
         "model_desc/ernie55/*.py",
         "model_desc/hy4flash/*.py",
         "model_desc/inkling2/*.py",
+        "model_desc/longcat/*.py",
         "model_desc/qwen4_exp_runtime/*.py",
         "speculative/*.py",
     ]) + select({
