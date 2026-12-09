@@ -62,7 +62,7 @@ Sparse KV offload 的核心分工是：**cache group 描述 KV 怎么存，模�
 |---|---|---|---|
 | `--enable_sparse_kv_offload` | `ENABLE_SPARSE_KV_OFFLOAD` | `0` | D 侧设为 `1` 开启 |
 | `--sparse_kv_offload_host_mb_per_rank` | `SPARSE_KV_OFFLOAD_HOST_MB_PER_RANK` | `0` | 每 rank 的 Host cache 预算（MiB）；要使用 Host backing 需显式设置正预算 |
-| `--sparse_kv_offload_hot_rows` | `SPARSE_KV_OFFLOAD_HOT_ROWS` | `2048` | 每请求、每 query 的热行数，必须不小于模型 `indexer_topk`；不改变模型 top-K |
+| `--sparse_kv_offload_hot_rows` | `SPARSE_KV_OFFLOAD_HOT_ROWS` | `2048` | 每请求、每 query 的热行数，设 `0` 自动对齐模型 `indexer_topk`（非 0 时必须不小于 `indexer_topk`）；不改变模型 top-K |
 | `--sparse_kv_offload_policy` | `SPARSE_KV_OFFLOAD_POLICY` | `shared_rr` | 热缓存驱逐策略，可选 `shared_rr`（默认，全局共享时钟热池）、`rr`（请求分区隔离 RR）或 `lru`（请求分区隔离 LRU） |
 | `--sparse_kv_offload_hbm_share_denominator` | `SPARSE_KV_OFFLOAD_HBM_SHARE_DENOMINATOR` | `3` | 新请求可优先占用当前空闲 HBM 块份额的分母（超过空闲 HBM 的 `1/N` 时优先分到 Host，续分沿用上一块所在层）；设 `0` 关闭份额限制（总是优先用满 HBM），`1` 非法 |
 
@@ -80,7 +80,8 @@ Sparse KV offload 的核心分工是：**cache group 描述 KV 怎么存，模�
 --enable_sparse_kv_offload 1
 --sparse_kv_offload_host_mb_per_rank 53248
 --sparse_kv_offload_hot_rows 2048
---sparse_kv_offload_policy rr
+--sparse_kv_offload_policy shared_rr
+--sparse_kv_offload_hbm_share_denominator 3
 --kv_cache_mem_mb 0
 --reuse_cache 0
 --enable_memory_cache 0
@@ -96,7 +97,8 @@ export CONCURRENCY_LIMIT=32
 export ENABLE_SPARSE_KV_OFFLOAD=1
 export SPARSE_KV_OFFLOAD_HOST_MB_PER_RANK=53248
 export SPARSE_KV_OFFLOAD_HOT_ROWS=2048
-export SPARSE_KV_OFFLOAD_POLICY=rr
+export SPARSE_KV_OFFLOAD_POLICY=shared_rr
+export SPARSE_KV_OFFLOAD_HBM_SHARE_DENOMINATOR=3
 export KV_CACHE_MEM_MB=0
 export REUSE_CACHE=0
 export ENABLE_MEMORY_CACHE=0
@@ -578,3 +580,18 @@ GLM 在 48 请求/rank 时，RR 从 1× 增到 2× 多用 4.68 GiB/卡，TPOT �
 | 48 | 1,222.87 / 78.50 ms | **1,223.19 / 78.49 ms** | **+0.03%（匹配 PCIe 线速上限）** |
 
 **DeepSeek V4 Pro `_fetch_fp8_tiled` 单层独占带宽验证**（B200 GPU 0，V4 Pro 128K B32 精确 shape：`32,768` pages × `128` × `(576+8)` B，bit-exact 通过）：保持 `128-CTA` + `High-MLP` + `evict_first` 在 1×/2×/4×/小批量 miss 下分别达到 **`175.0 / 107.1 / 47.5 / 30.6 us`**（旧版 128-CTA `r=4 w=4` 为 `202.0 / 123.9 / 54.6 / 45.2 us`，提速 **13.0%~32.3%**，最高 `40.6 GB/s`），同时避免了无差别压到 `16-CTA` 导致的单层带宽回落（`237.9 us` / `29.9 GB/s`）。
+
+### 6.6 GLM-5.3 128K CMP + Offload 对照（对比 `4056be72`）
+
+在 GLM-5.3 128K + CMP（`ENABLE_GLM5_CMP=1`）场景下，对比前期原型分支 `4056be72` 与本 PR 的最终实现（默认 `shared_rr` 全局共享时钟热池 + `16-CTA` 严格按层延迟预取 / `128-CTA` `MegaMoE` 并行 + `protect()` `tl.store` / `TILE_SIZE=128` 通用优化）。
+
+**测试配置**：单机 4×L20D SM100（NUMA1 GPUs 4–7，同机低负载背靠背复测），2P2D（DP2/EP2），GLM-5.3 FP4，输入 131072 / 输出 128 token，关闭 MTP 与 reuse，`kv_cache_mem_mb=44032`，`sparse_kv_offload_host_mb_per_rank=196608`，热池上限 `R=196,608` 行（`concurrency_limit=48, hot_rows=4096`），`--sparse_kv_offload_hbm_share_denominator=3`：
+
+| 并发/rank | 基线 `4056be72`（TPS / TPOT） | 本 PR（TPS / TPOT） | 端到端提升 | GPU Busy（ms） | Fetch 隐藏率 | Attn 均值（us） | `protect()` 均值（us） |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| **8** | 574.77 / 27.84 ms | **597.21 / 26.79 ms** | **+3.9%（-1.05 ms）** | 26.04 → **25.70** | 69.5% → **80.2%** | 14.3 → **13.5** | 35.7 → **8.8（4.1×）** |
+| **16** | 889.92 / 35.96 ms | **931.38 / 34.36 ms** | **+4.7%（-1.60 ms）** | 32.05 → **31.12** | 60.2% → **73.6%** | 25.4 → **21.0** | 40.1 → **16.2（2.5×）** |
+| **32** | 1,312.65 / 48.76 ms | **1,392.24–1,417.08 / 45.16–45.97 ms** | **+6.1%–+8.0%（-2.79 ~ -3.60 ms）** | 45.44 → **41.36** | 33.7% → **64.1%** | 50.6 → **30.3** | — |
+| **48** | 1,377.38 / 69.70 ms | **1,579.00–1,586.50 / 60.51–60.80 ms** | **+14.6%–+15.2%（-8.90 ~ -9.19 ms）** | 65.56 → **56.37** | 22.7% → **41.7%** | 70.9 → **37.9** | — |
+
+全档位（B=8/16/32/48）均稳定领先 `4056be72`：低并发（B=8/16）主要受益于 `shared_rr` 共享满热池 + `protect()` 去原子写（4.1× / 2.5× 提速），中高并发（B=32/48）主要受益于 `16-CTA` 按层预取与 `128-CTA` `MegaMoE`/Attention 充分并行（Fetch 隐藏率提升 +19–+30 pp，Attention 延迟降低 40%–47%）。
