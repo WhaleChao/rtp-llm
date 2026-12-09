@@ -115,13 +115,13 @@ def auto_configure_deepep(
     # will never be satisfied. Topology is validated here to keep the auto path
     # falling back to DeepEP when --moe_strategy and shape disagree.
     explicit_pure_dp = (
-        moe_config.moe_strategy == "fp8_per_block_pure_dp"
+        moe_config.moe_strategy in ("fp8_per_block_pure_dp", "no_quant_pure_dp")
         and tp_size == 1
         and dp_size > 1
         and ep_size == dp_size
     )
     explicit_pure_cp = (
-        moe_config.moe_strategy == "fp8_per_block_pure_cp"
+        moe_config.moe_strategy in ("fp8_per_block_pure_cp", "no_quant_pure_cp")
         and tp_size > 1
         and dp_size == 1
         and ep_size == tp_size
@@ -556,16 +556,6 @@ def setup_default_args(py_env_configs):
         py_env_configs.kv_cache_config.seq_size_per_block = 64
 
     _configure_nccl_p2p_disable(py_env_configs)
-    # Set NCCL_P2P_DISABLE for RTX GPUs or when CUDA is not available
-    # Frontend doesn't need this setting
-    if py_env_configs.role_config.role_type != RoleType.FRONTEND:
-        if torch.cuda.is_available():
-            if (
-                "NCCL_P2P_DISABLE" not in os.environ
-                and "RTX" in torch.cuda.get_device_name(0)
-            ):
-                os.environ["NCCL_P2P_DISABLE"] = "1"
-                logging.info("set NCCL_P2P_DISABLE to 1")
 
     if (
         py_env_configs.role_config.role_type == RoleType.PREFILL

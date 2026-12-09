@@ -8,6 +8,9 @@ from typing import Optional
 
 import torch
 
+from rtp_llm.models_py.triton_kernels.sparse_mla.fused_qk_rope_cat_cache_mla import (
+    cat_cache_mla_fp8_pow2,
+)
 from rtp_llm.ops import KvCacheDataType, compute_ops
 from rtp_llm.ops.compute_ops import LayerKVCache, rtp_llm_ops
 
@@ -18,10 +21,12 @@ class MlaKVCacheWriteOp:
     def __init__(
         self,
         kv_cache_dtype: KvCacheDataType,
+        pow2_scale: bool = False,
     ) -> None:
         self.kv_cache_type = (
             "fp8_ds_mla" if kv_cache_dtype == KvCacheDataType.FP8 else "auto"
         )
+        self.pow2_scale = pow2_scale
         # Scale tensor is required for concat_and_cache_mla even in non-FP8 mode
         self.scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
 
@@ -48,11 +53,19 @@ class MlaKVCacheWriteOp:
                 slot_mapping = fmha_params.slot_mapping[total_global_ids]
             else:
                 slot_mapping = fmha_params.slot_mapping
-            compute_ops.concat_and_cache_mla(
-                append_ckv_t,
-                key_pe,
-                kv_cache.kv_cache_base,
-                slot_mapping,
-                self.kv_cache_type,
-                self.scale,
-            )
+            if self.pow2_scale and self.kv_cache_type == "fp8_ds_mla":
+                cat_cache_mla_fp8_pow2(
+                    append_ckv_t,
+                    key_pe,
+                    kv_cache.kv_cache_base,
+                    slot_mapping,
+                )
+            else:
+                compute_ops.concat_and_cache_mla(
+                    append_ckv_t,
+                    key_pe,
+                    kv_cache.kv_cache_base,
+                    slot_mapping,
+                    self.kv_cache_type,
+                    self.scale,
+                )

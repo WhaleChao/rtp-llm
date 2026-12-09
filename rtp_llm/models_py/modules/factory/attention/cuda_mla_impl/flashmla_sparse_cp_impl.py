@@ -917,6 +917,7 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
             if (
                 cp_opt_enabled()
                 and self.kv_cache_write_op.kv_cache_type == "fp8_ds_mla"
+                and not self.kv_cache_write_op.pow2_scale
             ):
                 from rtp_llm.models_py.triton_kernels.sparse_mla.cp_cache_fusion import (
                     try_indexed_cache_write,
