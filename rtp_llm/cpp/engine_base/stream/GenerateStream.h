@@ -1063,7 +1063,16 @@ public:
     }
 
 public:
+    // Epoch microseconds. Zero means that the request did not observe that event.
+    struct PdTokenTiming {
+        int64_t prefill_first_token_us         = 0;
+        int64_t decode_first_token_enqueued_us = 0;
+        int64_t decode_kv_complete_us          = 0;
+        int64_t decode_second_token_us         = 0;
+    };
+
     struct TimeInfo {
+        PdTokenTiming pd_tokens;
         int64_t begin_time_us               = 0;
         int64_t wait_time_us                = 0;  // legacy metric/metadata field
         bool    running_started             = false;
@@ -1096,6 +1105,8 @@ protected:
     // same mutex to commit accepted tokens/cache swaps. Reserve under that
     // mutex; return false if the caller must join outside it before proceeding.
     bool prepareMtpCacheForNextStep();
+
+    void recordDecodeSecondTokenWithoutLock(int previous_seq_length);
 
     void                               notifyLocalCleanupProgress();
     std::mutex                         cleanup_observers_mutex_;
@@ -1139,6 +1150,7 @@ protected:
     std::atomic<size_t>                   pp_inflight_{0};
     std::vector<StreamState>              sub_generate_status_;
     std::atomic<bool>                     p2p_handoff_completed_{false};
+    PdTokenTiming                         pd_token_timing_;  // protected by mutex_
     std::atomic<int64_t>                  p2p_handoff_ready_time_us_{0};
     std::vector<int64_t>                  sub_generate_output_lengths_;
     int64_t                               frontend_context_token_num_                  = 0;

@@ -158,9 +158,15 @@ public:
         return &server_call_result_->side_channel_payload;
     }
 
-    int64_t handoffReadyTimeUs() const {
+    struct HandoffTiming {
+        int64_t prefill_first_token_us = 0;
+        int64_t decode_kv_complete_us  = 0;
+        int64_t ready_us               = 0;
+    };
+
+    HandoffTiming handoffTiming() const {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        return handoff_ready_time_us_;
+        return handoff_timing_;
     }
 
     ErrorInfo errorInfo() const override;
@@ -235,7 +241,7 @@ private:
     std::condition_variable done_cv_;
     bool                    done_{false};
     bool                    success_{false};
-    int64_t                 handoff_ready_time_us_{0};
+    HandoffTiming           handoff_timing_;
     ErrorCode               error_code_;
     std::string             error_message_;
     std::atomic<int64_t>                         lease_hold_start_us_{0};  // steady clock

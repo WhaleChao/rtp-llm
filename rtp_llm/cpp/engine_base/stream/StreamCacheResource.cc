@@ -1199,11 +1199,14 @@ bool StreamCacheResource::loadCacheDone() {
         }
         if (p2p_load_context_->success()) {
             if (const auto p2p = std::dynamic_pointer_cast<P2PConnectorAsyncReadContext>(p2p_load_context_)) {
+                const auto timing = p2p->handoffTiming();
+                stream_->pd_token_timing_.prefill_first_token_us = timing.prefill_first_token_us;
+                stream_->pd_token_timing_.decode_kv_complete_us  = timing.decode_kv_complete_us;
                 if (const auto* payload = p2p->sideChannelPayload()) {
                     try {
                         applyP2PSideChannel(*payload, stream_);
                         if (!stream_->hasErrorWithoutLock()) {
-                            stream_->p2p_handoff_ready_time_us_.store(p2p->handoffReadyTimeUs());
+                            stream_->p2p_handoff_ready_time_us_.store(timing.ready_us);
                         }
                     } catch (const std::exception& error) {
                         stream_->reportErrorWithoutLock(ErrorCode::P2P_CONNECTOR_LOAD_FROM_PREFILL_FAILED,

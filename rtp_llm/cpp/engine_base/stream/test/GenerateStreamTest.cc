@@ -1657,13 +1657,19 @@ TEST_F(GenerateStreamTest, PDDecodePublishesHandoffOnceThenHonorsStreamingMode) 
                             .num_new_tokens = 1,
                             .update_remote_generate = !handoff});
         };
+        EXPECT_EQ(stream->getTimeInfo().pd_tokens.decode_first_token_enqueued_us, 0);
         update(42, true);
+        const auto first_timing = stream->getTimeInfo().pd_tokens;
+        ASSERT_GT(first_timing.decode_first_token_enqueued_us, 0);
+        EXPECT_EQ(first_timing.decode_second_token_us, 0);
         ASSERT_TRUE(stream->hasOutput());
         auto first = stream->nextOutput(1);
         ASSERT_TRUE(first.ok());
         ASSERT_EQ(first.value().generate_outputs.size(), 2u);
         EXPECT_EQ(first.value().generate_outputs[0].aux_info.step_output_len, 1);
         update(43, false);
+        const auto second_timing = stream->getTimeInfo().pd_tokens;
+        EXPECT_GE(second_timing.decode_second_token_us, first_timing.decode_first_token_enqueued_us);
         EXPECT_EQ(stream->hasOutput(), streaming);
         if (streaming) {
             auto middle = stream->nextOutput(1);
@@ -1671,6 +1677,9 @@ TEST_F(GenerateStreamTest, PDDecodePublishesHandoffOnceThenHonorsStreamingMode) 
             EXPECT_EQ(middle.value().generate_outputs[0].aux_info.step_output_len, 1);
         }
         update(44, false);
+        const auto final_timing = stream->getTimeInfo().pd_tokens;
+        EXPECT_EQ(final_timing.decode_second_token_us, second_timing.decode_second_token_us);
+        EXPECT_EQ(final_timing.decode_first_token_enqueued_us, first_timing.decode_first_token_enqueued_us);
         auto last = stream->nextOutput(1);
         ASSERT_TRUE(last.ok());
         const auto& output = last.value().generate_outputs[0];

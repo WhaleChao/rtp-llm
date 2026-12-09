@@ -1871,6 +1871,7 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info,
                                    + " out of vocab size: " + std::to_string(vocab_size_));
         return;
     }
+    recordDecodeSecondTokenWithoutLock(old_seq_length);
     num_new_tokens = std::max(0, seqLength() - old_seq_length);
 
     int nxt_cached_len   = seqLength() - 1;
@@ -2141,6 +2142,7 @@ void GenerateStream::updateWithoutLock(const StreamUpdateInfo& update_info,
                                        + " out of vocab size: " + std::to_string(vocab_size_));
             return;
         }
+        recordDecodeSecondTokenWithoutLock(old_seq_length);
     }
 
     resizeSubGenerateStatus(update_info.new_tokens.size(0));
@@ -2497,11 +2499,19 @@ void GenerateStream::CopyOnWrite(const GenerateStream& other_stream, bool copy_l
     }
 }
 
+void GenerateStream::recordDecodeSecondTokenWithoutLock(int previous_seq_length) {
+    if (pd_token_timing_.decode_second_token_us == 0 && previous_seq_length - inputLength() < 2
+        && seqLength() - inputLength() >= 2 && queryPdSep() && resourceContext().role_type == RoleType::DECODE) {
+        pd_token_timing_.decode_second_token_us = autil::TimeUtility::currentTimeInMicroSeconds();
+    }
+}
+
 GenerateStream::TimeInfo GenerateStream::getTimeInfo() {
     std::lock_guard<std::mutex> lock(*mutex_);
     const auto                  first_token_time_us = complete_token_ids_->firstTokenTimeUs();
 
     TimeInfo time_info;
+    time_info.pd_tokens               = pd_token_timing_;
     time_info.begin_time_us           = begin_time_us_;
     time_info.wait_time_us            = wait_time_us_;
     time_info.running_started         = running_started_;

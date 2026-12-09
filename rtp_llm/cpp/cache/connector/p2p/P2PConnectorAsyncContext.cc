@@ -386,8 +386,10 @@ void P2PConnectorAsyncReadContext::applyMergedReadOutcome(const MergedReadOutcom
         if (success) {
             const auto first_token = server_call_result_->firstTokenTiming();
             const auto kv_complete = no_transfer_ ? std::nullopt : tp_sync_result_->kvPhysicalCompletionTimeUs();
+            handoff_timing_.prefill_first_token_us = first_token.produced_us.value_or(0);
+            handoff_timing_.decode_kv_complete_us  = kv_complete.value_or(0);
             if (first_token.received_us > 0 && (kv_complete || no_transfer_)) {
-                handoff_ready_time_us_ = std::max(first_token.received_us, kv_complete.value_or(0));
+                handoff_timing_.ready_us = std::max(first_token.received_us, kv_complete.value_or(0));
             }
             if (collector_ && first_token.produced_us) {
                 collector_->prefill_first_token_to_decode_receive_us =

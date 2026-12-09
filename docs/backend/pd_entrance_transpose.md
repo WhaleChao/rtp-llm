@@ -49,6 +49,8 @@ CP 方法是角色相关配置：Prefill 使用实际通信方法（`ALL_GATHER`
 
 ## PD handoff 时间指标
 
+流式请求的 trace 可以按请求对齐以下墙钟事件。Decode RPC span 记录 Prefill 提交首 token（`prefill_first_token_committed`）、Decode 首个 token 输出成功入队（`decode_first_token_enqueued`）、Decode 所有参与 worker 完成 KV 物理传输（`decode_kv_complete`），以及 Decode 引擎提交第二个 token（`decode_second_token_committed`）。HTTP/Dash 入口 SERVER span 在首帧有效 token 即将交付时记录 `frontend_first_visible_token`。空帧和仅含角色的帧不触发该事件。全缓存命中时省略 KV 完成事件，只生成一个 token 时省略第二个 token 事件。跨机事件差值依赖时钟同步。
+
 Decode 每条成功 handoff 按事件时间上报以下微秒差值。
 
 | KMonitor 指标 | 计算口径 |
