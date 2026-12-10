@@ -31,7 +31,7 @@ def restored_support(
     if not has_restored_api(deep_gemm):
         return None
     return (
-        _device_capability(device) == (10, 0)
+        _device_capability(device) in ((10, 0), (10, 3))
         and (num_heads is None or 0 < num_heads <= 128 and num_heads % 4 == 0)
         and (block_kv is None or block_kv in (32, 64, 128))
     )

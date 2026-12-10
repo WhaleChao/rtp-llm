@@ -30,7 +30,7 @@ _OPS = (
 
 
 class LegacyMQADispatchTest(unittest.TestCase):
-    def test_restored_wheel_is_enabled_only_for_sm100(self):
+    def test_restored_wheel_is_enabled_only_for_sm100_and_sm103(self):
         from rtp_llm.models_py.utils import legacy_mqa
 
         score = _indexer_score_mod
@@ -39,7 +39,7 @@ class LegacyMQADispatchTest(unittest.TestCase):
         for cc, has_restored, old_ok, native in (
             ((10, 0), True, False, True),
             ((10, 0), False, False, False),
-            ((10, 3), True, False, False),
+            ((10, 3), True, False, True),
             ((9, 0), True, False, False),
             ((12, 0), True, False, False),
             ((10, 3), False, True, True),
@@ -63,7 +63,7 @@ class LegacyMQADispatchTest(unittest.TestCase):
                     score.supports_paged_mqa_logits("cuda", 64, 64), native
                 )
                 getter = legacy_mqa.group128_metadata(wheel, "cuda", 64)
-                if cc == (10, 0) and has_restored:
+                if cc in ((10, 0), (10, 3)) and has_restored:
                     self.assertIs(getter, restored)
                     self.assertFalse(score.supports_mqa_logits("cuda", 6))
                     self.assertFalse(score.supports_paged_mqa_logits("cuda", 16, 64))
@@ -85,7 +85,7 @@ class LegacyMQADispatchTest(unittest.TestCase):
         )
         q = Mock(device=torch.device("cuda"))
         q.size.return_value = 64
-        for cc in ((10, 3), (12, 0)):
+        for cc in ((9, 0), (12, 0)):
             with (
                 self.subTest(cc=cc),
                 patch.object(torch.cuda, "get_device_capability", return_value=cc),
@@ -159,7 +159,9 @@ class LegacyMQADispatchTest(unittest.TestCase):
                 expected_logits,
             )
 
-    def test_sparse_mla_schedule_refresh_supports_restored_wheel_and_sm103_skip(self):
+    def test_sparse_mla_schedule_refresh_supports_restored_wheel_and_unsupported_skip(
+        self,
+    ):
         from rtp_llm.models_py.modules.base.cuda import indexer_op
         from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import (
             flashmla_sparse_impl as sparse,
@@ -184,24 +186,26 @@ class LegacyMQADispatchTest(unittest.TestCase):
             is_draft_extend=False,
         )
 
-        impl = sparse.SparseMlaImpl.__new__(sparse.SparseMlaImpl)
-        impl.seq_size_per_block = 64
-        impl.fmha_params = SimpleNamespace(
-            kvlen_d=lengths, expanded_seq_lens=lengths, schedule_metadata=None
-        )
-        with (
-            patch.dict("sys.modules", {"deep_gemm": restored_only}),
-            patch.object(indexer_op, "deep_gemm", restored_only),
-            patch.object(indexer_op, "_paged_mqa_context_lens_dim", None),
-            patch.object(sparse, "is_sm10x", return_value=True),
-            patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
-        ):
-            impl._refresh_paged_mqa_schedule_metadata(inputs, False)
-            self.assertIs(impl.fmha_params.schedule_metadata, schedule)
+        for cc in ((10, 0), (10, 3)):
+            impl = sparse.SparseMlaImpl.__new__(sparse.SparseMlaImpl)
+            impl.seq_size_per_block = 64
+            impl.fmha_params = SimpleNamespace(
+                kvlen_d=lengths, expanded_seq_lens=lengths, schedule_metadata=None
+            )
+            with (
+                self.subTest(cc=cc),
+                patch.dict("sys.modules", {"deep_gemm": restored_only}),
+                patch.object(indexer_op, "deep_gemm", restored_only),
+                patch.object(indexer_op, "_paged_mqa_context_lens_dim", None),
+                patch.object(sparse, "is_sm10x", return_value=True),
+                patch.object(torch.cuda, "get_device_capability", return_value=cc),
+            ):
+                impl._refresh_paged_mqa_schedule_metadata(inputs, False)
+                self.assertIs(impl.fmha_params.schedule_metadata, schedule)
 
-        impl_sm103 = sparse.SparseMlaImpl.__new__(sparse.SparseMlaImpl)
-        impl_sm103.seq_size_per_block = 64
-        impl_sm103.fmha_params = SimpleNamespace(
+        impl_unsupported = sparse.SparseMlaImpl.__new__(sparse.SparseMlaImpl)
+        impl_unsupported.seq_size_per_block = 64
+        impl_unsupported.fmha_params = SimpleNamespace(
             kvlen_d=lengths,
             expanded_seq_lens=lengths,
             schedule_metadata=None,
@@ -211,11 +215,11 @@ class LegacyMQADispatchTest(unittest.TestCase):
             patch.dict("sys.modules", {"deep_gemm": restored_only}),
             patch.object(indexer_op, "deep_gemm", restored_only),
             patch.object(sparse, "is_sm10x", return_value=True),
-            patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)),
+            patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)),
         ):
-            # Must skip cleanly on SM103 even during graph replay (forbid_realloc=True).
-            impl_sm103._refresh_paged_mqa_schedule_metadata(inputs, True)
-            self.assertIsNone(impl_sm103.fmha_params.schedule_metadata)
+            # Must skip cleanly on unsupported GPUs even during graph replay (forbid_realloc=True).
+            impl_unsupported._refresh_paged_mqa_schedule_metadata(inputs, True)
+            self.assertIsNone(impl_unsupported.fmha_params.schedule_metadata)
 
 
 class IndexerFP8PrefillChainTest(unittest.TestCase):

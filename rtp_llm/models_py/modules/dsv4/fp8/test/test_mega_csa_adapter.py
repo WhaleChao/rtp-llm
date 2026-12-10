@@ -110,7 +110,7 @@ class MegaCSAWeightsAndRuntimeTest(unittest.TestCase):
 
 
 class MegaCSARuntimeTest(unittest.TestCase):
-    def test_mqa_schedule_dispatches_restored_legacy_metadata_only_on_arm_sm100(
+    def test_mqa_schedule_dispatches_restored_legacy_metadata_on_sm100_and_sm103(
         self,
     ) -> None:
         from rtp_llm.models_py.utils import legacy_mqa
@@ -151,11 +151,22 @@ class MegaCSARuntimeTest(unittest.TestCase):
         ):
             runtime = MegaCSARuntime()
             got = runtime.mqa_schedule(context_lens, 64)
+            self.assertIs(got, legacy_sched)
+            fake_deep_gemm.get_legacy_paged_mqa_logits_metadata.assert_called_once()
+            fake_deep_gemm.get_paged_mqa_logits_metadata.assert_not_called()
+
+        fake_deep_gemm.get_paged_mqa_logits_metadata.reset_mock()
+        fake_deep_gemm.get_legacy_paged_mqa_logits_metadata.reset_mock()
+        with patch.dict(sys.modules, {"deep_gemm": fake_deep_gemm}), patch.object(
+            legacy_mqa, "_device_capability", return_value=(12, 0)
+        ):
+            runtime = MegaCSARuntime()
+            got = runtime.mqa_schedule(context_lens, 64)
             self.assertIs(got, modern_sched)
             fake_deep_gemm.get_paged_mqa_logits_metadata.assert_called_once()
             fake_deep_gemm.get_legacy_paged_mqa_logits_metadata.assert_not_called()
 
-    def test_runtime_unavailable_reason_accepts_restored_sm100_and_checks_sm103(
+    def test_runtime_unavailable_reason_accepts_restored_sm100_and_sm103(
         self,
     ) -> None:
         from rtp_llm.models_py.utils import legacy_mqa
@@ -165,6 +176,10 @@ class MegaCSARuntimeTest(unittest.TestCase):
                 sym: (lambda *_args, **_kwargs: None)
                 for sym in _EXTENSION_SYMBOLS_BY_COMPONENT["csa"]
             }
+        )
+        no_metadata = SimpleNamespace(
+            get_num_sms=lambda: 148,
+            tf32_hc_prenorm_gemm=MagicMock(),
         )
         restored_only = SimpleNamespace(
             get_num_sms=lambda: 148,
@@ -178,36 +193,26 @@ class MegaCSARuntimeTest(unittest.TestCase):
             tf32_hc_prenorm_gemm=MagicMock(),
         )
 
-        with (
-            patch.object(rtp_kernel, "dsv4_mega", fake_ext, create=True),
-            patch("torch.cuda.get_device_capability", return_value=(10, 0)),
-            patch.object(legacy_mqa, "_device_capability", return_value=(10, 0)),
-        ):
-            for wheel in (restored_only, restored_and_modern):
-                with patch.dict(sys.modules, {"deep_gemm": wheel}):
+        for cc in ((10, 0), (10, 3)):
+            with (
+                self.subTest(cc=cc),
+                patch.object(rtp_kernel, "dsv4_mega", fake_ext, create=True),
+                patch("torch.cuda.get_device_capability", return_value=cc),
+                patch.object(legacy_mqa, "_device_capability", return_value=cc),
+            ):
+                for wheel in (restored_only, restored_and_modern):
+                    with patch.dict(sys.modules, {"deep_gemm": wheel}):
+                        reason, dm = _runtime_unavailable_reason(
+                            torch.device("cuda:0"), ("csa",)
+                        )
+                        self.assertIsNone(reason)
+                        self.assertIs(dm, fake_ext)
+                with patch.dict(sys.modules, {"deep_gemm": no_metadata}):
                     reason, dm = _runtime_unavailable_reason(
                         torch.device("cuda:0"), ("csa",)
                     )
-                    self.assertIsNone(reason)
-                    self.assertIs(dm, fake_ext)
-
-        with (
-            patch.object(rtp_kernel, "dsv4_mega", fake_ext, create=True),
-            patch("torch.cuda.get_device_capability", return_value=(10, 3)),
-            patch.object(legacy_mqa, "_device_capability", return_value=(10, 3)),
-        ):
-            with patch.dict(sys.modules, {"deep_gemm": restored_only}):
-                reason, dm = _runtime_unavailable_reason(
-                    torch.device("cuda:0"), ("csa",)
-                )
-                self.assertIn("get_paged_mqa_logits_metadata", reason or "")
-                self.assertIsNone(dm)
-            with patch.dict(sys.modules, {"deep_gemm": restored_and_modern}):
-                reason, dm = _runtime_unavailable_reason(
-                    torch.device("cuda:0"), ("csa",)
-                )
-                self.assertIsNone(reason)
-                self.assertIs(dm, fake_ext)
+                    self.assertIn("get_paged_mqa_logits_metadata", reason or "")
+                    self.assertIsNone(dm)
 
 
 if __name__ == "__main__":

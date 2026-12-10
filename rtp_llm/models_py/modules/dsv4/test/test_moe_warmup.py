@@ -158,34 +158,37 @@ class Dsv4Fp8MqaLogitsWarmupTest(unittest.TestCase):
                     )
                 self.assertEqual(launched, [])
 
-                # Restored wheel on SM100 warms only valid group-128 head counts.
+                # Restored wheel on SM100 and SM103 warms only valid group-128 head counts.
                 restored = SimpleNamespace(
                     fp8_mqa_logits=mock.Mock(),
                     get_legacy_paged_mqa_logits_metadata=mock.Mock(),
                 )
-                warmup_module._WARMED_KEYS["fp8_mqa_logits"].clear()
-                with (
-                    mock.patch.object(
-                        torch.cuda, "get_device_capability", return_value=(10, 0)
-                    ),
-                    mock.patch.multiple(
-                        score_mod,
-                        _deep_gemm=restored,
-                        _HAS_DEEP_GEMM_MQA=True,
-                        _DEEP_GEMM_SM100_LEGACY_OK=False,
-                    ),
-                ):
-                    warmup_module._run_warmup_entry(
-                        "fp8_mqa_logits", shapes, device=torch.device("cuda")
-                    )
-                self.assertEqual(launched, [("fp8_mqa_logits", (64, 128))])
+                for cc in ((10, 0), (10, 3)):
+                    launched.clear()
+                    warmup_module._WARMED_KEYS["fp8_mqa_logits"].clear()
+                    with (
+                        self.subTest(cc=cc),
+                        mock.patch.object(
+                            torch.cuda, "get_device_capability", return_value=cc
+                        ),
+                        mock.patch.multiple(
+                            score_mod,
+                            _deep_gemm=restored,
+                            _HAS_DEEP_GEMM_MQA=True,
+                            _DEEP_GEMM_SM100_LEGACY_OK=False,
+                        ),
+                    ):
+                        warmup_module._run_warmup_entry(
+                            "fp8_mqa_logits", shapes, device=torch.device("cuda")
+                        )
+                    self.assertEqual(launched, [("fp8_mqa_logits", (64, 128))])
 
-                # Restored wheel on SM103 falls back to Triton at runtime and skips warmup.
+                # Restored wheel on unsupported GPUs falls back to Triton at runtime and skips warmup.
                 launched.clear()
                 warmup_module._WARMED_KEYS["fp8_mqa_logits"].clear()
                 with (
                     mock.patch.object(
-                        torch.cuda, "get_device_capability", return_value=(10, 3)
+                        torch.cuda, "get_device_capability", return_value=(12, 0)
                     ),
                     mock.patch.multiple(
                         score_mod,
