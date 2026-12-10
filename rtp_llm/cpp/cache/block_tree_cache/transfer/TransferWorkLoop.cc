@@ -114,7 +114,7 @@ TransferWorkLoop::TransferWorkLoop(std::vector<GroupSetPtr>                     
             throw std::invalid_argument("evict WorkLoop must not own staging pools");
         staging_.pools = std::move(staging);
         for (const auto& group : groups_) {
-            if (group->crcEnabled())
+            if (group->usesCopyWorkspace())
                 crc_waiting_.try_emplace(getLocalDeviceIndex(*group));
         }
     });
@@ -301,7 +301,7 @@ bool TransferWorkLoop::plan(Entry& entry) {
                  first.source_tier == Tier::DEVICE ? Step::CRC_EVICT :
                  first.target_tier == Tier::DISK   ? Step::DISK_WRITE :
                                                      Step::CRC_LOAD;
-    if (isDeviceCopy(entry.step) && !group(entry)->crcEnabled()) {
+    if (isDeviceCopy(entry.step) && !group(entry)->usesCopyWorkspace()) {
         entry.step = Step::PLAIN_DEVICE_COPY;
     }
     if (combined) {
@@ -701,7 +701,7 @@ void TransferWorkLoop::consumeStage(Entry& entry) {
     }
     const auto& descriptor = entry.task.descriptors().front();
     if (entry.step == Step::DISK_READ && descriptor.target_tier == Tier::DEVICE) {
-        entry.step = group(entry)->crcEnabled() ? Step::CRC_LOAD : Step::PLAIN_DEVICE_COPY;
+        entry.step = group(entry)->usesCopyWorkspace() ? Step::CRC_LOAD : Step::PLAIN_DEVICE_COPY;
         tryStep(entry);
     } else {
         entry.batch_timer.finishAtSteady(end_us, true);

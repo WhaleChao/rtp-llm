@@ -536,6 +536,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("reuse_cache", &KVCacheConfig::reuse_cache)
         .def_readwrite("enable_remote_cache", &KVCacheConfig::enable_remote_cache)
         .def_readwrite("enable_synthetic_kv_cache", &KVCacheConfig::enable_synthetic_kv_cache)
+        .def_readwrite("btc_device_copy_backend", &KVCacheConfig::btc_device_copy_backend)
         .def_readwrite("synthetic_kv_cache_auth_token", &KVCacheConfig::synthetic_kv_cache_auth_token)
         .def_readwrite("enable_device_cache", &KVCacheConfig::enable_device_cache)
         .def_readwrite("enable_crc", &KVCacheConfig::enable_crc)
@@ -552,12 +553,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("disk_to_device_timeout_ms", &KVCacheConfig::disk_to_device_timeout_ms)
         .def_readwrite("host_to_disk_timeout_ms", &KVCacheConfig::host_to_disk_timeout_ms)
         .def_readwrite("block_tree_last_tier_evict_strategy", &KVCacheConfig::block_tree_last_tier_evict_strategy)
-        .def_readwrite("device_cache_evict_max_pending_bytes", &KVCacheConfig::device_cache_evict_max_pending_bytes)
-        .def_readwrite("host_cache_evict_max_pending_bytes", &KVCacheConfig::host_cache_evict_max_pending_bytes)
-        .def_readwrite("disk_cache_staging_block_count", &KVCacheConfig::disk_cache_staging_block_count)
-        .def_readwrite("disk_cache_full_staging_block_count", &KVCacheConfig::disk_cache_full_staging_block_count)
-        .def_readwrite("disk_cache_swa_staging_block_count", &KVCacheConfig::disk_cache_swa_staging_block_count)
-        .def_readwrite("disk_cache_linear_staging_block_count", &KVCacheConfig::disk_cache_linear_staging_block_count)
+        .def_readwrite("device_cache_evict_mib_per_sec", &KVCacheConfig::device_cache_evict_mib_per_sec)
+        .def_readwrite("host_cache_evict_mib_per_sec", &KVCacheConfig::host_cache_evict_mib_per_sec)
         .def_readwrite("memory_cache_max_descriptors_per_transfer_batch",
                        &KVCacheConfig::memory_cache_max_descriptors_per_transfer_batch)
         .def_readwrite("block_tree_task_pool_size", &KVCacheConfig::block_tree_task_pool_size)
@@ -655,13 +652,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::pickle(
             [](const KVCacheConfig& self) {
                 return py::make_tuple(std::string("KVCacheConfig"),
-                                      33,
+                                      35,
                                       self.reuse_cache,
                                       self.multi_task_prompt,
                                       self.multi_task_prompt_str,
                                       self.multi_task_prompt_tokens,
                                       self.reserve_block_ratio,
-                                      py::int_(16),
                                       self.memory_cache_size_mb,
                                       self.device_host_timeout_ms,
                                       self.reuse_cache_tail_blocks,
@@ -671,7 +667,6 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.seq_size_per_block,
                                       self.kernel_seq_size_per_block,
                                       self.test_block_num,
-                                      py::int_(-1),
                                       self.enable_device_cache,
                                       self.enable_memory_cache,
                                       self.enable_disk_cache,
@@ -680,7 +675,6 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.disk_cache_size_mb,
                                       self.disk_cache_buffered_io,
                                       self.disk_to_device_timeout_ms,
-                                      self.disk_cache_staging_block_count,
                                       self.device_eviction_policy,
                                       self.memory_eviction_policy,
                                       self.disk_eviction_policy,
@@ -729,23 +723,18 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.kvcm_task_timeout_ms,
                                       self.kv_cache_event_snapshot_interval_ms,
                                       self.host_to_disk_timeout_ms,
-                                      self.host_cache_evict_max_pending_bytes,
+                                      self.host_cache_evict_mib_per_sec,
                                       self.block_tree_task_pool_size,
                                       self.block_tree_frozen_force_release_timeout_ms,
-                                      // v24 appends the linear history reclaim flag and v25
-                                      // the per-pool block weights at the tail so indices 0-78
-                                      // stay identical to main's v23.
                                       self.enable_linear_cache_reclaim,
                                       self.kv_cache_pool_block_weights,
                                       self.block_tree_last_tier_evict_strategy,
-                                      self.device_cache_evict_max_pending_bytes,
-                                      self.disk_cache_full_staging_block_count,
-                                      self.disk_cache_swa_staging_block_count,
-                                      self.disk_cache_linear_staging_block_count,
+                                      self.device_cache_evict_mib_per_sec,
                                       self.memory_cache_pool_block_weights,
                                       self.disk_cache_pool_block_weights,
                                       self.enable_synthetic_kv_cache,
-                                      self.synthetic_kv_cache_auth_token);
+                                      self.synthetic_kv_cache_auth_token,
+                                      self.btc_device_copy_backend);
             },
             [](py::tuple t) {
                 // Pickle version ladder after merging main #1643 (dsv41 btc):
@@ -759,9 +748,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 //       (size 81).
                 // v24 and later share the v23 base fields. v32 omits the retired HOST ratio.
                 const auto extended_version = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
-                const bool has_v33_layout   = extended_version == 33 && t.size() == 89;
+                const bool has_v35_layout   = extended_version == 35 && t.size() == 84;
+                const bool has_v34_layout   = has_v35_layout || (extended_version == 34 && t.size() == 90);
+                const bool has_v33_layout   = has_v34_layout || (extended_version == 33 && t.size() == 89);
+                const bool has_branch_backend = extended_version == 31 && t.size() == 89;
                 const bool has_v32_layout   = has_v33_layout || (extended_version == 32 && t.size() == 87);
-                const bool has_synthetic_fields = has_v33_layout || (extended_version == 30 && t.size() == 88);
+                const bool has_synthetic_fields = has_v33_layout || has_branch_backend || (extended_version == 30 && t.size() == 88);
                 // v29 appends staging counts to v28. The earlier staging branch appended them to v25.
                 const bool has_tier_weights = has_v32_layout || (extended_version == 31 && t.size() == 88);
                 const bool has_shared_pools = has_tier_weights || (extended_version == 30 && t.size() == 87);
@@ -841,9 +833,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 const bool   compact_state       = version >= 21;
                 const size_t retired_abort_slots = version == 21 ? 2 : 0;
                 // In v22 coordinates, v23 removed the placement flag at 53 and v32 removed the HOST ratio at 72.
-                const auto field = [&](size_t index) {
-                    return t[index - (version >= 23 && index > 53) - (has_v32_layout && index > 72)];
+                const auto wire_index = [&](size_t index) {
+                    const size_t slot = index - (version >= 23 && index > 53) - (has_v32_layout && index > 72);
+                    // v35 also drops max_block_size_per_item, use_block_cache and disk_cache_staging_block_count.
+                    return has_v35_layout ? slot - (slot > 7) - (slot > 17) - (slot > 26) : slot;
                 };
+                const auto field = [&](size_t index) { return t[wire_index(index)]; };
                 if (version >= 11) {
                     if (!has_v32_layout && field(compact_state ? 72 : 78).cast<double>() != 1.0) {
                         throw std::runtime_error(
@@ -859,7 +854,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.host_to_disk_timeout_ms = field(compact_state ? 76 : 88).cast<int64_t>();
                 }
                 if (version >= 17) {
-                    c.host_cache_evict_max_pending_bytes =
+                    c.host_cache_evict_mib_per_sec =
                         field(compact_state ? 77 + retired_abort_slots : 91).cast<int64_t>();
                 }
                 if (version >= 19) {
@@ -888,7 +883,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 c.memory_cache_size_mb     = value(6).cast<int64_t>();
                 c.device_host_timeout_ms   = value(7).cast<int64_t>();
                 if (version >= 9) {
-                    c.reuse_cache_tail_blocks = t[10].cast<int>();
+                    c.reuse_cache_tail_blocks = field(10).cast<int>();
                     c.linear_pool_blocks      = field(70).cast<uint32_t>();
                     c.swa_pool_blocks         = field(71).cast<uint32_t>();
                     if (c.reuse_cache_tail_blocks <= 0 || c.linear_pool_blocks == 1 || c.swa_pool_blocks == 1
@@ -911,7 +906,6 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 c.disk_cache_size_mb                              = value(22).cast<int64_t>();
                 c.disk_cache_buffered_io                          = value(23).cast<bool>();
                 c.disk_to_device_timeout_ms                       = value(24).cast<int64_t>();
-                c.disk_cache_staging_block_count                  = value(25).cast<int64_t>();
                 c.device_eviction_policy                          = value(26).cast<std::string>();
                 c.memory_eviction_policy                          = value(27).cast<std::string>();
                 c.disk_eviction_policy                            = value(28).cast<std::string>();
@@ -966,7 +960,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 if (has_reclaim_field) {
                     c.enable_linear_cache_reclaim = reclaim_state[70].cast<bool>();
                 }
-                size_t tail = has_v32_layout ? 78 : 79;
+                size_t tail = wire_index(80);  // First appended field in v24 and later.
                 if (has_v24_reclaim_field) {
                     c.enable_linear_cache_reclaim = t[tail++].cast<bool>();
                 }
@@ -975,12 +969,10 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 }
                 if (has_eviction_fields) {
                     c.block_tree_last_tier_evict_strategy  = t[tail++].cast<std::string>();
-                    c.device_cache_evict_max_pending_bytes = t[tail++].cast<int64_t>();
+                    c.device_cache_evict_mib_per_sec       = t[tail++].cast<int64_t>();
                 }
-                if (has_v29_staging || has_v26_staging) {
-                    c.disk_cache_full_staging_block_count   = t[tail++].cast<std::optional<int64_t>>();
-                    c.disk_cache_swa_staging_block_count    = t[tail++].cast<std::optional<int64_t>>();
-                    c.disk_cache_linear_staging_block_count = t[tail++].cast<std::optional<int64_t>>();
+                if (!has_v35_layout && (has_v29_staging || has_v26_staging)) {
+                    tail += 3;  // Retired per-type staging overrides.
                 }
                 if (has_tier_weights) {
                     c.memory_cache_pool_block_weights = t[tail++].cast<std::string>();
@@ -990,7 +982,10 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 }
                 if (has_synthetic_fields) {
                     c.enable_synthetic_kv_cache     = t[tail++].cast<bool>();
-                    c.synthetic_kv_cache_auth_token = t[tail].cast<std::string>();
+                    c.synthetic_kv_cache_auth_token = t[tail++].cast<std::string>();
+                }
+                if (has_v34_layout || has_branch_backend) {
+                    c.btc_device_copy_backend = t[tail].cast<std::string>();
                 }
                 if (has_pool_weights_field) {
                     c.kv_cache_pool_block_weights = pool_weights_state[71].cast<std::string>();

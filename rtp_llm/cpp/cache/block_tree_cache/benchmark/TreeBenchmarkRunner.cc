@@ -674,7 +674,6 @@ bool TreeBenchmarkRunner::runOnlineBenchmark(const OnlineTreeWorkloadConfig& con
     writer_.addResolvedConfigInt("btc_crc_slot_count", engine->crcSlotCount());
     writer_.addResolvedConfigInt("engine_max_descriptors_per_task", cache->config().max_descriptors_per_transfer_batch);
     writer_.addResolvedConfigInt("transfer_queue_max_size", cache->config().transfer_queue_max_size);
-    writer_.addResolvedConfigInt("device_disk_staging_block_count", cache->config().device_disk_staging_block_count);
     writer_.addResolvedConfigInt("enable_crc", 1);
     TreeWorkloadGenerator generator(seed_, config);
     const auto            setup_start = Clock::now();

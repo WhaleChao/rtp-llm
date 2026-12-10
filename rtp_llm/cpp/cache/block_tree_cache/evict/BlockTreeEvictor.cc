@@ -315,9 +315,8 @@ EvictionBatchResult BlockTreeEvictor::batchDropLocked(size_t                grou
     const auto*      pool               = source_tier == Tier::DEVICE && member_group_id ?
                                               group_set.devicePools()[*member_group_id].get() :
                                               group_set.hostOrDiskPool(source_tier);
-    const size_t     batch_limit = watermark_strategy ?
-                                       watermark_strategy->evictionBatchSize(group_set, required_block_count) :
-                                       required_block_count;
+    const size_t     batch_limit =
+        watermark_strategy ? watermark_strategy->evictionBatchSize(required_block_count) : required_block_count;
     DropBatchContext context;
     context.watermark_drop = watermark_strategy != nullptr;
     context.drop_pool      = initial_free && !device_request ? pool : nullptr;
@@ -410,6 +409,9 @@ bool BlockTreeEvictor::submitEvictionTask(std::vector<TransferDescriptor>    des
         metrics_reporter_->reportEvictionFinished(*task_ptr, tree_->groupSets(), false, {}, 0);
         return false;
     }
+    const auto& first    = task_ptr->descriptors().front();
+    auto&       strategy = *watermarkStrategy(first.source_tier);
+    strategy.recordAdmission(*tree_->groupSets()[first.group_set_id], task_ptr->descriptors().size());
     for (const auto& desc : task_ptr->descriptors()) {
         auto& resource = desc.node->group_set_resources[desc.group_set_id];
         suspendCandidate(desc.node, desc.group_set_id, desc.source_tier);
@@ -593,7 +595,8 @@ bool BlockTreeEvictor::capacityCheckEnabled() const {
 }
 
 void BlockTreeEvictor::checkCapacity() {
-    bool needs_next_batch = false;
+    std::optional<WatermarkEvictionStrategy::Clock::time_point> next_wakeup;
+    bool                                                        needs_next_batch = false;
     for (Tier tier : {Tier::DISK, Tier::HOST, Tier::DEVICE}) {
         if (!config_.usesWatermark(tier)) {
             continue;
@@ -603,14 +606,42 @@ void BlockTreeEvictor::checkCapacity() {
             std::lock_guard<std::mutex> lock(*mutex_);
             watermark = config_.watermarkForTier(tier);
         }
-        needs_next_batch |= scheduleWatermarkEvictions(tier, watermark);
+        needs_next_batch |= scanWatermarkTier(tier, watermark, next_wakeup);
     }
     if (needs_next_batch) {
         schedule_capacity_check_();
+    } else if (next_wakeup) {
+        scheduleBandwidthWakeup(*next_wakeup);
     }
 }
 
 bool BlockTreeEvictor::scheduleWatermarkEvictions(Tier tier, std::optional<TierWatermark> watermark) {
+    std::optional<WatermarkEvictionStrategy::Clock::time_point> next_wakeup;
+    const bool needs_next_batch = scanWatermarkTier(tier, watermark, next_wakeup);
+    if (next_wakeup) {
+        scheduleBandwidthWakeup(*next_wakeup);
+    }
+    return needs_next_batch;
+}
+
+void BlockTreeEvictor::scheduleBandwidthWakeup(WatermarkEvictionStrategy::Clock::time_point when) {
+    task_pool_->scheduleCapacityWakeup(when, [this] {
+        task_pool_->submit(BlockTreeTaskClass::CAPACITY_RESUME, [this] {
+            std::optional<WatermarkEvictionStrategy::Clock::time_point> next_wakeup;
+            for (Tier tier : {Tier::HOST, Tier::DEVICE}) {
+                scanWatermarkTier(tier, std::nullopt, next_wakeup, /*waiting_only=*/true);
+            }
+            if (next_wakeup) {
+                scheduleBandwidthWakeup(*next_wakeup);
+            }
+        });
+    });
+}
+
+bool BlockTreeEvictor::scanWatermarkTier(Tier                                                         tier,
+                                         std::optional<TierWatermark>                                 watermark,
+                                         std::optional<WatermarkEvictionStrategy::Clock::time_point>& next_wakeup,
+                                         bool                                                         waiting_only) {
     if (tier >= Tier::REMOTE || !watermarkStrategy(tier)) {
         return false;
     }
@@ -624,8 +655,16 @@ bool BlockTreeEvictor::scheduleWatermarkEvictions(Tier tier, std::optional<TierW
         CacheStageContext::forLock(metrics_reporter_, "watermark", tier, watermark_strategy.targetTier());
     for (size_t i = 0; i < group_set_count; ++i) {
         CacheLockGuard lock(*mutex_, "watermark", stage_context);
-        needs_next_batch |= scheduleWatermarkGroupLocked(
-            (first_group_set_id + i) % group_set_count, tier, watermark, waiting_for_budget);
+        const auto group_set_id = (first_group_set_id + i) % group_set_count;
+        if (!waiting_only || watermark_strategy.waitingForBandwidth(group_set_id)) {
+            needs_next_batch |= scheduleWatermarkGroupLocked(group_set_id, tier, watermark, waiting_for_budget);
+        }
+        if (waiting_for_budget && i + 1 == group_set_count) {
+            const auto next = watermark_strategy.nextAdmissionTime();
+            if (next && (!next_wakeup || *next < *next_wakeup)) {
+                next_wakeup = next;
+            }
+        }
     }
     return needs_next_batch;
 }
@@ -680,25 +719,8 @@ void BlockTreeEvictor::updatePendingRelease(DescriptorView descs, bool reserve) 
     const auto& first    = descs.front();
     const auto& group    = *tree_->groupSets()[first.group_set_id];
     auto&       strategy = *watermarkStrategy(first.source_tier);
-    if (reserve) {
-        size_t                                 count = 0;
-        block_tree_cache_detail::ScopeRollback rollback([&] {
-            for (size_t i = 0; i < count; ++i) {
-                strategy.updatePending(group, false);
-            }
-        });
-        for (; count < descs.size(); ++count) {
-            strategy.updatePending(group, true);
-        }
-        updatePendingReleaseBlocks(descs, true, false);
-        rollback.dismiss();
-        return;
-    }
-
-    updatePendingReleaseBlocks(descs, false, false);
-    for (size_t i = 0; i < descs.size(); ++i) {
-        strategy.updatePending(group, false);
-    }
+    updatePendingReleaseBlocks(descs, reserve, false);
+    strategy.updatePending(group, descs.size(), reserve);
 }
 
 void BlockTreeEvictor::updatePendingReleaseBlocks(DescriptorView descs, bool reserve, bool revoked) {

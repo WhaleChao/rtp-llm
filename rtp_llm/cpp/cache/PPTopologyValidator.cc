@@ -265,7 +265,7 @@ std::string StageCacheSnapshot::serialize() const {
         << block_tree.host_budget_bytes << kFieldSep << block_tree.disk_budget_bytes << kFieldSep;
     oss << "pools";
     for (const auto& record : block_tree.group_sets) {
-        oss << ' ' << std::quoted(record.local_device_tag);
+        oss << ' ' << std::quoted(record.local_device_tag) << ' ' << record.storage_bytes;
     }
     for (const auto& [tier, pool_configs] : block_tree.tier_pools) {
         for (const auto& pool_config : pool_configs) {
@@ -341,7 +341,7 @@ StageCacheSnapshot StageCacheSnapshot::deserialize(const std::string& payload) {
     }
     RTP_LLM_CHECK_WITH_INFO(format == "pools", "invalid PP pool configuration");
     for (auto& record : snapshot.block_tree.group_sets) {
-        RTP_LLM_CHECK_WITH_INFO(static_cast<bool>(wire >> std::quoted(record.local_device_tag)),
+        RTP_LLM_CHECK_WITH_INFO(static_cast<bool>(wire >> std::quoted(record.local_device_tag) >> record.storage_bytes),
                                 "invalid PP local device tag");
     }
     while (wire >> std::ws && !wire.eof()) {
@@ -428,7 +428,6 @@ PPValidationResult validatePPTopology(const std::vector<StageCacheSnapshot>& sta
         }
     }
     deriveConstructionInputs(result);
-    std::unordered_map<std::string, std::pair<unsigned __int128, size_t>> record_strides;
     for (size_t s = 0; s < stages.size(); ++s) {
         const auto& sizing = stages[s].block_tree;
         if (sizing.host_budget_bytes == 0 && sizing.disk_budget_bytes == 0) {
@@ -441,9 +440,13 @@ PPValidationResult validatePPTopology(const std::vector<StageCacheSnapshot>& sta
                     group_set.local_device_tag.empty() ? group_set.first_group_tag : group_set.local_device_tag;
                 const auto& group = result.canonical_groups[canonical_index.at(device_tag)];
                 group_set_sizes.push_back({group_set.first_group_tag, group.logical_block_num, group_set.pool_stride});
-                auto& [stride_sum, owner_count] = record_strides[group_set.first_group_tag];
-                stride_sum += group_set.pool_stride;
-                ++owner_count;
+                auto& bytes = result.agreed.block_tree.max_block_write_bytes[group_set.first_group_tag];
+                if (sizing.host_budget_bytes > 0) {
+                    bytes.host = std::max(bytes.host, group_set.storage_bytes);
+                }
+                if (sizing.disk_budget_bytes > 0) {
+                    bytes.disk = std::max(bytes.disk, group_set.pool_stride);
+                }
             }
             const auto counts = computeHostDiskBlockCounts(group_set_sizes, sizing);
             if (!counts.ok()) {
@@ -454,11 +457,6 @@ PPValidationResult validatePPTopology(const std::vector<StageCacheSnapshot>& sta
         } catch (const std::exception& e) {
             return fail("BlockTreeCache capacity on stage " + std::to_string(s) + ": " + e.what());
         }
-    }
-    for (const auto& [tag, strides] : record_strides) {
-        const auto& [stride_sum, owner_count] = strides;
-        result.agreed.block_tree.mean_record_stride_bytes[tag] =
-            static_cast<size_t>((stride_sum + owner_count - 1) / owner_count);
     }
     result.ok = true;
     return result;

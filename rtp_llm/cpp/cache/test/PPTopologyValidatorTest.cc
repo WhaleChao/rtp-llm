@@ -261,7 +261,8 @@ TEST(PPTopologyValidatorTest, SnapshotSerializeRoundTrip) {
     original.block_tree.host_budget_bytes = 1024 * 1024;
     original.block_tree.disk_budget_bytes = 2 * 1024 * 1024;
     original.block_tree.tier_pools[Tier::HOST].push_back({"named | pool", {"full", "linear"}, 3});
-    const auto payload                    = original.serialize();
+    original.block_tree.group_sets.front().storage_bytes = 256;
+    const auto payload                                   = original.serialize();
     EXPECT_EQ(payload.substr(0, payload.find('|')), "full\x1flinear");
     const auto decoded = StageCacheSnapshot::deserialize(payload);
     ASSERT_EQ(decoded.groups.size(), original.groups.size());
@@ -280,6 +281,7 @@ TEST(PPTopologyValidatorTest, SnapshotSerializeRoundTrip) {
     ASSERT_EQ(decoded.block_tree.group_sets.size(), original.block_tree.group_sets.size());
     for (size_t i = 0; i < original.block_tree.group_sets.size(); ++i) {
         EXPECT_EQ(decoded.block_tree.group_sets[i].first_group_tag, original.block_tree.group_sets[i].first_group_tag);
+        EXPECT_EQ(decoded.block_tree.group_sets[i].storage_bytes, original.block_tree.group_sets[i].storage_bytes);
         EXPECT_EQ(decoded.block_tree.group_sets[i].pool_stride, original.block_tree.group_sets[i].pool_stride);
     }
     EXPECT_EQ(decoded.block_tree.host_budget_bytes, original.block_tree.host_budget_bytes);
@@ -407,34 +409,44 @@ TEST(PPTopologyValidatorTest, TierCountsRespectStageStridesAndMissingGroupSets) 
     stage1.groups[1].has_local_backing          = false;
     stage1.block_tree.group_sets.pop_back();
     stage1.block_tree.group_sets[0].pool_stride = 8192;
+    stage1.block_tree.group_sets[0].storage_bytes = 5000;
     stage0.block_tree.group_sets[1].pool_stride = 8192;
+    stage0.block_tree.group_sets[1].storage_bytes = 6000;
     stage0.block_tree.host_budget_bytes = stage1.block_tree.host_budget_bytes = 120 * 4096;
 
     auto result = validatePPTopology({stage0, stage1});
     ASSERT_TRUE(result.ok) << result.error;
     EXPECT_EQ(result.agreed.block_tree.host.at("full"), 60u);
     EXPECT_EQ(result.agreed.block_tree.host.at("swa"), 24u);
-    EXPECT_EQ(result.agreed.block_tree.mean_record_stride_bytes.at("full"), 6144u);
-    EXPECT_EQ(result.agreed.block_tree.mean_record_stride_bytes.at("swa"), 8192u);
+    EXPECT_EQ(result.agreed.block_tree.max_block_write_bytes.at("full").host, 5000u);
+    EXPECT_EQ(result.agreed.block_tree.max_block_write_bytes.at("swa").host, 6000u);
+    EXPECT_EQ(result.agreed.block_tree.max_block_write_bytes.at("full").disk, 0u);
     EXPECT_TRUE(result.agreed.block_tree.disk.empty());
 }
 
-TEST(PPTopologyValidatorTest, DiskEvictionChargeAveragesOnlyWritingStages) {
+TEST(PPTopologyValidatorTest, EvictionChargeUsesLargestWriteForEachDestination) {
     auto stage0 = makeTierSnapshot(10, 10);
+    stage0.block_tree.host_budget_bytes = 120 * 4096;
     stage0.block_tree.disk_budget_bytes = 120 * 4096;
     auto stage1 = stage0;
     auto stage2 = stage0;
     stage0.groups[1].has_local_backing = false;
     stage0.groups[1].block_num = 0;
     stage0.block_tree.group_sets.pop_back();
+    stage1.block_tree.group_sets[0].pool_stride = 12288;
+    stage1.block_tree.group_sets[0].storage_bytes = 4096;
     stage2.block_tree.group_sets[0].pool_stride = 8192;
     stage2.block_tree.group_sets[1].pool_stride = 8192;
+    stage2.block_tree.group_sets[0].storage_bytes = 5000;
+    stage2.block_tree.group_sets[1].storage_bytes = 6000;
 
     const auto result = validatePPTopology({stage0, stage1, stage2});
     ASSERT_TRUE(result.ok) << result.error;
-    const auto& bytes = result.agreed.block_tree.mean_record_stride_bytes;
-    EXPECT_EQ(bytes.at("full"), 5462u); /** ceil((4096 + 4096 + 8192) / 3) */
-    EXPECT_EQ(bytes.at("swa"), 6144u);  /** (4096 + 8192) / 2 */
+    const auto& bytes = result.agreed.block_tree.max_block_write_bytes;
+    EXPECT_EQ(bytes.at("full").host, 5000u);
+    EXPECT_EQ(bytes.at("full").disk, 12288u);
+    EXPECT_EQ(bytes.at("swa").host, 6000u);
+    EXPECT_EQ(bytes.at("swa").disk, 8192u);
 }
 
 TEST(PPTopologyValidatorTest, TierWeightsUseEachStageFirstMemberWithUnequalPools) {
@@ -527,7 +539,9 @@ TEST(PPTopologyValidatorTest, SharedPoolsUseSmallestPhysicalSlotCountAcrossStage
     }
     auto stage1                                 = stage0;
     stage0.block_tree.group_sets[1].pool_stride = 8192;
+    stage0.block_tree.group_sets[1].storage_bytes = 6000;
     stage1.block_tree.group_sets[0].pool_stride = 8192;
+    stage1.block_tree.group_sets[0].storage_bytes = 5000;
     const auto result                           = validatePPTopology(
         {StageCacheSnapshot::deserialize(stage1.serialize()), StageCacheSnapshot::deserialize(stage0.serialize())});
     ASSERT_TRUE(result.ok) << result.error;

@@ -168,11 +168,9 @@ private:
 class PausableRecordingTransferEngine: public PerRankBlockTransferEngine {
 public:
     explicit PausableRecordingTransferEngine(const std::vector<GroupSetPtr>& groups,
-                                             bool                            enable_disk_cache,
-                                             size_t                          device_disk_staging_block_count = 8):
+                                             bool                            enable_disk_cache):
         PerRankBlockTransferEngine(groups,
                                    enable_disk_cache,
-                                   device_disk_staging_block_count,
                                    enable_disk_cache ? 2 : 8,
                                    4,
                                    10000,
@@ -394,7 +392,6 @@ inline KVCacheConfig makeTierConfig(TierLayout layout, const std::string& disk_p
     config.disk_cache_size_mb             = layout == TierLayout::HOST_DISK ? lower_cache_size_mb : 0;
     config.disk_cache_buffered_io         = true;
     config.disk_to_device_timeout_ms      = 5000;
-    config.disk_cache_staging_block_count = 8;
     config.enable_crc                     = true;
     config.reuse_cache_tail_blocks        = std::numeric_limits<int>::max();
     if (config.enable_disk_cache) {

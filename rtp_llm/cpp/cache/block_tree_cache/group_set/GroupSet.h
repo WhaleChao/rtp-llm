@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,10 +41,10 @@ public:
 
     using Members = std::vector<std::pair<GroupBase, std::vector<int>>>;
 
-    void initialize(size_t        group_set_id,
-                    Members       members,
-                    BackingLayout backing_layout,
-                    size_t        eviction_block_bytes);
+    void initialize(size_t                         group_set_id,
+                    Members                        members,
+                    BackingLayout                  backing_layout,
+                    std::optional<BlockWriteBytes> block_write_bytes);
 
     size_t groupSetId() const {
         return group_set_id_;
@@ -57,8 +58,8 @@ public:
     size_t payloadBytes() const {
         return payload_bytes_;
     }
-    size_t evictionBlockBytes() const {
-        return eviction_block_bytes_;
+    size_t blockWriteBytes(Tier target) const {
+        return target == Tier::HOST ? block_write_bytes_.host : target == Tier::DISK ? block_write_bytes_.disk : 0;
     }
     bool usesPhysicalPayloadGeometry() const {
         return uses_physical_payload_geometry_;
@@ -70,6 +71,12 @@ public:
     // Local aligned record length, including the CRC footer when enabled.
     size_t diskTransferBytes() const {
         return disk_transfer_bytes_;
+    }
+    bool usesCopyWorkspace() const {
+        return enable_crc_ || copy_backend_ != DeviceCopyBackend::Auto;
+    }
+    DeviceCopyBackend copyBackend() const {
+        return copy_backend_;
     }
     bool crcEnabled() const {
         return enable_crc_;
@@ -107,9 +114,10 @@ private:
     Members                              members_;
     std::vector<std::string>             group_tags_;
     size_t                               payload_bytes_{0};
-    size_t                               eviction_block_bytes_{0};
+    BlockWriteBytes                      block_write_bytes_;
     size_t                               storage_bytes_{0};
     size_t                               disk_transfer_bytes_{0};
+    DeviceCopyBackend                    copy_backend_{DeviceCopyBackend::Auto};
     bool                                 enable_crc_{false};
     bool                                 uses_physical_payload_geometry_{false};
 };

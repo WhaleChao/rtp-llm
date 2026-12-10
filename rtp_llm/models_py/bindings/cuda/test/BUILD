@@ -57,6 +57,7 @@ cc_test(
     deps = [
         "//rtp_llm/cpp/cache/block_tree_cache:crc_dump_writer",
         "//rtp_llm/models_py/bindings:crc_block_copy",
+        "//rtp_llm/models_py/bindings/common/kernels:copy_tile_kernel",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
         "@local_config_cuda//cuda:cuda_headers",

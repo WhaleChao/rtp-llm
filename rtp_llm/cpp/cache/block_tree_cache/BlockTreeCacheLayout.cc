@@ -63,10 +63,21 @@ bool buildBlockTreeGroupMembers(const CacheConfig& config, std::vector<std::vect
     return true;
 }
 
+DeviceCopyBackend parseDeviceCopyBackend(const std::string& name) {
+    if (name == "auto")
+        return DeviceCopyBackend::Auto;
+    if (name == "staged")
+        return DeviceCopyBackend::Staged;
+    if (name == "3d")
+        return DeviceCopyBackend::Copy3D;
+    throw std::invalid_argument("btc_device_copy_backend must be auto, staged or 3d: " + name);
+}
+
 BackingLayout computeBlockTreeBackingLayout(const CacheConfig&              config,
                                             const std::vector<std::string>& members,
                                             bool                            enable_crc,
-                                            size_t                          alignment) {
+                                            size_t                          alignment,
+                                            DeviceCopyBackend               backend) {
     BackingLayout layout;
     for (const auto& tag : members) {
         const auto bytes = config.blockSizeBytesForGroup(tag);
@@ -76,11 +87,13 @@ BackingLayout computeBlockTreeBackingLayout(const CacheConfig&              conf
                                 "invalid group set payload for tag=%s",
                                 tag.c_str());
         layout.payload_bytes += bytes;
-        if (enable_crc && config.group(tag).policy.memory_placement != CacheMemoryPlacement::DEVICE)
-            throw std::invalid_argument("CRC transfer requires GPU-resident device pool: " + tag);
+        if ((enable_crc || backend != DeviceCopyBackend::Auto)
+            && config.group(tag).policy.memory_placement != CacheMemoryPlacement::DEVICE)
+            throw std::invalid_argument("GPU transfer workspace requires GPU-resident device pool: " + tag);
     }
     if (layout.payload_bytes == 0)
         return layout;
+    layout.copy_backend  = backend;
     layout.crc_enabled   = enable_crc;
     layout.storage_bytes = enable_crc ? CrcCopyWorkspace::encodedBytes(layout.payload_bytes) : layout.payload_bytes;
     RTP_LLM_CHECK_WITH_INFO(alignment > 0
@@ -98,14 +111,15 @@ size_t crcTransferWorkspaceCount(size_t workers, size_t slots_per_loop) {
 
 BlockTreeCrcWorkspacePlan
 planBlockTreeCrcWorkspaces(const CacheConfig& config, const KVCacheConfig& options, size_t budget_bytes) {
-    if (!options.enable_crc || (!options.enable_memory_cache && !options.enable_disk_cache)
+    const auto backend = parseDeviceCopyBackend(options.btc_device_copy_backend);
+    if ((!options.enable_crc && backend == DeviceCopyBackend::Auto) || (!options.enable_memory_cache && !options.enable_disk_cache)
         || !CrcCopyWorkspace::available())
         return {};
     std::vector<std::vector<std::string>> members;
     RTP_LLM_CHECK_WITH_INFO(buildBlockTreeGroupMembers(config, members), "invalid BlockTree group aggregation");
     size_t max_payload = 0, max_tiles = 0;
     for (const auto& group_tags : members) {
-        const auto layout = computeBlockTreeBackingLayout(config, group_tags, true, 16);
+        const auto layout = computeBlockTreeBackingLayout(config, group_tags, options.enable_crc, 16, backend);
         size_t     tiles  = 0;
         for (const auto& tag : group_tags)
             for (const auto layer : config.layerIdsForGroup(tag)) {
@@ -119,12 +133,15 @@ planBlockTreeCrcWorkspaces(const CacheConfig& config, const KVCacheConfig& optio
         return {};
     const auto workers               = positive(options.block_tree_transfer_worker_count, "transfer workers");
     const auto device_bytes_per_slot = [&](size_t batch) {
-        const auto usage = CrcCopyWorkspace::memoryUsage(batch, max_payload, checkedProduct(batch, max_tiles));
+        const auto usage = CrcCopyWorkspace::memoryUsage(
+            batch, max_payload, checkedProduct(batch, max_tiles), backend, options.enable_crc);
         return checkedProduct(crcTransferWorkspaceCount(workers, 1), usage.device_bytes);
     };
 
     auto batch      = positive(options.memory_cache_max_descriptors_per_transfer_batch, "transfer batch size");
     auto slot_bytes = device_bytes_per_slot(batch);
+    if (!slot_bytes)
+        return {batch, kDefaultCrcSlotsPerWorkLoop, 0};
     if (slot_bytes > budget_bytes) {
         // Find the largest batch fitting one slot on each WorkLoop. A minimum
         // plan is returned even when it needs more than the preferred budget.

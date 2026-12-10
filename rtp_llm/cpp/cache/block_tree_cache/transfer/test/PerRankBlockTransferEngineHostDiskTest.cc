@@ -32,13 +32,13 @@ TEST(PerRankBlockTransferEngineConfigTest, UsesWorkLoopAndEightCrcSlotsByDefault
 
 TEST(PerRankBlockTransferEngineConfigTest, UsesConfiguredWorkerCount) {
     for (const size_t workers : {4u, 7u}) {
-        PerRankBlockTransferEngine engine({}, false, 4, 64, workers, 10000, nullptr, 0, 8);
+        PerRankBlockTransferEngine engine({}, false, 64, workers, 10000, nullptr, 0, 8);
         EXPECT_EQ(engine.transferWorkerCount(), workers);
     }
 }
 
 TEST(PerRankBlockTransferEngineConfigTest, UsesConfiguredBatchLimit) {
-    PerRankBlockTransferEngine engine({}, false, 128, 17, 2, 32, nullptr, 0, 2);
+    PerRankBlockTransferEngine engine({}, false, 17, 2, 32, nullptr, 0, 2);
     EXPECT_EQ(engine.batchLimit(), 17u);
 }
 
@@ -169,7 +169,7 @@ protected:
 
 TEST_F(PerRankBlockTransferEngineHostDiskTest, DisabledDiskCacheDoesNotCreateDiskIOExecutor) {
     auto engine = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group_set_}, false, 4, 8, 4, 10000, nullptr, 0, 8);
+        std::vector<GroupSetPtr>{group_set_}, false, 8, 4, 10000, nullptr, 0, 8);
 
     EXPECT_EQ(engine->diskIOExecutor(), nullptr);
 }
@@ -206,7 +206,7 @@ TEST_F(PerRankBlockTransferEngineHostDiskTest, MaxBatchSizeSplitsOneLogicalBatch
     auto  disk_pool = makeDiskPool(host_block_size_, 8, temp_dir_.path, std::move(owned_io), "split_batch");
     auto  group     = makeHostDiskGroup(0, host_pool, disk_pool, host_block_size_);
     auto  engine    = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group}, true, 4, 2, 4, 10000, nullptr, 0, 8);
+        std::vector<GroupSetPtr>{group}, true, 2, 4, 10000, nullptr, 0, 8);
     std::vector<TransferDescriptor> descriptors;
     for (size_t index = 0; index < 5; ++index) {
         descriptors.push_back(
@@ -230,7 +230,7 @@ TEST_F(PerRankBlockTransferEngineHostDiskTest, BatchSizeEightSplitsSeventeenDesc
     auto  disk_pool = makeDiskPool(host_block_size_, 17, temp_dir_.path, std::move(owned_io), "default_batch");
     auto  group     = makeHostDiskGroup(0, host_pool, disk_pool, host_block_size_);
     auto  engine    = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group}, true, 4, 8, 4, 10000, nullptr, 0, 8);
+        std::vector<GroupSetPtr>{group}, true, 8, 4, 10000, nullptr, 0, 8);
     std::vector<TransferDescriptor> descriptors;
     for (size_t index = 0; index < 17; ++index) {
         descriptors.push_back(

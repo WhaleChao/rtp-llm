@@ -171,8 +171,7 @@ static std::unique_ptr<BlockTreeCache> makeBroadcastCache(const std::shared_ptr<
         {block_transfer_engine_test::makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, 256)});
     full->initialize(0,
                      block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()),
-                     block_transfer_engine_test::makeTestBackingLayout(256, false),
-                     0);
+                     block_transfer_engine_test::makeTestBackingLayout(256, false), std::nullopt);
     std::vector<GroupSetPtr> groups = {full};
     return makeBlockTreeCacheForTest(std::move(groups),
                                      BlockTreeCacheConfig{},
@@ -193,7 +192,7 @@ static BlockIdxType prepareDeviceTarget(const std::shared_ptr<FullGroupSet>& gro
     const DeviceBlockPoolPtr& device_pool = group->devicePools().front();
     auto                      topology    = block_transfer_engine_test::makeTestTopology(
         {block_transfer_engine_test::makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, 256)});
-    group->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), {}, 0);
+    group->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), {}, std::nullopt);
     const auto block = device_pool->malloc();
     if (!block.has_value()) {
         return NULL_BLOCK_IDX;
@@ -213,7 +212,7 @@ static void initializeBroadcastGroups(const std::vector<std::shared_ptr<FullGrou
     auto   topology = block_transfer_engine_test::makeTestTopology(std::move(group_bases));
     size_t group_id = 0;
     for (const auto& tag : topology->groupTags()) {
-        groups[group_id]->initialize(group_id, block_transfer_engine_test::makeTestMembers(*topology, {tag}), {}, 0);
+        groups[group_id]->initialize(group_id, block_transfer_engine_test::makeTestMembers(*topology, {tag}), {}, std::nullopt);
         ++group_id;
     }
 }
@@ -222,7 +221,7 @@ static void initializeBroadcastGroups(const std::vector<std::shared_ptr<FullGrou
 class RecordingLocalTransferEngine final: public PerRankBlockTransferEngine {
 public:
     explicit RecordingLocalTransferEngine(size_t max_batch = 2, BlockIdxType failing_host = NULL_BLOCK_IDX):
-        PerRankBlockTransferEngine({}, false, 128, max_batch, 4, 10000, nullptr, 0, 8), failing_host_(failing_host) {}
+        PerRankBlockTransferEngine({}, false, max_batch, 4, 10000, nullptr, 0, 8), failing_host_(failing_host) {}
 
     std::shared_ptr<TransferAsyncContext> executeBatch(TransferTask task) override {
         const auto& descriptors = task.descriptors();
@@ -428,7 +427,7 @@ TEST(MultiRankDiskBytesTest, EvictionUsesEachRanksPhysicalStrideAndIndependentFi
         io.read_thread_count  = 1;
         io.write_thread_count = 1;
         auto engine           = std::make_shared<PerRankBlockTransferEngine>(
-            std::vector<GroupSetPtr>{group}, true, 2, rank == 0 ? block_count : 1, 1, 4, nullptr, rank, 1, io);
+            std::vector<GroupSetPtr>{group}, true, rank == 0 ? block_count : 1, 1, 4, nullptr, rank, 1, io);
 
         MultiRankBlockTransferRpcConfig config{true, MemoryOperationResponsePB::OK, grpc::Status::OK};
         config.groups           = {group};
@@ -2091,8 +2090,7 @@ static std::vector<GroupSetPtr> makeMixedIntegrityBroadcastGroups() {
     protected_group->initialize(
         1,
         protected_group->members(),
-        block_transfer_engine_test::makeTestBackingLayout(protected_group->payloadBytes(), true),
-        0);
+        block_transfer_engine_test::makeTestBackingLayout(protected_group->payloadBytes(), true), std::nullopt);
     return {ordinary, protected_group};
 }
 

@@ -116,8 +116,9 @@ public:
         std::unique_lock<std::mutex> lock(mutex);
         return cv.wait_for(lock, 5s, [&] { return reads >= count; });
     }
-    void release() {
+    void release(std::optional<uint64_t> keep_read_blocked = std::nullopt) {
         std::lock_guard<std::mutex> lock(mutex);
+        held_read_offset = keep_read_blocked;
         blocked = false;
         cv.notify_all();
     }
@@ -129,7 +130,7 @@ public:
         else
             ++reads;
         cv.notify_all();
-        if (!cv.wait_for(lock, 10s, [&] { return !blocked; }))
+        if (!cv.wait_for(lock, 10s, [&] { return !blocked && (write || held_read_offset != offset); }))
             return DiskBlockIOStatus::IO_ERROR;
         if (throw_access)
             throw std::runtime_error("injected disk worker exception");
@@ -143,6 +144,7 @@ public:
     }
     std::mutex              mutex;
     std::condition_variable cv;
+    std::optional<uint64_t> held_read_offset;
     bool                    blocked{false};
     bool                    throw_access{false};
     size_t                  writes{0}, reads{0}, fail_write{0};
@@ -230,10 +232,9 @@ protected:
         for (auto block : disks)
             releasePoolBlock(*disk, block);
     }
-    void initialize(size_t q = 8, size_t m = 2, size_t c = 1, size_t workers = 1, size_t staging_blocks = 0) {
+    void initialize(size_t q = 8, size_t m = 2, size_t c = 1, size_t workers = 1) {
         engine = std::make_shared<PerRankBlockTransferEngine>(std::vector<GroupSetPtr>{group},
                                                               true,
-                                                              staging_blocks ? staging_blocks : workers * m,
                                                               m,
                                                               workers,
                                                               q,
@@ -877,7 +878,7 @@ TEST_F(TransferWorkLoopTest, ResidentDiskBatchesFitDerivedWorkerQueues) {
         config.write_thread_count = 2;
         config.read_queue_size = config.write_queue_size = 1;
         engine                                           = std::make_shared<PerRankBlockTransferEngine>(
-            std::vector<GroupSetPtr>{group}, true, 2, batch_size, 2, q, nullptr, 0, 1, config);
+            std::vector<GroupSetPtr>{group}, true, batch_size, 2, q, nullptr, 0, 1, config);
         EXPECT_EQ(engine->diskIOExecutor()->config().read_queue_size, 8u);
         EXPECT_EQ(engine->diskIOExecutor()->config().write_queue_size, 4u);
         const auto source = write ? Tier::HOST : Tier::DISK;
@@ -1257,9 +1258,9 @@ TEST_F(TransferWorkLoopTest, RepeatedDiskOnlyIdleWakeupsDoNotNeedPollingTimer) {
 }
 
 TEST_F(TransferWorkLoopTest, QueueAndDescriptorCapacityRejectOverflowAndMalformedGeometry) {
-    EXPECT_THROW((PerRankBlockTransferEngine({}, false, 4, 2, 1, 0, nullptr, 0, 1)), std::invalid_argument);
-    EXPECT_THROW((PerRankBlockTransferEngine({}, false, 4, 2, 3, 2, nullptr, 0, 1)), std::invalid_argument);
-    EXPECT_THROW((PerRankBlockTransferEngine({}, false, 4, 2, 1, std::numeric_limits<size_t>::max(), nullptr, 0, 1)),
+    EXPECT_THROW((PerRankBlockTransferEngine({}, false, 2, 1, 0, nullptr, 0, 1)), std::invalid_argument);
+    EXPECT_THROW((PerRankBlockTransferEngine({}, false, 2, 3, 2, nullptr, 0, 1)), std::invalid_argument);
+    EXPECT_THROW((PerRankBlockTransferEngine({}, false, 2, 1, std::numeric_limits<size_t>::max(), nullptr, 0, 1)),
                  std::invalid_argument);
     initialize(1, 2);
     auto invalid = TransferDescriptor::hostToDisk(0, hosts[0], disks[0]);
@@ -1291,7 +1292,7 @@ TEST_F(TransferWorkLoopTest, PerRankRejectsInvalidDescriptorsBeforeAdmission) {
 TEST_F(TransferWorkLoopTest, PerRankRejectsNonContiguousGroupsBeforeAdmission) {
     auto second = makeTestGroupSet(1, group->members(), {"group0"}, {}, host, disk);
     engine      = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group, second}, true, 4, 2, 1, 4, nullptr, 0, 1, diskOptions());
+        std::vector<GroupSetPtr>{group, second}, true, 2, 1, 4, nullptr, 0, 1, diskOptions());
     auto task = makeTransferTask({TransferDescriptor::hostToDisk(0, hosts[2], disks[0]),
                                   TransferDescriptor::hostToDisk(1, hosts[1], disks[1]),
                                   TransferDescriptor::hostToDisk(0, hosts[0], disks[2])});
@@ -1598,15 +1599,49 @@ protected:
     std::vector<BlockIdxType> sources, targets;
 };
 
-TEST_F(TransferWorkLoopCrcTest, ExpiredStagingHeadLetsSmallerBatchUseExistingFreeCapacity) {
-    auto options              = diskOptions();
-    options.read_thread_count = 2;
-    engine                    = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group}, true, 2, 2, 1, 8, nullptr, 0, 1, options);
+TEST_F(TransferWorkLoopCrcTest, FirstFullBatchReachesDeviceWhileSecondDiskReadIsInFlight) {
+    auto options = diskOptions();
+    options.read_thread_count = 4;
+    engine = std::make_shared<PerRankBlockTransferEngine>(
+        std::vector<GroupSetPtr>{group}, true, /*batch_limit=*/2, /*workers=*/1, 8, nullptr, 0, 1, options);
+    for (size_t i = 0; i < 4; ++i)
+        seedDisk(i);
     block_tree_cache_detail::ScopeRollback finish([&] {
         io->release();
         engine->shutdown();
     });
+    const auto full_batch = [&](size_t i) {
+        return engine->execute(makeTransferTask({TransferDescriptor::diskToDevice(0, disks[i], {targets[i]}),
+                                                 TransferDescriptor::diskToDevice(0, disks[i + 1], {targets[i + 1]})}));
+    };
+    io->blocked = true;
+    auto first = full_batch(0);
+    auto second = full_batch(2);
+    // Both full batches must reach the disk executor before either returns its leases.
+    ASSERT_TRUE(io->waitReads(4));
+    io->release(disk->blockOffset(disks[2]));
+    ASSERT_TRUE(await(first));
+    ASSERT_TRUE(first->success());
+    expectTarget(0);
+    expectTarget(1);
+    EXPECT_FALSE(second->done());
+    finish.run();
+    ASSERT_TRUE(second->success());
+    expectTarget(2);
+    expectTarget(3);
+}
+
+TEST_F(TransferWorkLoopCrcTest, ExpiredStagingHeadLetsSmallerBatchUseExistingFreeCapacity) {
+    auto options              = diskOptions();
+    options.read_thread_count = 2;
+    engine                    = std::make_shared<PerRankBlockTransferEngine>(
+        std::vector<GroupSetPtr>{group}, true, 2, 1, 8, nullptr, 0, 1, options);
+    block_tree_cache_detail::ScopeRollback finish([&] {
+        io->release();
+        engine->shutdown();
+    });
+    auto reserved = engine->load_loops_.front()->staging_.pools.at(disk.get())->tryMallocBatch(2);
+    ASSERT_TRUE(reserved);
     seedDisk(0);
     seedDisk(3);
     io->blocked = true;
@@ -2089,6 +2124,8 @@ TEST_F(TransferWorkLoopCrcTest, ExpiredStagingWaiterIsSkippedWithoutBlockingTheN
 TEST_F(TransferWorkLoopCrcTest, RequestStagingTimeoutPreservesCompletedBatchResults) {
     initialize(8, 1, 1);
     auto&               owner  = *engine->load_loops_.front();
+    auto reserved = owner.staging_.pools.at(disk.get())->tryMallocBatch(1);
+    ASSERT_TRUE(reserved);
     bool                expire = true;
     std::atomic<size_t> submissions{0};
     for (auto& [ordinal, slots] : owner.crc_->slots_)
@@ -2262,7 +2299,7 @@ TEST_F(TransferWorkLoopCrcTest, ExpiredWokenWaiterLeavesFreeCrcSlotForNextBatch)
 
 TEST_F(TransferWorkLoopCrcTest, ClosingWithQueuedDiskWritesDrainsBothWrites) {
     engine = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group}, true, 8, 8, 1, 8, nullptr, 0, 1, diskOptions());
+        std::vector<GroupSetPtr>{group}, true, 8, 1, 8, nullptr, 0, 1, diskOptions());
     for (size_t i = 0; i < 2; ++i) {
         auto sealed = engine->execute(evict(i));
         ASSERT_TRUE(await(sealed));
@@ -2302,7 +2339,7 @@ TEST_F(TransferWorkLoopCrcTest, DirectIoRoundTripPreservesNonzeroPaddingAndCrc) 
     for (size_t i = 0; i < 8; ++i)
         disks.push_back(poolMalloc(*disk));
     group = makeTestGroupSet(0, group->members(), {"group0"}, {device}, host, disk, true);
-    initialize(8, 2, 1, 1, 2);
+    initialize(8, 2, 1, 1);
     auto sealed = engine->execute(evict(0));
     ASSERT_TRUE(await(sealed));
     ASSERT_TRUE(sealed->success());
@@ -2422,7 +2459,7 @@ TEST_F(TransferWorkLoopCrcTest, DiskWriteFailureAfterSuccessfulCrcEviction) {
 
 TEST_F(TransferWorkLoopCrcTest, HostDiskBatchesPreservePaddingAndLoadBackToDevice) {
     enableMetrics();
-    initialize(8, 3, 1, 1, 12);
+    initialize(8, 3, 1, 1);
     ASSERT_EQ(engine->batchLimit(), 3u);
     const auto writes_before = io->writes;
     const auto reads_before  = io->reads;
@@ -2460,7 +2497,7 @@ TEST_F(TransferWorkLoopCrcTest, HostDiskBatchesPreservePaddingAndLoadBackToDevic
 }
 
 TEST_F(TransferWorkLoopCrcTest, DiskDeviceBatchRetainsAllStagingUntilReadCompletes) {
-    initialize(8, 2, 1, 2, 4);
+    initialize(8, 2, 1, 2);
     for (size_t i = 0; i < 3; ++i)
         seedDisk(i);
     auto marker_data = engine->execute(evict(3));
@@ -2476,7 +2513,7 @@ TEST_F(TransferWorkLoopCrcTest, DiskDeviceBatchRetainsAllStagingUntilReadComplet
     ASSERT_TRUE(await(marker));
     ASSERT_TRUE(marker->success());
     auto* staging_pool = engine->load_loops_.front()->staging_.pools.at(disk.get()).get();
-    EXPECT_FALSE(staging_pool->tryMallocBatch(1));
+    EXPECT_FALSE(staging_pool->tryMallocBatch(3));
     EXPECT_FALSE(loaded->done());
     EXPECT_FALSE(waiting->done());
     io->release();
@@ -2492,7 +2529,7 @@ TEST_F(TransferWorkLoopCrcTest, DiskDeviceBatchRetainsAllStagingUntilReadComplet
 }
 
 TEST_F(TransferWorkLoopCrcTest, PartialHostDiskBatchWriteFailsEveryDescriptorAndCanRetry) {
-    initialize(8, 3, 1, 1, 6);
+    initialize(8, 3, 1, 1);
     const auto                      writes_before = io->writes;
     std::vector<TransferDescriptor> evictions, loads;
     for (size_t i = 0; i < 3; ++i) {
@@ -2524,7 +2561,7 @@ TEST_F(TransferWorkLoopCrcTest, PartialHostDiskBatchWriteFailsEveryDescriptorAnd
 
 TEST_F(TransferWorkLoopCrcTest, EightDescriptorStagingBatchKeepsOneResultPerDescriptorOnCrcFailure) {
     engine = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group}, true, 32, 8, 1, 8, nullptr, 0, 1, diskOptions());
+        std::vector<GroupSetPtr>{group}, true, 8, 1, 8, nullptr, 0, 1, diskOptions());
     std::vector<TransferDescriptor> descriptors;
     for (size_t i = 0; i < 8; ++i) {
         seedDisk(i);
@@ -2585,12 +2622,12 @@ TEST_F(TransferWorkLoopTest, IndependentFullAndSwaDiskPoolsShareOneExecutorAcros
     auto topology = makeTestTopology({makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, 384),
                                       makeTestGroupBase(swa_policy, {1}, 384)});
     group->initialize(
-        0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), makeTestBackingLayout(384, false), 0);
+        0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), makeTestBackingLayout(384, false), std::nullopt);
     auto       swa_disk  = makeDiskPool(384, 16, temp.path, std::make_unique<ControlledDiskIO>(), "swa");
     auto       swa       = makeTestGroupSet(1, topology, {"group1"}, {}, host, swa_disk);
     const auto swa_block = poolMalloc(*swa_disk);
     engine               = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group, swa}, true, 128, 2, 2, 8, nullptr, 0, 1, diskOptions());
+        std::vector<GroupSetPtr>{group, swa}, true, 2, 2, 8, nullptr, 0, 1, diskOptions());
     ASSERT_NE(engine->diskIOExecutor(), nullptr);
     EXPECT_EQ(engine->diskIOExecutor()->config().read_thread_count, diskOptions().read_thread_count);
     EXPECT_EQ(engine->diskIOExecutor()->config().write_thread_count, diskOptions().write_thread_count);
@@ -2613,12 +2650,12 @@ TEST_F(TransferWorkLoopCrcTest, UnifiedStagingQueueAdmitsSwaWhileFullWaiterIsBlo
     auto topology = makeTestTopology({makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, 384),
                                       makeTestGroupBase(swa_policy, {1}, 384)});
     group->initialize(
-        0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), makeTestBackingLayout(384, true), 0);
+        0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), makeTestBackingLayout(384, true), std::nullopt);
     auto swa_disk = makeDiskPool(384, 4, temp.path, std::make_unique<ControlledDiskIO>(), "swa_staging", true, true);
     const auto swa_block = poolMalloc(*swa_disk);
     auto       swa       = makeTestGroupSet(1, topology, {"group1"}, {device}, host, swa_disk, true);
     engine   = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group, swa}, true, 2, 2, 1, 8, nullptr, 0, 1, diskOptions());
+        std::vector<GroupSetPtr>{group, swa}, true, 2, 1, 8, nullptr, 0, 1, diskOptions());
     block_tree_cache_detail::ScopeRollback finish([&] {
         io->release();
         engine->shutdown();
@@ -2626,8 +2663,10 @@ TEST_F(TransferWorkLoopCrcTest, UnifiedStagingQueueAdmitsSwaWhileFullWaiterIsBlo
     auto&                                  load_staging = engine->load_loops_.front()->staging_;
     const auto&                            full_pool    = load_staging.pools.at(disk.get());
     const auto&                            swa_pool     = load_staging.pools.at(swa_disk.get());
-    ASSERT_EQ(full_pool->capacity(), 2u);
-    ASSERT_EQ(swa_pool->capacity(), 2u);
+    ASSERT_EQ(full_pool->capacity(), 4u);
+    ASSERT_EQ(swa_pool->capacity(), 4u);
+    auto reserved = full_pool->tryMallocBatch(2);
+    ASSERT_TRUE(reserved);
     EXPECT_NE(full_pool, swa_pool);
     EXPECT_TRUE(engine->evict_loops_.front()->staging_.pools.empty());
     ASSERT_TRUE(await(engine->execute(evict(4))));
@@ -2674,15 +2713,13 @@ TEST_F(TransferWorkLoopCrcTest, SharedDiskStagingServesFullAndSwaWithOneCrcSlot)
     auto topology = makeTestTopology({makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, 384),
                                       makeTestGroupBase(policy, {1}, 384)});
     group->initialize(
-        0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), makeTestBackingLayout(384, true), 0);
+        0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), makeTestBackingLayout(384, true), std::nullopt);
     auto                       swa = makeTestGroupSet(1, topology, {"group1"}, {device}, host, disk, true);
-    DiskLoadStagingBlockCounts counts(2);
-    counts.overrides[CacheGroupType::SWA] = 1;
-    engine                                = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group, swa}, true, counts, 2, 1, 8, nullptr, 0, 1, diskOptions());
+    engine = std::make_shared<PerRankBlockTransferEngine>(
+        std::vector<GroupSetPtr>{group, swa}, true, 2, 1, 8, nullptr, 0, 1, diskOptions());
     const auto& owner = engine->load_loops_.front();
     ASSERT_EQ(owner->staging_.pools.size(), 1u);
-    EXPECT_EQ(owner->staging_.pools.at(disk.get())->capacity(), 3u);
+    EXPECT_EQ(owner->staging_.pools.at(disk.get())->capacity(), 4u);
     ASSERT_EQ(owner->crc_->slots_.size(), 1u);
     EXPECT_EQ(owner->crc_->slots_.begin()->second.size(), 1u);
     for (size_t i = 0; i < 3; ++i)
@@ -2699,7 +2736,7 @@ TEST_F(TransferWorkLoopCrcTest, SharedDiskStagingServesFullAndSwaWithOneCrcSlot)
 }
 
 TEST_F(TransferWorkLoopCrcTest, PrivateStagingIsolatesOwnerCapacityAndCancellation) {
-    initialize(8, 1, 1, 2, 2);
+    initialize(8, 1, 1, 2);
     for (size_t i = 0; i < 3; ++i)
         seedDisk(i);
     auto sealed = engine->execute(evict(4));
@@ -2708,8 +2745,10 @@ TEST_F(TransferWorkLoopCrcTest, PrivateStagingIsolatesOwnerCapacityAndCancellati
     auto& first_owner  = *engine->load_loops_[0];
     auto& second_owner = *engine->load_loops_[1];
     ASSERT_NE(first_owner.staging_.pools.at(disk.get()), second_owner.staging_.pools.at(disk.get()));
-    ASSERT_EQ(first_owner.staging_.pools.at(disk.get())->capacity(), 1u);
-    ASSERT_EQ(second_owner.staging_.pools.at(disk.get())->capacity(), 1u);
+    ASSERT_EQ(first_owner.staging_.pools.at(disk.get())->capacity(), 2u);
+    ASSERT_EQ(second_owner.staging_.pools.at(disk.get())->capacity(), 2u);
+    auto reserved = first_owner.staging_.pools.at(disk.get())->tryMallocBatch(1);
+    ASSERT_TRUE(reserved);
     block_tree_cache_detail::ScopeRollback cleanup([&] {
         io->release();
         engine->cancelPendingStagingTransfers();
@@ -2732,7 +2771,7 @@ TEST_F(TransferWorkLoopCrcTest, PrivateStagingIsolatesOwnerCapacityAndCancellati
     auto independent = load(second_owner, 2);
     ASSERT_TRUE(await(marker(second_owner)));
     EXPECT_TRUE(second_owner.staging_.waiting.empty());
-    EXPECT_FALSE(second_owner.staging_.pools.at(disk.get())->tryMallocBatch(1));
+    EXPECT_FALSE(second_owner.staging_.pools.at(disk.get())->tryMallocBatch(2));
     first_owner.cancelPendingStagingTransfers();
     ASSERT_TRUE(await(waiting));
     EXPECT_FALSE(waiting->success());
@@ -2796,7 +2835,7 @@ TEST_F(TransferWorkLoopCrcTest, DirectionPollScansAllDevicesWithIndependentSlots
               cudaSuccess);
     ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
     engine = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group, other}, true, 4, 2, 1, 8, nullptr, 0, 1, diskOptions());
+        std::vector<GroupSetPtr>{group, other}, true, 2, 1, 8, nullptr, 0, 1, diskOptions());
     auto first  = engine->execute(evict(0));
     auto second = engine->execute(makeTransferTask({TransferDescriptor::deviceToHost(1, {source}, destination)}));
     ASSERT_TRUE(await(first));
@@ -2811,8 +2850,8 @@ TEST_F(TransferWorkLoopCrcTest, DirectionPollScansAllDevicesWithIndependentSlots
 
 TEST_F(TransferWorkLoopCrcTest, AllRoutesUseConfiguredBatchLimit) {
     engine = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group}, true, 8, 8, 1, 8, nullptr, 0, 1, diskOptions());
-    ASSERT_EQ(engine->load_loops_.front()->staging_.pools.at(disk.get())->capacity(), 8u);
+        std::vector<GroupSetPtr>{group}, true, 8, 1, 8, nullptr, 0, 1, diskOptions());
+    ASSERT_EQ(engine->load_loops_.front()->staging_.pools.at(disk.get())->capacity(), 16u);
     EXPECT_EQ(engine->evict_loops_.front()->staging_.pools.count(disk.get()), 0u);
     EXPECT_EQ(engine->load_loops_.front()->batchLimit(), 8u);
     EXPECT_EQ(engine->evict_loops_.front()->batchLimit(), 8u);
@@ -2844,7 +2883,7 @@ TEST_F(TransferWorkLoopCrcTest, StagingClassStridesPreserveConfiguredBatchLimit)
     auto topology = makeTestTopology({makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, 384),
                                       makeTestGroupBase(swa_policy, {1}, 384)});
     group->initialize(
-        0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), makeTestBackingLayout(384, true), 0);
+        0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), makeTestBackingLayout(384, true), std::nullopt);
     auto config             = std::make_shared<DiskBlockPoolConfig>();
     config->pool_type       = BlockPoolType::DISK;
     config->pool_name       = "swa_larger_stride";
@@ -2859,27 +2898,25 @@ TEST_F(TransferWorkLoopCrcTest, StagingClassStridesPreserveConfiguredBatchLimit)
         0, makeTestTopology({makeTestGroupBase(swa_policy, {0}, 384)}), {"group0"}, {device}, host, swa_disk, true);
     for (const auto& groups : {std::vector<GroupSetPtr>{group, swa}, std::vector<GroupSetPtr>{single_swa}}) {
         SCOPED_TRACE(groups.size());
-        PerRankBlockTransferEngine bounded(groups, true, 12, 6, 2, 8, nullptr, 0, 1);
-        EXPECT_THROW((PerRankBlockTransferEngine(groups, true, 12, 7, 2, 8, nullptr, 0, 1)),
-                     std::invalid_argument);
+        PerRankBlockTransferEngine bounded(groups, true, 6, 2, 8, nullptr, 0, 1);
 
         for (const auto* loops : {&bounded.load_loops_}) {
             ASSERT_EQ(loops->front()->staging_.pools.size(), groups.size());
             const auto& staging_pool = loops->front()->staging_.pools.at(swa_disk.get());
             ASSERT_NE(staging_pool, nullptr);
-            EXPECT_EQ(staging_pool->capacity(), 6u);
+            EXPECT_EQ(staging_pool->capacity(), 12u);
             EXPECT_EQ(staging_pool->stride_bytes_, 8192u);
             EXPECT_EQ(loops->front()->batchLimit(), 6u);
         }
         EXPECT_EQ(bounded.batchLimit(), 6u);
         if (groups.size() == 2) {
-            EXPECT_EQ(bounded.load_loops_.front()->staging_.pools.at(disk.get())->capacity(), 6u);
+            EXPECT_EQ(bounded.load_loops_.front()->staging_.pools.at(disk.get())->capacity(), 12u);
             EXPECT_EQ(bounded.load_loops_.front()->staging_.pools.at(disk.get())->strideBytes(), 4096u);
         }
     }
 }
 
-TEST_F(TransferWorkLoopCrcTest, PerTypeBlockCountsAreSplitAcrossLoadWorkers) {
+TEST_F(TransferWorkLoopCrcTest, EachWorkerDoubleBuffersEachPhysicalDiskPool) {
     auto swa_policy                = defaultCacheGroupPolicy(CacheGroupType::SWA);
     swa_policy.sliding_window_size = 128;
     auto topology     = makeTestTopology({makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, 384),
@@ -2895,15 +2932,15 @@ TEST_F(TransferWorkLoopCrcTest, PerTypeBlockCountsAreSplitAcrossLoadWorkers) {
     ASSERT_TRUE(full_disk->init());
     auto full = makeTestGroupSet(0, topology, {"group0"}, {device}, host, full_disk, true);
     auto swa  = makeTestGroupSet(1, topology, {"group1"}, {device}, host, disk, true);
-    for (const auto& [blocks, workers] : {std::pair<size_t, size_t>{128, 1}, {128, 2}, {128, 4}, {5, 2}, {2, 1}}) {
-        SCOPED_TRACE("B=" + std::to_string(blocks) + " W=" + std::to_string(workers));
-        const size_t               batch_limit = blocks / workers;
-        PerRankBlockTransferEngine bounded({full, swa}, true, blocks, batch_limit, workers, 8, nullptr, 0, 1);
+    for (const size_t workers : {1u, 2u, 4u}) {
+        SCOPED_TRACE(workers);
+        constexpr size_t batch_limit = 3;
+        PerRankBlockTransferEngine bounded({full, swa}, true, batch_limit, workers, 8, nullptr, 0, 1);
         size_t                     swa_blocks = 0, full_bytes = 0;
         std::set<const HostStagingBlockPool*> staging_pools;
         for (size_t worker = 0; worker < workers; ++worker) {
             const auto&  staging      = bounded.load_loops_[worker]->staging_;
-            const size_t expected_blocks = blocks / workers + (worker < blocks % workers ? 1 : 0);
+            const size_t expected_blocks = 2 * batch_limit;
             EXPECT_EQ(staging.pools.at(disk.get())->capacity(), expected_blocks);
             EXPECT_EQ(staging.pools.at(full_disk.get())->capacity(), expected_blocks);
             EXPECT_EQ(staging.pools.at(disk.get())->strideBytes(), 4096u);
@@ -2915,18 +2952,14 @@ TEST_F(TransferWorkLoopCrcTest, PerTypeBlockCountsAreSplitAcrossLoadWorkers) {
             EXPECT_TRUE(staging_pools.insert(staging.pools.at(disk.get()).get()).second);
             EXPECT_TRUE(bounded.evict_loops_[worker]->staging_.pools.empty());
         }
-        EXPECT_EQ(swa_blocks, blocks);
-        EXPECT_EQ(full_bytes, blocks * 8192);
+        EXPECT_EQ(swa_blocks, workers * 2 * batch_limit);
+        EXPECT_EQ(full_bytes, workers * 2 * batch_limit * 8192);
         EXPECT_EQ(bounded.batchLimit(), batch_limit);
     }
-    EXPECT_THROW((PerRankBlockTransferEngine({full, swa}, true, 128, 65, 2, 8, nullptr, 0, 1)),
-                 std::invalid_argument);
-    EXPECT_THROW((PerRankBlockTransferEngine({full, swa}, true, 1, 8, 1, 8, nullptr, 0, 1)), std::invalid_argument);
-    EXPECT_THROW((PerRankBlockTransferEngine({full, swa}, true, 3, 8, 2, 8, nullptr, 0, 1)), std::invalid_argument);
 }
 
 TEST_F(TransferWorkLoopCrcTest, DefaultStagingBudgetKeepsConfiguredBatchLimit) {
-    PerRankBlockTransferEngine defaults({group}, true, 128, 8, 1, 8, nullptr, 0, 1);
+    PerRankBlockTransferEngine defaults({group}, true, 8, 1, 8, nullptr, 0, 1);
     EXPECT_EQ(defaults.load_loops_.front()->batchLimit(), 8u);
     EXPECT_EQ(defaults.evict_loops_.front()->batchLimit(), 8u);
     EXPECT_EQ(defaults.batchLimit(), 8u);
@@ -2938,7 +2971,7 @@ TEST_F(TransferWorkLoopCrcTest, LoadOwnersHavePrivateStagingAndAllOwnersKeepInde
     auto topology = makeTestTopology({makeTestGroupBase(defaultCacheGroupPolicy(CacheGroupType::FULL), {0}, 384),
                                       makeTestGroupBase(swa_policy, {1}, 384)});
     group->initialize(
-        0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), makeTestBackingLayout(384, true), 0);
+        0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), makeTestBackingLayout(384, true), std::nullopt);
     auto config             = std::make_shared<DiskBlockPoolConfig>();
     config->pool_type       = BlockPoolType::DISK;
     config->pool_name       = "multi_loop_swa_stride";
@@ -2950,7 +2983,7 @@ TEST_F(TransferWorkLoopCrcTest, LoadOwnersHavePrivateStagingAndAllOwnersKeepInde
     ASSERT_TRUE(swa_disk->init());
     auto swa = makeTestGroupSet(1, topology, {"group1"}, {device}, host, swa_disk, true);
     engine   = std::make_shared<PerRankBlockTransferEngine>(
-        std::vector<GroupSetPtr>{group, swa}, true, 8, 2, 2, 8, nullptr, 3, 2, diskOptions());
+        std::vector<GroupSetPtr>{group, swa}, true, 2, 2, 8, nullptr, 3, 2, diskOptions());
     std::set<const HostStagingBlockPool*>  pools;
     std::set<const CrcCopyWorkspace*>      copies;
     std::array<std::atomic<size_t>, 4>     submissions{};
@@ -3003,16 +3036,16 @@ TEST_F(TransferWorkLoopCrcTest, LoadOwnersHavePrivateStagingAndAllOwnersKeepInde
     EXPECT_EQ(pools.size(), 4u);
     EXPECT_EQ(copies.size(), 8u);  // Two directions * two owners * two slots.
     EXPECT_EQ(staging_bytes, 8u * (4096u + 8192u));
-    // Increasing the owner count must not multiply the rank's staging budget.
-    PerRankBlockTransferEngine more_owners({group, swa}, true, 8, 2, 4, 8, nullptr, 3, 2, diskOptions());
+    // Doubling the number of workers doubles the rank's staging budget.
+    PerRankBlockTransferEngine more_owners({group, swa}, true, 2, 4, 8, nullptr, 3, 2, diskOptions());
     size_t                     more_bytes = 0;
     for (const auto& loop : more_owners.load_loops_) {
-        EXPECT_EQ(loop->staging_.pools.at(disk.get())->capacity(), 2u);
-        EXPECT_EQ(loop->staging_.pools.at(swa_disk.get())->capacity(), 2u);
+        EXPECT_EQ(loop->staging_.pools.at(disk.get())->capacity(), 4u);
+        EXPECT_EQ(loop->staging_.pools.at(swa_disk.get())->capacity(), 4u);
         for (const auto& [type, pool] : loop->staging_.pools)
             more_bytes += pool->capacity() * pool->strideBytes();
     }
-    EXPECT_EQ(more_bytes, staging_bytes);
+    EXPECT_EQ(more_bytes, 2 * staging_bytes);
     EXPECT_NE(more_owners.load_loops_[3]->staging_.pools.at(disk.get()),
               more_owners.load_loops_[0]->staging_.pools.at(disk.get()));
     EXPECT_EQ(more_owners.evict_loops_[3]->staging_.pools.count(swa_disk.get()), 0u);
@@ -3040,7 +3073,7 @@ TEST_F(TransferWorkLoopCrcTest, LoadOwnersHavePrivateStagingAndAllOwnersKeepInde
     expectTarget(1);
 }
 
-TEST_F(TransferWorkLoopCrcTest, LargerPhysicalDiskStridePreservesConfiguredStagingBlockCounts) {
+TEST_F(TransferWorkLoopCrcTest, LargerPhysicalDiskStridePreservesDoubleBuffering) {
     auto config             = std::make_shared<DiskBlockPoolConfig>();
     config->pool_type       = BlockPoolType::DISK;
     config->pool_name       = "larger_stride";
@@ -3051,25 +3084,13 @@ TEST_F(TransferWorkLoopCrcTest, LargerPhysicalDiskStridePreservesConfiguredStagi
     auto wider_disk         = std::make_shared<DiskBlockPool>(config, std::make_unique<ControlledDiskIO>());
     ASSERT_TRUE(wider_disk->init());
     auto wider_group = makeTestGroupSet(0, group->members(), {"group0"}, {device}, host, wider_disk, true);
-    PerRankBlockTransferEngine minimum({wider_group}, true, 2, 2, 1, 8, nullptr, 0, 1);
-    EXPECT_EQ(minimum.load_loops_.front()->staging_.pools.at(wider_disk.get())->capacity(), 2u);
+    PerRankBlockTransferEngine minimum({wider_group}, true, 2, 1, 8, nullptr, 0, 1);
+    EXPECT_EQ(minimum.load_loops_.front()->staging_.pools.at(wider_disk.get())->capacity(), 4u);
     EXPECT_EQ(minimum.evict_loops_.front()->staging_.pools.count(wider_disk.get()), 0u);
-    PerRankBlockTransferEngine bounded({wider_group}, true, 8, 8, 1, 8, nullptr, 0, 1);
-    EXPECT_EQ(bounded.load_loops_.front()->staging_.pools.at(wider_disk.get())->capacity(), 8u);
+    PerRankBlockTransferEngine bounded({wider_group}, true, 8, 1, 8, nullptr, 0, 1);
+    EXPECT_EQ(bounded.load_loops_.front()->staging_.pools.at(wider_disk.get())->capacity(), 16u);
     EXPECT_EQ(bounded.evict_loops_.front()->staging_.pools.count(wider_disk.get()), 0u);
     EXPECT_EQ(bounded.load_loops_.front()->staging_.pools.at(wider_disk.get())->stride_bytes_, 8192u);
-}
-
-TEST_F(TransferWorkLoopCrcTest, InitializationRejectsInvalidStaging) {
-    for (const size_t blocks : {0u, 1u})
-        EXPECT_THROW((PerRankBlockTransferEngine({group}, true, blocks, 8, 2, 8, nullptr, 0, 1)),
-                     std::invalid_argument);
-    // Global B >= M is insufficient: every private pool must hold a complete batch.
-    EXPECT_THROW((PerRankBlockTransferEngine({group}, true, 3, 2, 2, 8, nullptr, 0, 1)),
-                 std::invalid_argument);  // First owner has two blocks; second has one.
-    EXPECT_THROW((PerRankBlockTransferEngine({group}, true, 14, 8, 2, 8, nullptr, 0, 1)), std::invalid_argument);
-    PerRankBlockTransferEngine exact({group}, true, 16, 8, 2, 8, nullptr, 0, 1);
-    EXPECT_EQ(exact.batchLimit(), 8u);
 }
 
 }  // namespace

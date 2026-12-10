@@ -755,6 +755,7 @@ class KVCacheConfig:
     dsv4_fixed_pool_blocks: int
     dsv4_hca_state_pool_blocks: int
     block_tree_full_prefix_scan_interval_ms: int
+    btc_device_copy_backend: str
     block_tree_task_pool_size: int
     block_tree_transfer_worker_count: int
     block_tree_business_queue_max_size: int
@@ -787,13 +788,9 @@ class KVCacheConfig:
     disk_to_device_timeout_ms: int
     host_to_disk_timeout_ms: int
     block_tree_last_tier_evict_strategy: str
-    device_cache_evict_max_pending_bytes: int
+    device_cache_evict_mib_per_sec: int
     memory_cache_max_descriptors_per_transfer_batch: int
-    host_cache_evict_max_pending_bytes: int
-    disk_cache_staging_block_count: int
-    disk_cache_full_staging_block_count: int | None
-    disk_cache_swa_staging_block_count: int | None
-    disk_cache_linear_staging_block_count: int | None
+    host_cache_evict_mib_per_sec: int
     multi_task_prompt: str
     multi_task_prompt_str: str
     multi_task_prompt_tokens: dict[str, list[int]]

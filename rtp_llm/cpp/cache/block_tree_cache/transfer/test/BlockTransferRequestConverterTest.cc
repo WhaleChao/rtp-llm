@@ -89,8 +89,7 @@ std::vector<GroupSetPtr> protectedGroupSets() {
     for (const auto& group : groups) {
         group->initialize(group->groupSetId(),
                           group->members(),
-                          block_transfer_engine_test::makeTestBackingLayout(group->payloadBytes(), true),
-                          0);
+                          block_transfer_engine_test::makeTestBackingLayout(group->payloadBytes(), true), std::nullopt);
     }
     return groups;
 }
@@ -440,7 +439,7 @@ TEST(BlockTransferRequestConverterTest, DecodePreservesOriginalItemIndicesWhenSk
     for (auto& member : members) {
         member.second.clear();
     }
-    empty->initialize(empty->groupSetId(), std::move(members), {}, 0);
+    empty->initialize(empty->groupSetId(), std::move(members), {}, std::nullopt);
     MemoryOperationRequestPB request;
     appendDeviceToHostItem(request, "group6");
     appendDeviceToHostItem(request, "group0");
@@ -657,8 +656,7 @@ TEST(BlockTransferRequestConverterTest, CrcRoutesReorderedGroupSetsAndMembersByT
                                      source->diskPool());
     receiver->initialize(0,
                          receiver->members(),
-                         block_transfer_engine_test::makeTestBackingLayout(receiver->payloadBytes(), true),
-                         0);
+                         block_transfer_engine_test::makeTestBackingLayout(receiver->payloadBytes(), true), std::nullopt);
     const std::vector<TransferDescriptor> inputs{
         TransferDescriptor::deviceToHost(2, {11, 12}, 21),
         TransferDescriptor::hostToDevice(2, 21, {11, 12}),
@@ -724,7 +722,7 @@ TEST(BlockTransferRequestConverterTest, CrcRejectsMalformedSecondItemWithoutPubl
 TEST(BlockTransferRequestConverterTest, MixedGroupLayoutsRoundTripWithLocalCrcConfiguration) {
     auto        groups   = protectedGroupSets();
     const auto& ordinary = groups[2];
-    ordinary->initialize(2, ordinary->members(), {}, 0);
+    ordinary->initialize(2, ordinary->members(), {}, std::nullopt);
     const auto               first  = TransferDescriptor::hostToDevice(0, 21, {11});
     const auto               second = TransferDescriptor::hostToDevice(2, 22, {12, 13});
     MemoryOperationRequestPB request;

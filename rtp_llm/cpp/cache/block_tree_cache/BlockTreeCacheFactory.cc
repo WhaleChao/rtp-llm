@@ -57,7 +57,7 @@ void validateTransferGroups(const std::vector<GroupSetPtr>& groups, bool enable_
             && (pools.size() != group->groupTags().size()
                 || std::any_of(pools.begin(), pools.end(), [](const auto& pool) { return !pool; })))
             throw std::invalid_argument("invalid transfer member pools");
-        if (group->payloadBytes() && !pools.empty() && (group->hostPool() || (enable_disk_cache && group->diskPool())) && !group->crcEnabled()
+        if (group->payloadBytes() && !pools.empty() && (group->hostPool() || (enable_disk_cache && group->diskPool())) && !group->usesCopyWorkspace()
             && !isPlainDeviceTransferGroup(*group))
             throw std::invalid_argument("plain device transfers require raw storage and one accelerator per group");
     }
@@ -263,6 +263,10 @@ BlockTreeCacheLayoutPtr planBlockTreeCacheLayout(const CacheConfig&   cache_conf
     if (!buildBlockTreeGroupMembers(cache_config, layout->group_members)) {
         return nullptr;
     }
+    const auto backend = parseDeviceCopyBackend(kv_cache_config.btc_device_copy_backend);
+    const bool local_transfer = kv_cache_config.enable_memory_cache || kv_cache_config.enable_disk_cache;
+    if (local_transfer && backend != DeviceCopyBackend::Auto && !CrcCopyWorkspace::available())
+        throw std::invalid_argument("explicit BTC device copy backend requires CUDA 13");
     const bool crc_requested =
         (kv_cache_config.enable_memory_cache || kv_cache_config.enable_disk_cache) && kv_cache_config.enable_crc;
     const bool enable_crc = crc_requested && CrcCopyWorkspace::available();
@@ -274,13 +278,15 @@ BlockTreeCacheLayoutPtr planBlockTreeCacheLayout(const CacheConfig&   cache_conf
                                       kCopyAlignment;
     layout->backing_layouts.reserve(layout->group_members.size());
     for (const auto& members : layout->group_members) {
-        auto backing_layout = computeBlockTreeBackingLayout(cache_config, members, enable_crc, pool_alignment);
+        auto backing_layout = computeBlockTreeBackingLayout(cache_config, members, enable_crc, pool_alignment,
+                                                           local_transfer ? backend : DeviceCopyBackend::Auto);
         if (backing_layout.payload_bytes > 0) {
             const auto local = std::find_if(members.begin(), members.end(), [&](const auto& tag) {
                 return !cache_config.layerIdsForGroup(tag).empty();
             });
             RTP_LLM_CHECK(local != members.end());
-            layout->sizing.group_sets.push_back({members.front(), backing_layout.pool_stride, *local});
+            layout->sizing.group_sets.push_back(
+                {members.front(), backing_layout.pool_stride, *local, backing_layout.storage_bytes});
         }
         layout->backing_layouts.push_back(std::move(backing_layout));
     }
@@ -552,14 +558,14 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         const auto& backing = backing_layouts[group_set_id];
         auto        group_set =
             createGroupSet(first, std::move(device_pools), host_pools[group_set_id], disk_pools[group_set_id]);
-        size_t eviction_block_bytes = host_enabled ? backing.pool_stride : 0;
+        std::optional<BlockWriteBytes> block_write_bytes;
         if (layout->capacity) {
-            const auto& strides = layout->capacity->mean_record_stride_bytes;
-            if (const auto it = strides.find(members.front()); it != strides.end()) {
-                eviction_block_bytes = it->second;
+            const auto& charges = layout->capacity->max_block_write_bytes;
+            if (const auto it = charges.find(members.front()); it != charges.end()) {
+                block_write_bytes = it->second;
             }
         }
-        group_set->initialize(group_set_id, std::move(group_members_with_layers), backing, eviction_block_bytes);
+        group_set->initialize(group_set_id, std::move(group_members_with_layers), backing, block_write_bytes);
         RTP_LLM_LOG_INFO(
             "group_set[%zu] membership sealed: payload_bytes=%zu", group_set_id, group_set->payloadBytes());
         group_sets.push_back(std::move(group_set));
@@ -615,10 +621,10 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     config.host_to_disk_timeout_ms =
         disk_enabled ? checkedTimeout(kv_cache_config.host_to_disk_timeout_ms, "host_to_disk_timeout_ms") :
                        config.device_host_timeout_ms;
-    config.device_evict_max_pending_bytes = checkedNonnegativeSize(kv_cache_config.device_cache_evict_max_pending_bytes,
-                                                                   "device_cache_evict_max_pending_bytes");
-    config.host_evict_max_pending_bytes   = checkedNonnegativeSize(kv_cache_config.host_cache_evict_max_pending_bytes,
-                                                                 "host_cache_evict_max_pending_bytes");
+    config.device_evict_mib_per_sec =
+        checkedNonnegativeSize(kv_cache_config.device_cache_evict_mib_per_sec, "device_cache_evict_mib_per_sec");
+    config.host_evict_mib_per_sec =
+        checkedNonnegativeSize(kv_cache_config.host_cache_evict_mib_per_sec, "host_cache_evict_mib_per_sec");
     validateTransferGroups(group_sets, disk_enabled);
     if (!transfer_queue_size || transfer_queue_size > std::numeric_limits<size_t>::max() / max_blocks_per_batch) {
         RTP_LLM_LOG_ERROR("WorkLoop transfer requires positive, nonoverflowing Q*M");
@@ -644,32 +650,6 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
                                                             "block_tree_business_queue_max_size");
     config.transfer_queue_max_size = transfer_queue_size;
 
-    DiskLoadStagingBlockCounts staging_counts(config.device_disk_staging_block_count);
-    if (disk_enabled) {
-        const int64_t staging_block_count = kv_cache_config.disk_cache_staging_block_count;
-        if (staging_block_count < 2 || staging_block_count % 2 != 0
-            || static_cast<uint64_t>(staging_block_count) > std::numeric_limits<size_t>::max()) {
-            RTP_LLM_LOG_ERROR("disk_cache_staging_block_count must be even and >= 2, got %ld", staging_block_count);
-            return nullptr;
-        }
-        config.device_disk_staging_block_count = static_cast<size_t>(staging_block_count);
-        staging_counts.default_count = config.device_disk_staging_block_count;
-        const std::pair<CacheGroupType, std::optional<int64_t>> overrides[] = {
-            {CacheGroupType::FULL, kv_cache_config.disk_cache_full_staging_block_count},
-            {CacheGroupType::SWA, kv_cache_config.disk_cache_swa_staging_block_count},
-            {CacheGroupType::LINEAR, kv_cache_config.disk_cache_linear_staging_block_count}};
-        for (const auto& [type, count] : overrides) {
-            if (!count)
-                continue;
-            if (*count <= 0 || static_cast<uint64_t>(*count) > std::numeric_limits<size_t>::max()) {
-                RTP_LLM_LOG_ERROR("disk cache staging block count for %s must be positive, got %ld",
-                                  metricCacheGroupTypeName(type), *count);
-                return nullptr;
-            }
-            staging_counts.overrides.emplace(type, static_cast<size_t>(*count));
-        }
-    }
-
     config.max_descriptors_per_transfer_batch = max_blocks_per_batch;
 
     const int64_t configured_scan_interval_ms = kv_cache_config.block_tree_full_prefix_scan_interval_ms;
@@ -691,7 +671,6 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
                          1000, 1000, kv_cache_config.block_tree_frozen_force_release_timeout_ms, broadcast_manager);
     auto per_rank_engine = std::make_shared<PerRankBlockTransferEngine>(group_sets,
                                                                         has_local_disk_backing,
-                                                                        staging_counts,
                                                                         config.max_descriptors_per_transfer_batch,
                                                                         config.transfer_worker_count,
                                                                         config.transfer_queue_max_size,

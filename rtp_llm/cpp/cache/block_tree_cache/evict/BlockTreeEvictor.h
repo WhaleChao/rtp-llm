@@ -142,6 +142,11 @@ private:
     EvictionDropTask createDropTask(EvictionDropTask task, DropBatchContext* context);
     bool submitEvictionTask(std::vector<TransferDescriptor> descriptors, std::vector<EvictionTimingMetrics> timings);
     bool scheduleWatermarkEvictions(Tier tier, std::optional<TierWatermark> watermark = std::nullopt);
+    void scheduleBandwidthWakeup(WatermarkEvictionStrategy::Clock::time_point when);
+    bool scanWatermarkTier(Tier                                                         tier,
+                           std::optional<TierWatermark>                                 watermark,
+                           std::optional<WatermarkEvictionStrategy::Clock::time_point>& next_wakeup,
+                           bool                                                         waiting_only = false);
     WatermarkEvictionStrategy* watermarkStrategy(Tier tier) const;
     bool                       scheduleWatermarkGroupLocked(size_t                       group_set_id,
                                                             Tier                         tier,

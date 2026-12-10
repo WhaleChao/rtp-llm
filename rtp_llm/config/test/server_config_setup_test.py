@@ -428,20 +428,17 @@ class GenerateConfigTest(TestCase):
             "DISK_CACHE_BUFFERED_IO": "0",
             "DISK_TO_DEVICE_TIMEOUT_MS": "12345",
             "HOST_TO_DISK_TIMEOUT_MS": "45000",
-            "DISK_CACHE_STAGING_BLOCK_COUNT": "8",
-            "DISK_CACHE_LINEAR_STAGING_BLOCK_COUNT": "11",
-            "DISK_CACHE_SWA_STAGING_BLOCK_COUNT": "7",
-            "DISK_CACHE_FULL_STAGING_BLOCK_COUNT": "3",
             "ENABLE_MEMORY_CACHE": "1",
             "MEMORY_CACHE_SIZE_MB": "2048",
             "DEVICE_HOST_TIMEOUT_MS": "6789",
             "BLOCK_TREE_FULL_PREFIX_SCAN_INTERVAL_MS": "5000",
             "BLOCK_TREE_TASK_POOL_SIZE": "6",
             "BLOCK_TREE_TRANSFER_WORKER_COUNT": "7",
+            "BTC_DEVICE_COPY_BACKEND": "3d",
             "BLOCK_TREE_BUSINESS_QUEUE_MAX_SIZE": "211",
             "BLOCK_TREE_TRANSFER_QUEUE_MAX_SIZE": "307",
-            "HOST_CACHE_EVICT_MAX_PENDING_BYTES": "83886080",
-            "DEVICE_CACHE_EVICT_MAX_PENDING_BYTES": "456",
+            "HOST_CACHE_EVICT_MIB_PER_SEC": "80",
+            "DEVICE_CACHE_EVICT_MIB_PER_SEC": "456",
             "MEMORY_CACHE_MAX_DESCRIPTORS_PER_TRANSFER_BATCH": "3",
             "BLOCK_TREE_LAST_TIER_EVICT_STRATEGY": "watermark",
             "BLOCK_TREE_DEVICE_EVICT_LOW_WATERMARK_RATIO": "0.71",
@@ -457,16 +454,13 @@ class GenerateConfigTest(TestCase):
         py_env_configs: PyEnvConfigs = setup_args()
         config = py_env_configs.kv_cache_config
 
+        self.assertEqual(config.btc_device_copy_backend, "3d")
         self.assertTrue(config.enable_disk_cache)
         self.assertEqual(config.disk_cache_paths, "/tmp/cache-a,/tmp/cache-b")
         self.assertEqual(config.disk_cache_size_mb, 4096)
         self.assertFalse(config.disk_cache_buffered_io)
         self.assertEqual(config.disk_to_device_timeout_ms, 12345)
         self.assertEqual(config.host_to_disk_timeout_ms, 45000)
-        self.assertEqual(config.disk_cache_staging_block_count, 8)
-        self.assertEqual(config.disk_cache_linear_staging_block_count, 11)
-        self.assertEqual(config.disk_cache_swa_staging_block_count, 7)
-        self.assertEqual(config.disk_cache_full_staging_block_count, 3)
         self.assertTrue(config.enable_memory_cache)
         self.assertEqual(config.memory_cache_size_mb, 2048)
         self.assertEqual(config.device_host_timeout_ms, 6789)
@@ -475,8 +469,8 @@ class GenerateConfigTest(TestCase):
         self.assertEqual(config.block_tree_transfer_worker_count, 7)
         self.assertEqual(config.block_tree_business_queue_max_size, 211)
         self.assertEqual(config.block_tree_transfer_queue_max_size, 307)
-        self.assertEqual(config.host_cache_evict_max_pending_bytes, 80 * 1024 * 1024)
-        self.assertEqual(config.device_cache_evict_max_pending_bytes, 456)
+        self.assertEqual(config.host_cache_evict_mib_per_sec, 80)
+        self.assertEqual(config.device_cache_evict_mib_per_sec, 456)
         self.assertEqual(config.memory_cache_max_descriptors_per_transfer_batch, 3)
         cli_config = setup_args(
             ["--memory_cache_max_descriptors_per_transfer_batch", "7"]
@@ -493,15 +487,12 @@ class GenerateConfigTest(TestCase):
     def test_kv_cache_strategy_defaults_are_rollback_safe(self):
         config = PyEnvConfigs().kv_cache_config
 
+        self.assertEqual(config.btc_device_copy_backend, "auto")
         self.assertTrue(config.enable_crc)
         self.assertEqual(config.block_tree_task_pool_size, 4)
         self.assertEqual(config.block_tree_transfer_worker_count, 2)
         self.assertFalse(config.enable_memory_cache)
-        self.assertEqual(config.memory_cache_max_descriptors_per_transfer_batch, 32)
-        self.assertEqual(config.disk_cache_staging_block_count, 128)
-        self.assertIsNone(config.disk_cache_linear_staging_block_count)
-        self.assertIsNone(config.disk_cache_swa_staging_block_count)
-        self.assertIsNone(config.disk_cache_full_staging_block_count)
+        self.assertEqual(config.memory_cache_max_descriptors_per_transfer_batch, 64)
         self.assertEqual(config.device_eviction_policy, "lru")
         self.assertEqual(config.memory_eviction_policy, "lru")
         self.assertEqual(config.disk_eviction_policy, "lru")
@@ -529,13 +520,36 @@ class GenerateConfigTest(TestCase):
                 0,
             )
 
+    def test_legacy_staging_counts_are_accepted_and_ignored(self):
+        names = [
+            f"disk_cache_{prefix}staging_block_count"
+            for prefix in ("", "full_", "swa_", "linear_")
+        ]
+        for use_env in (False, True):
+            with self.subTest(use_env=use_env):
+                env = _jit_env()
+                args = ["--memory_cache_max_descriptors_per_transfer_batch", "17"]
+                for name in names:
+                    if use_env:
+                        env[name.upper()] = "1"
+                    else:
+                        args.extend([f"--{name}", "1"])
+                with patch.dict("os.environ", env, clear=True):
+                    with self.assertLogs(level="WARNING") as warnings:
+                        config = setup_args(args).kv_cache_config
+                self.assertEqual(config.memory_cache_max_descriptors_per_transfer_batch, 17)
+                for name in names:
+                    self.assertTrue(
+                        any(f"{name} is deprecated and ignored" in msg for msg in warnings.output)
+                    )
+
     def test_disk_evict_budget_alias_is_removed(self):
         with patch.dict(
             "os.environ", _jit_env(DISK_CACHE_EVICT_MAX_PENDING_BYTES="123"), clear=True
         ):
             config = setup_args([]).kv_cache_config
             self.assertEqual(
-                config.host_cache_evict_max_pending_bytes, 100 * 1024 * 1024
+                config.host_cache_evict_mib_per_sec, 0
             )
             self.assertFalse(hasattr(config, "disk_cache_evict_max_pending_bytes"))
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(
@@ -549,7 +563,7 @@ class GenerateConfigTest(TestCase):
             self.assertEqual(config.block_tree_task_pool_size, 4)
             self.assertEqual(config.block_tree_transfer_worker_count, 2)
             self.assertEqual(
-                config.host_cache_evict_max_pending_bytes, 100 * 1024 * 1024
+                config.host_cache_evict_mib_per_sec, 0
             )
         with patch.dict(
             "os.environ",
@@ -670,7 +684,7 @@ class GenerateConfigTest(TestCase):
     def test_canonical_kv_cache_cli_names(self):
         config = setup_args(
             [
-                "--host_cache_evict_max_pending_bytes",
+                "--host_cache_evict_mib_per_sec",
                 "456",
                 "--enable_memory_cache",
                 "1",
@@ -691,7 +705,7 @@ class GenerateConfigTest(TestCase):
             ]
         ).kv_cache_config
 
-        self.assertEqual(config.host_cache_evict_max_pending_bytes, 456)
+        self.assertEqual(config.host_cache_evict_mib_per_sec, 456)
         self.assertTrue(config.enable_memory_cache)
         self.assertEqual(config.memory_cache_size_mb, 2048)
         self.assertEqual(config.device_host_timeout_ms, 6789)
@@ -748,7 +762,6 @@ class GenerateConfigTest(TestCase):
         from rtp_llm.ops import KVCacheConfig
 
         config = KVCacheConfig()
-        config.disk_cache_staging_block_count = 8
         config.enable_disk_cache = False
         config.device_eviction_policy = "fifo"
         config.memory_eviction_policy = "lfu"
@@ -770,11 +783,10 @@ class GenerateConfigTest(TestCase):
         config.block_tree_disk_evict_high_watermark_ratio = 0.83
 
         state = config.__getstate__()
-        self.assertEqual(len(state), 89)
-        self.assertEqual(state[:2], ("KVCacheConfig", 33))
+        self.assertEqual(len(state), 84)
+        self.assertEqual(state[:2], ("KVCacheConfig", 35))
 
         restored = pickle.loads(pickle.dumps(config))
-        self.assertEqual(restored.disk_cache_staging_block_count, 8)
         self.assertFalse(restored.enable_disk_cache)
         self.assertEqual(restored.device_eviction_policy, "fifo")
         self.assertEqual(restored.memory_eviction_policy, "lfu")
@@ -807,9 +819,12 @@ class GenerateConfigTest(TestCase):
 
         # The v25 tail flags (linear reclaim, pool weights) also fall back to
         # their defaults after a legacy v6 state round-trips.
-        event_state = (*state[:63], *KVCacheConfig().__getstate__()[63:])
-        # Version 6 carried the retired host-placement flag at index 53.
-        state = (state[0], 6, *state[2:53], True, *state[53:63])
+        event_state = (*state[:60], *KVCacheConfig().__getstate__()[60:])
+        # Rebuild v6 with its historical block options, staging count and host-placement flag.
+        state = (
+            state[0], 6, *state[2:7], 16, *state[7:16], -1, *state[16:24],
+            128, *state[24:50], True, *state[50:60],
+        )
         self.assertEqual(restore(state).__getstate__(), event_state)
         version_five_state = (state[0], 5, *state[2:], True)
         self.assertEqual(restore(version_five_state).__getstate__(), event_state)
@@ -861,8 +876,8 @@ class GenerateConfigTest(TestCase):
         ):
             self.assertTrue(legacy_config.enable_crc)
             self.assertEqual(
-                legacy_config.host_cache_evict_max_pending_bytes,
-                default_config.host_cache_evict_max_pending_bytes,
+                legacy_config.host_cache_evict_mib_per_sec,
+                default_config.host_cache_evict_mib_per_sec,
             )
 
     def test_kv_cache_config_pickle_rejects_incompatible_states(self):

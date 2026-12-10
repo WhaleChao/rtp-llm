@@ -121,7 +121,7 @@ TEST(KVCMLocalTest, ManagerKeepsRemoteControlIndependentOfHbmPublicationSettings
         KVCacheManager manager(manager_config, false, nullptr, config, singleRankConfig(), runtime);
         auto           full =
             std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{environment.device_pool}, nullptr, nullptr);
-        full->initialize(0, {{manager_config.group("default"), manager_config.layerIdsForGroup("default")}}, {}, 0);
+        full->initialize(0, {{manager_config.group("default"), manager_config.layerIdsForGroup("default")}}, {}, std::nullopt);
         manager.block_tree_cache_                   = block_tree_cache_test::makeBlockTreeCacheForTest({full});
         manager.block_tree_cache_->storage_backend_ = backend;
         backend->setReclaimer(manager.block_tree_cache_->reclaimer_);
@@ -247,7 +247,7 @@ TEST(KVCMLocalTest, Dsv41PublisherUsesEffectiveBackendFullSpecMerge) {
                 pools.push_back(environment.pools_by_tag.at(tag));
             }
             auto full = std::make_shared<FullGroupSet>(std::move(pools), nullptr, nullptr);
-            full->initialize(0, std::move(members), {}, 0);
+            full->initialize(0, std::move(members), {}, std::nullopt);
             manager.block_tree_cache_                   = block_tree_cache_test::makeBlockTreeCacheForTest({full});
             manager.block_tree_cache_->storage_backend_ = backend;
             backend->setReclaimer(manager.block_tree_cache_->reclaimer_);
@@ -608,8 +608,7 @@ TEST(KVCMLocalTest, ExternalWritebackPersistsDevicePrefixMissingFromRemote) {
             }
             group->initialize(groups.size(),
                               {{env.cache_config.group(desc.tag), env.cache_config.layerIdsForGroup(desc.tag)}},
-                              {},
-                              0);
+                              {}, std::nullopt);
             groups.push_back(group);
             prefix.emplace_back().device_blocks = {blocks.get()[0]};
             suffix.emplace_back().device_blocks = {blocks.get()[1]};

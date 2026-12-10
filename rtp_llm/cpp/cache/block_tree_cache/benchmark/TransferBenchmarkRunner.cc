@@ -312,7 +312,6 @@ TransferBenchmarkRunner::buildTransferSetup(const GroupSetInfo&            gs_in
                                                 options_.transfer_descriptor_batch_size;
     setup.engine                          = std::make_shared<PerRankBlockTransferEngine>(std::move(engine_group_sets),
                                                                 disk_pool != nullptr,
-                                                                options_.device_disk_staging_block_count,
                                                                 max_descriptors_per_task,
                                                                 options_.transfer_worker_count,
                                                                 options_.transfer_queue_max_size,
@@ -328,7 +327,6 @@ TransferBenchmarkRunner::buildTransferSetup(const GroupSetInfo&            gs_in
     writer_.addResolvedConfigInt("transfer_worker_count_per_direction", setup.engine->transferWorkerCount());
     writer_.addResolvedConfigInt("engine_max_descriptors_per_task", max_descriptors_per_task);
     writer_.addResolvedConfigInt("engine_group_set_count", engine_group_set_count);
-    writer_.addResolvedConfigInt("device_disk_staging_block_count", options_.device_disk_staging_block_count);
     writer_.addResolvedConfigInt(
         "crc_slots_per_device",
         need_device ? crcTransferWorkspaceCount(setup.engine->transferWorkerCount(), options_.btc_crc_slot_count) : 0);

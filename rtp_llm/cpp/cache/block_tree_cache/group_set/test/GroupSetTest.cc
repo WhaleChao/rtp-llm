@@ -49,23 +49,25 @@ TEST(GroupSetTest, UsesPlannedBackingLayoutWithoutRecomputingStorage) {
     auto       group    = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{}, nullptr, nullptr);
     group->initialize(0,
                       block_transfer_engine_test::makeTestMembers(*topology, {"group0"}),
-                      BackingLayout{4096, 4112, 8192, true},
-                      0);
+                      BackingLayout{4096, 4112, 8192, true}, std::nullopt);
     EXPECT_TRUE(group->usesPhysicalPayloadGeometry());
     EXPECT_TRUE(group->crcEnabled());
     EXPECT_EQ(group->payloadBytes(), 4096u);
     EXPECT_EQ(group->storageBytes(), 4112u);
-    EXPECT_EQ(group->evictionBlockBytes(), 0u);
+    EXPECT_EQ(group->blockWriteBytes(Tier::HOST), 0u);
+    EXPECT_EQ(group->blockWriteBytes(Tier::DISK), 0u);
 
     group->initialize(
-        0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), BackingLayout{0, 176, 4096, true}, 8192);
+        0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), BackingLayout{0, 176, 4096, true}, BlockWriteBytes{8192, 12288});
     EXPECT_FALSE(group->usesPhysicalPayloadGeometry());
     EXPECT_TRUE(group->crcEnabled());
     EXPECT_EQ(group->payloadBytes(), 160u);
     EXPECT_EQ(group->storageBytes(), 176u);
-    EXPECT_EQ(group->evictionBlockBytes(), 8192u);
+    EXPECT_EQ(group->blockWriteBytes(Tier::HOST), 8192u);
+    EXPECT_EQ(group->blockWriteBytes(Tier::DISK), 12288u);
+    EXPECT_EQ(group->diskTransferBytes(), 4096u);
 
-    group->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), {}, 0);
+    group->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, {"group0"}), {}, std::nullopt);
     EXPECT_FALSE(group->usesPhysicalPayloadGeometry());
     EXPECT_FALSE(group->crcEnabled());
     EXPECT_EQ(group->payloadBytes(), 160u);
@@ -73,8 +75,7 @@ TEST(GroupSetTest, UsesPlannedBackingLayoutWithoutRecomputingStorage) {
 
     group->initialize(0,
                       block_transfer_engine_test::makeTestMembers(*topology, {"group0"}),
-                      BackingLayout{4096, 4096, 4096, false},
-                      0);
+                      BackingLayout{4096, 4096, 4096, false}, std::nullopt);
     EXPECT_TRUE(group->usesPhysicalPayloadGeometry());
     EXPECT_FALSE(group->crcEnabled());
     EXPECT_EQ(group->storageBytes(), 4096u);
@@ -252,13 +253,13 @@ TEST(GroupSetTest, RejectsEmptyDuplicateAndMisalignedMembership) {
     const auto pool_b   = makeTestDevicePool({{64, 16}}, 4, "group_set_validate_b");
 
     EXPECT_ANY_THROW(std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool_a}, nullptr, nullptr)
-                         ->initialize(0, {}, {}, 0));
+                         ->initialize(0, {}, {}, std::nullopt));
     EXPECT_ANY_THROW(
         std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool_a, pool_b}, nullptr, nullptr)
-            ->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, {"group0", "group0"}), {}, 0));
+            ->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, {"group0", "group0"}), {}, std::nullopt));
     EXPECT_ANY_THROW(
         std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool_a}, nullptr, nullptr)
-            ->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), {}, 0));
+            ->initialize(0, block_transfer_engine_test::makeTestMembers(*topology, topology->groupTags()), {}, std::nullopt));
 }
 
 TEST(GroupSetTest, ReleasesLowerTierTreeReferencesInBatch) {

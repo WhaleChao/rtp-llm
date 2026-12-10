@@ -71,7 +71,6 @@ ControlledPerRankBlockTransferEngine::ControlledPerRankBlockTransferEngine(const
                                std::any_of(groups.begin(),
                                            groups.end(),
                                            [](const GroupSetPtr& group) { return group->diskPool() != nullptr; }),
-                               128,
                                8,
                                4,
                                10000,
@@ -464,8 +463,7 @@ void prepareGroupSets(std::vector<GroupSetPtr>& group_sets) {
         group_sets[group_set_id]->initialize(
             group_set_id,
             block_transfer_engine_test::makeTestMembers(*topology, {topology->groupTags()[group_set_id]}),
-            {},
-            0);
+            {}, std::nullopt);
     }
 }
 
@@ -488,7 +486,7 @@ std::vector<GroupSetPtr> workLoopTestGroups(std::vector<GroupSetPtr> groups) {
         if (real_gpu) {
             auto layout = block_transfer_engine_test::makeTestBackingLayout(
                 group->payloadBytes(), true, group->usesPhysicalPayloadGeometry());
-            group->initialize(group->groupSetId(), group->members(), layout, group->evictionBlockBytes());
+            group->initialize(group->groupSetId(), group->members(), layout, std::nullopt);
         }
     }
     return groups;
@@ -584,7 +582,6 @@ std::unique_ptr<BlockTreeCache> makeBlockTreeCacheForTest(std::vector<GroupSetPt
                          broadcast_manager);
     auto per_rank_engine = std::make_shared<PerRankBlockTransferEngine>(group_sets,
                                                                         config.enable_disk_cache,
-                                                                        config.device_disk_staging_block_count,
                                                                         config.max_descriptors_per_transfer_batch,
                                                                         config.transfer_worker_count,
                                                                         config.transfer_queue_max_size,
@@ -842,7 +839,7 @@ bool BlockTreeCacheTestPeer::restoreQueueAfterRejectionForTest(BlockTreeCache& c
 ScriptedPerRankBlockTransferEngine::ScriptedPerRankBlockTransferEngine(const std::vector<GroupSetPtr>& groups,
                                                                        bool perform_successful_transfers,
                                                                        bool enable_disk_cache):
-    PerRankBlockTransferEngine(workLoopTestGroups(groups), enable_disk_cache, 128, 8, 4, 10000, nullptr, 0, 4),
+    PerRankBlockTransferEngine(workLoopTestGroups(groups), enable_disk_cache, 8, 4, 10000, nullptr, 0, 4),
     group_set_results_(groups.size()),
     perform_successful_transfers_(perform_successful_transfers) {}
 

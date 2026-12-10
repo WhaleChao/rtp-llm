@@ -17,6 +17,7 @@ struct BlockTreeGroupSetSizing {
     std::string first_group_tag;
     size_t      pool_stride = 0;
     std::string local_device_tag{};
+    size_t      storage_bytes = 0;
 };
 
 struct BlockTreeCacheSizing {

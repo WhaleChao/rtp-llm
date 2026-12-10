@@ -126,8 +126,7 @@ struct NativeWorker {
         full->initialize(
             0,
             {{environment.cache_config.group("default"), environment.cache_config.layerIdsForGroup("default")}},
-            {},
-            0);
+            {}, std::nullopt);
         BlockTreeCacheConfig cache_config;
         cache_config.enable_remote_cache = true;
         block_tree_cache_test::RecoveryTestOptions recovery;

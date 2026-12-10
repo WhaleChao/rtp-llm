@@ -135,10 +135,10 @@ GroupSet::GroupSet(std::vector<DeviceBlockPoolPtr> device_pools,
                    DiskBlockPoolPtr                disk_pool):
     device_pools_(std::move(device_pools)), host_pool_(std::move(host_pool)), disk_pool_(std::move(disk_pool)) {}
 
-void GroupSet::initialize(size_t        group_set_id,
-                          Members       members,
-                          BackingLayout backing_layout,
-                          size_t        eviction_block_bytes) {
+void GroupSet::initialize(size_t                            group_set_id,
+                          Members                           members,
+                          BackingLayout                     backing_layout,
+                          std::optional<BlockWriteBytes> block_write_bytes) {
     RTP_LLM_CHECK_WITH_INFO(!members.empty(), "GroupSet requires at least one member tag");
     RTP_LLM_CHECK_WITH_INFO(device_pools_.empty() || device_pools_.size() == members.size(),
                             "GroupSet tag/pool count mismatch: tags=%zu pools=%zu",
@@ -173,13 +173,15 @@ void GroupSet::initialize(size_t        group_set_id,
     group_tags_                     = std::move(tags);
     uses_physical_payload_geometry_ = backing_layout.payload_bytes > 0;
     payload_bytes_                  = physical_payload_bytes;
-    eviction_block_bytes_           = eviction_block_bytes;
     disk_transfer_bytes_            = backing_layout.pool_stride;
     if (disk_pool_ && physical_payload_bytes && !disk_transfer_bytes_) {
         disk_transfer_bytes_ = disk_pool_->strideBytes();
     }
-    enable_crc_    = backing_layout.crc_enabled;
-    storage_bytes_ = backing_layout.storage_bytes == 0 ? physical_payload_bytes : backing_layout.storage_bytes;
+    copy_backend_         = backing_layout.copy_backend;
+    enable_crc_           = backing_layout.crc_enabled;
+    storage_bytes_        = backing_layout.storage_bytes == 0 ? physical_payload_bytes : backing_layout.storage_bytes;
+    block_write_bytes_ = block_write_bytes.value_or(
+        BlockWriteBytes{host_pool_ ? storageBytes() : 0, disk_pool_ ? diskTransferBytes() : 0});
 }
 
 void GroupSet::referenceBlocks(const MultiNodeResource& resource) const {

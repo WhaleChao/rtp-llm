@@ -172,8 +172,7 @@ GroupSetPtr BenchmarkFixture::createFullGroupSet(std::vector<DeviceBlockPoolPtr>
     const auto storage = enable_crc ? CrcCopyWorkspace::encodedBytes(payload) : payload;
     group_set->initialize(group_set_id,
                           std::move(members),
-                          {0, storage, alignUp(storage, kPoolAlignment), enable_crc},
-                          alignUp(storage, kPoolAlignment));
+                          {0, storage, alignUp(storage, kPoolAlignment), enable_crc}, std::nullopt);
     return group_set;
 }
 
@@ -197,8 +196,7 @@ GroupSetPtr BenchmarkFixture::createSWAGroupSet(std::vector<DeviceBlockPoolPtr> 
     const auto storage = enable_crc ? CrcCopyWorkspace::encodedBytes(payload) : payload;
     group_set->initialize(group_set_id,
                           std::move(members),
-                          {0, storage, alignUp(storage, kPoolAlignment), enable_crc},
-                          alignUp(storage, kPoolAlignment));
+                          {0, storage, alignUp(storage, kPoolAlignment), enable_crc}, std::nullopt);
     return group_set;
 }
 
@@ -272,7 +270,6 @@ std::unique_ptr<BlockTreeCache> BenchmarkFixture::createCache(std::vector<GroupS
     auto reclaimer = std::make_shared<BlockTreeReclaimer>(cache_metrics_reporter);
     auto engine                 = std::make_shared<PerRankBlockTransferEngine>(group_sets,
                                                                config.enable_disk_cache,
-                                                               config.device_disk_staging_block_count,
                                                                config.max_descriptors_per_transfer_batch,
                                                                config.transfer_worker_count,
                                                                config.transfer_queue_max_size,

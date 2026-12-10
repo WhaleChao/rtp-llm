@@ -187,8 +187,7 @@ GroupSetPtr makeTestGroupSet(size_t                          group_set_id,
     }
     group_set->initialize(group_set_id,
                           std::move(members),
-                          makeTestBackingLayout(payload_bytes, enable_crc, physical_payload_bytes > 0),
-                          0);
+                          makeTestBackingLayout(payload_bytes, enable_crc, physical_payload_bytes > 0), std::nullopt);
     return group_set;
 }
 

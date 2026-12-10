@@ -21,7 +21,7 @@ inline int getLocalDeviceIndex(const GroupSet& group) {
 
 inline bool isPlainDeviceTransferGroup(const GroupSet& group) {
     const auto& pools = group.devicePools();
-    if (group.crcEnabled() || group.storageBytes() != group.payloadBytes()) {
+    if (group.usesCopyWorkspace() || group.storageBytes() != group.payloadBytes()) {
         return false;
     }
     const int device = getLocalDeviceIndex(group);

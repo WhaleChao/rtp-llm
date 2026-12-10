@@ -719,9 +719,8 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4LongDiskRoundTripExceedsStagingCapac
     }
     ASSERT_NO_FATAL_FAILURE(initManager(/*device_blocks=*/32));
     auto             cache               = manager_->blockTreeCache();
-    constexpr size_t staging_block_count = 8;
     auto             engine              = std::make_shared<PausableRecordingTransferEngine>(
-        cache->groupSets(), cache->isDiskCacheEnabled(), staging_block_count);
+        cache->groupSets(), cache->isDiskCacheEnabled());
     BlockTreeCacheTestPeer::setPerRankBlockTransferEngineForTest(*cache, engine);
     transfer_engine_.reset();
 

@@ -52,7 +52,6 @@ class PyModelInputsCompatTest(unittest.TestCase):
         values = {
             "disk_cache_paths": "/cache/a,/cache/b",
             "disk_cache_size_mb": 4096,
-            "disk_cache_staging_block_count": 17,
             "block_tree_transfer_worker_count": 3,
             "block_tree_business_queue_max_size": 29,
             "block_tree_transfer_queue_max_size": 31,

@@ -1140,10 +1140,10 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result, 
     const auto confirmed_block_num = CacheConfigCreator::synchronizeBlockNum(local_block_num, parallelism_config, config);
     if (parallelism_config.pp_size > 1) {
         PPCacheCapacityNegotiator negotiator(parallelism_config.pp_size);
-        const auto                capacity =
+        auto capacity =
             negotiator.negotiate(config, confirmed_block_num, block_tree_layout->sizing, runtime_config);
         config.finalizeBlockNums(capacity.paged_block_num, runtime_config, &capacity.block_num_overrides);
-        block_tree_layout->capacity = capacity.block_tree;
+        block_tree_layout->capacity = std::move(capacity.block_tree);
     } else {
         config.finalizeBlockNums(confirmed_block_num, runtime_config);
     }
