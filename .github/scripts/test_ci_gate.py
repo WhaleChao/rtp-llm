@@ -4,20 +4,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+from ci_gate.__main__ import main
+from ci_gate.ci import pre_check_status, trigger_ci, wait_status
+from ci_gate.ci_service import BranchNotFoundError, collect_status_tokens, parse_ci_status
 from ci_gate.common import GateError, is_true
-from ci_gate.ci_service import collect_status_tokens, parse_ci_status
+from ci_gate.merge import check_merge_conflicts, trigger_merge, wait_merge
 from ci_gate.review import (
     _check_issue_comments_qualified,
     check_review_qualified,
     latest_fresh_reviews,
     resolve_context,
 )
-from ci_gate.ci import pre_check_status, trigger_ci, wait_status
-from ci_gate.merge import check_merge_conflicts, trigger_merge, wait_merge
 
 
 # ---------------------------------------------------------------------------
@@ -536,6 +538,7 @@ class TestPreCheckStatus(unittest.TestCase):
             "commit_id": "abc123",
             "security": "secret",
             "repository": "repo",
+            "pr_number": None,
             "max_attempts": 2,
             "sleep_interval": 0,
             "output_file": "",
@@ -543,10 +546,10 @@ class TestPreCheckStatus(unittest.TestCase):
         defaults.update(overrides)
         return argparse.Namespace(**defaults)
 
-    def _run_with_output(self, mock_status, status_response):
+    def _run_with_output(self, mock_status, status_response, **overrides):
         mock_status.return_value = status_response
         with tempfile.NamedTemporaryFile(mode="r+") as output:
-            result = pre_check_status(self._args(output_file=output.name))
+            result = pre_check_status(self._args(output_file=output.name, **overrides))
             output.seek(0)
             return result, output.read()
 
@@ -555,6 +558,61 @@ class TestPreCheckStatus(unittest.TestCase):
         result, output = self._run_with_output(mock_status, {"status": "SUCCESS", "commitId": "abc", "taskId": "1"})
         self.assertEqual(result, 0)
         self.assertIn("ci_action=done", output)
+
+    @patch("ci_gate.ci.retrieve_task_status")
+    @patch("ci_gate.ci_service.ci_service_request")
+    def test_cached_ci_for_current_head_requires_its_internal_branch(
+        self, mock_branch, mock_status
+    ):
+        mock_branch.return_value = {
+            "success": False,
+            "errorCode": "SYSTEM_NOT_FOUND_ERROR",
+        }
+        for status in ("SUCCESS", "RUNNING"):
+            with self.subTest(status=status):
+                result, output = self._run_with_output(
+                    mock_status, {"status": status}, pr_number=42
+                )
+                self.assertEqual(result, 1)
+                self.assertEqual(output, "ci_action=trigger\n")
+                self.assertEqual(
+                    mock_branch.call_args.args[0]["branchName"], "open_merge/42"
+                )
+
+    @patch("ci_gate.ci.retrieve_task_status")
+    @patch("ci_gate.ci.get_branch_info")
+    def test_reuses_ci_when_internal_branch_exists(self, mock_branch, mock_status):
+        mock_branch.return_value = {"commit": {"id": "internal123"}}
+        for status, action in (("SUCCESS", "done"), ("RUNNING", "wait")):
+            with self.subTest(status=status):
+                result, output = self._run_with_output(
+                    mock_status, {"status": status}, pr_number=42
+                )
+                self.assertEqual(result, 0)
+                self.assertEqual(output, "ci_action=%s\n" % action)
+
+    @patch.dict(
+        os.environ,
+        {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/42/merge"},
+    )
+    @patch("ci_gate.ci.retrieve_task_status", return_value={"status": "SUCCESS"})
+    @patch("ci_gate.ci.get_branch_info", side_effect=BranchNotFoundError("Missing branch"))
+    def test_rerun_of_old_native_workflow_uses_its_pr_ref(self, mock_branch, mock_status):
+        with tempfile.NamedTemporaryFile(mode="r+") as output:
+            args = ["pre-check-status", "abc123", "fixture", "repo"]
+            self.assertEqual(main([*args, "--output-file", output.name]), 1)
+            self.assertEqual(output.read(), "ci_action=trigger\n")
+        mock_branch.assert_called_once_with(
+            "open_merge/42", "repo", "abc123", "fixture"
+        )
+
+    @patch("ci_gate.ci.retrieve_task_status")
+    @patch("ci_gate.ci.get_branch_info")
+    def test_branch_lookup_failure_cannot_reuse_cached_ci(self, mock_branch, mock_status):
+        mock_branch.side_effect = GateError("Upstream unavailable")
+        with self.assertRaises(GateError) as error:
+            self._run_with_output(mock_status, {"status": "SUCCESS"}, pr_number=42)
+        self.assertEqual(error.exception.exit_code, 2)
 
     @patch("ci_gate.ci.retrieve_task_status")
     def test_failed_returns_1(self, mock_status):
@@ -644,6 +702,7 @@ class TestTriggerCi(unittest.TestCase):
             "github_pr_id": "42",
             "github_run_id": "100",
             "repository": "org/repo",
+            "verify_main_pr": False,
         }
         defaults.update(overrides)
         return argparse.Namespace(**defaults)
@@ -670,6 +729,62 @@ class TestTriggerCi(unittest.TestCase):
         mock_ci.return_value = {"success": True, "status": "CREATED"}
         result = trigger_ci(self._args())
         self.assertEqual(result, 0)
+
+    @patch("ci_gate.ci.ci_service_request")
+    @patch("ci_gate.ci.get_branch_info")
+    def test_missing_branch_is_provisioned_by_the_existing_ci_service(
+        self, mock_branch, mock_ci
+    ):
+        mock_branch.side_effect = BranchNotFoundError("Missing branch")
+        mock_ci.return_value = {"success": True, "status": "CREATED"}
+        result = trigger_ci(self._args())
+        self.assertEqual(result, 0)
+        mock_ci.assert_called_once()
+        payload = mock_ci.call_args.args[0]
+        self.assertEqual(payload["type"], "CREATE-TASK")
+        self.assertEqual(payload["currentInternalCommitId"], "UNKNOWN")
+        self.assertEqual(
+            payload["newBranch"],
+            {"name": "open_merge/42", "ref": "main-internal", "head": "UNKNOWN"},
+        )
+        self.assertEqual(payload["params"]["github_commit"], "abc123")
+
+    @patch.dict(os.environ, {"GITHUB_TOKEN": "fixture"})
+    @patch("ci_gate.ci.ci_service_request")
+    @patch("ci_gate.ci.get_branch_info")
+    @patch("ci_gate.ci.github_get")
+    def test_auto_trigger_checks_current_pr_after_branch_lookup(
+        self, github, mock_branch, mock_ci
+    ):
+        mock_branch.side_effect = BranchNotFoundError("Missing branch")
+        mock_ci.return_value = {"success": True, "status": "CREATED"}
+        ready = {
+            "state": "open",
+            "draft": False,
+            "base": {"ref": "main"},
+            "head": {
+                "sha": "abc123",
+                "repo": {"clone_url": "https://github.com/org/repo.git"},
+            },
+            "mergeable": True,
+        }
+        for change in (
+            {"state": "closed"},
+            {"draft": True},
+            {"base": {"ref": "release"}},
+            {"head": {"sha": "newcommit"}},
+            {"mergeable": False},
+            {"mergeable": None},
+        ):
+            with self.subTest(change=change):
+                github.return_value = {**ready, **change}
+                with self.assertRaises(GateError):
+                    trigger_ci(self._args(verify_main_pr=True))
+                mock_ci.assert_not_called()
+
+        github.return_value = ready
+        self.assertEqual(trigger_ci(self._args(verify_main_pr=True)), 0)
+        mock_ci.assert_called_once()
 
     @patch("ci_gate.ci.ci_service_request")
     @patch("ci_gate.ci.get_branch_info")
