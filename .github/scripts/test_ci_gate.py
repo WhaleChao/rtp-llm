@@ -15,11 +15,44 @@ from ci_gate.ci_service import BranchNotFoundError, collect_status_tokens, parse
 from ci_gate.common import GateError, is_true
 from ci_gate.merge import check_merge_conflicts, trigger_merge, wait_merge
 from ci_gate.review import (
+    AI_REVIEW_RECEIPT_ENV,
     _check_issue_comments_qualified,
     check_review_qualified,
     latest_fresh_reviews,
     resolve_context,
 )
+
+AI_REVIEW_HEAD = "a" * 40
+
+
+def ai_ci_review():
+    return {
+        "id": 73,
+        "user": {"login": "rtp-llm-review-bot", "id": 317816634, "type": "User"},
+        "author_association": "COLLABORATOR",
+        "commit_id": AI_REVIEW_HEAD,
+        "state": "COMMENTED",
+        "submitted_at": "2026-12-10T03:00:00Z",
+        "body": (
+            "<!-- rtp-llm-agent-platform:ci-ready v1 pr=42 "
+            f"head={AI_REVIEW_HEAD} run=81 after=0 -->\n"
+            "AI Review completed."
+        ),
+    }
+
+
+def ai_ci_pr():
+    return {
+        "user": {"id": 90, "login": "author"},
+        "state": "open",
+        "draft": False,
+        "base": {"ref": "main", "repo": {"full_name": "alibaba/rtp-llm"}},
+        "head": {
+            "sha": AI_REVIEW_HEAD,
+            "repo": {"clone_url": "https://github.com/org/repo.git"},
+        },
+        "mergeable": True,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -384,7 +417,9 @@ class TestResolveContextIssueComment(unittest.TestCase):
         self.assertIn("head_sha=abc111", contents)
         self.assertIn("clone_url=https://github.com/org/repo.git", contents)
         self.assertIn("qualified=true", contents)
-        mock_qualified.assert_called_once_with("42", "org/repo", "abc111", "tok", "LLLLKKKK", "")
+        mock_qualified.assert_called_once_with(
+            "42", "org/repo", "abc111", "tok", "LLLLKKKK", "", automatic_ci=False
+        )
 
     @patch("ci_gate.review.check_review_qualified")
     @patch("ci_gate.review.github_get")
@@ -427,6 +462,72 @@ class TestResolveContext(unittest.TestCase):
         }
         defaults.update(overrides)
         return argparse.Namespace(**defaults)
+
+    @patch("ci_gate.review.github_get_pages")
+    @patch("ci_gate.review.github_get")
+    def test_native_ci_requires_a_fresh_receipt_from_the_review_account(
+        self, get_pr, list_reviews
+    ):
+        valid = ai_ci_review()
+        pr = ai_ci_pr()
+        get_pr.side_effect = lambda repo, path, context, token: (
+            pr if path.startswith("/pulls/") else {"created_at": "2026-12-10T02:00:00Z"}
+        )
+        args = self._base_args(
+            repository="alibaba/rtp-llm", event_head_sha=AI_REVIEW_HEAD, run_id="456"
+        )
+        for changed, expected in (
+            ({}, 0),
+            ({"user": {"login": "rtp-llm-review-bot", "id": 72}}, 1),
+            ({"author_association": "NONE"}, 1),
+            ({"commit_id": "b" * 40}, 1),
+            ({"body": valid["body"].replace("pr=42", "pr=43")}, 1),
+            ({"body": "Withdrawn"}, 1),
+            ({"state": "DISMISSED"}, 1),
+            ({"submitted_at": "2026-12-10T01:59:59Z"}, 1),
+        ):
+            with self.subTest(changed=changed):
+                list_reviews.side_effect = lambda repo, path, context, token: (
+                    [{**valid, **changed}] if path.startswith("/pulls/") else []
+                )
+                with tempfile.NamedTemporaryFile(mode="r+") as env:
+                    with patch.dict(os.environ, {"GITHUB_ENV": env.name}):
+                        self.assertEqual(resolve_context(args), expected)
+                    self.assertEqual(
+                        env.read(), f"{AI_REVIEW_RECEIPT_ENV}=73\n" if expected == 0 else ""
+                    )
+
+        with patch("ci_gate.review.github_get_pages", return_value=[valid]):
+            self.assertFalse(
+                check_review_qualified(
+                    "42", "alibaba/rtp-llm", AI_REVIEW_HEAD, "tok", "LLLLKKKK"
+                )
+            )
+
+    @patch("ci_gate.review.github_get_pages")
+    @patch("ci_gate.review.github_get")
+    def test_bot_receipt_keeps_the_human_veto_and_main_target(self, get_pr, list_reviews):
+        pr = ai_ci_pr()
+        get_pr.side_effect = lambda repo, path, context, token: (
+            pr if path.startswith("/pulls/") else {"created_at": "2026-12-10T02:00:00Z"}
+        )
+        args = self._base_args(
+            repository="alibaba/rtp-llm", event_head_sha=AI_REVIEW_HEAD, run_id="456"
+        )
+        veto = {
+            "id": 74,
+            "user": {"login": "maintainer", "id": 110, "type": "User"},
+            "author_association": "MEMBER",
+            "state": "CHANGES_REQUESTED",
+            "commit_id": AI_REVIEW_HEAD,
+        }
+        list_reviews.return_value = [ai_ci_review(), veto]
+        self.assertEqual(resolve_context(args), 1)
+        pr["base"]["ref"] = "release"
+        list_reviews.side_effect = lambda repo, path, context, token: (
+            [ai_ci_review()] if path.startswith("/pulls/") else []
+        )
+        self.assertEqual(resolve_context(args), 1)
 
     @patch("ci_gate.review.github_get_pages")
     @patch("ci_gate.review.github_get")
@@ -784,6 +885,24 @@ class TestTriggerCi(unittest.TestCase):
 
         github.return_value = ready
         self.assertEqual(trigger_ci(self._args(verify_main_pr=True)), 0)
+        mock_ci.assert_called_once()
+
+    @patch.dict(os.environ, {"GITHUB_TOKEN": "fixture", AI_REVIEW_RECEIPT_ENV: "73"})
+    @patch("ci_gate.ci.ci_service_request")
+    @patch("ci_gate.ci.get_branch_info", return_value={"commit": {"id": "internal123"}})
+    @patch("ci_gate.ci.github_get")
+    def test_auto_trigger_rechecks_ci_receipt_before_creating_a_build(
+        self, github, mock_branch, mock_ci
+    ):
+        args = self._args(commit_id=AI_REVIEW_HEAD, verify_main_pr=True)
+        github.side_effect = [ai_ci_pr(), {**ai_ci_review(), "body": "Withdrawn"}]
+        with self.assertRaises(GateError):
+            trigger_ci(args)
+        mock_ci.assert_not_called()
+
+        github.side_effect = [ai_ci_pr(), ai_ci_review()]
+        mock_ci.return_value = {"success": True}
+        self.assertEqual(trigger_ci(args), 0)
         mock_ci.assert_called_once()
 
     @patch("ci_gate.ci.ci_service_request")

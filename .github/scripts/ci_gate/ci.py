@@ -14,6 +14,7 @@ from .ci_service import (
     retrieve_task_status,
 )
 from .github import github_get
+from .review import AI_REVIEW_RECEIPT_ENV, matches_ai_ci_review
 
 
 def _write_pre_check_action(args, action):
@@ -171,6 +172,21 @@ def _require_mergeable_main_pr(args):
         raise GateError(
             "PR #%s changed or is not confirmed mergeable into main" % args.github_pr_id
         )
+    review_id = os.getenv(AI_REVIEW_RECEIPT_ENV)
+    if review_id:
+        if not review_id.isascii() or not review_id.isdecimal():
+            raise GateError("Invalid AI Review CI receipt id", 2)
+        review = github_get(
+            args.repository,
+            "/pulls/%s/reviews/%s" % (args.github_pr_id, review_id),
+            "rechecking AI Review CI readiness",
+            token,
+        )
+        if (
+            not matches_ai_ci_review(review, args.github_pr_id, args.commit_id)
+            or review["id"] != int(review_id)
+        ):
+            raise GateError("AI Review CI readiness was withdrawn before dispatch")
 
 
 def trigger_ci(args):
